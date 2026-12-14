@@ -1,6 +1,6 @@
 # AELIA v0.4.0 — Complete Implementation Plan (revised)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Execution policy:** Follow the repository `CLAUDE.md`. Execute approved tasks directly; Superpowers, workflows and subagents are optional when justified by task complexity. Use checkbox (`- [ ]`) syntax to track actual acceptance results.
 
 **Goal:** Hoàn thiện AELIA v0.4.0 Phase I (B0–B6) thành một runtime Rust chạy lâu dài, độc lập với code/dữ liệu cũ, có cognitive dynamics tối thiểu kiểm chứng được, Engine Port hai chiều qua DSHarness, Memory Service qua Hindsight, canonical persistence, gateway có kiểm soát và cổng nghiệm thu §17; B7/Phase II–IV chỉ mở bằng các plan riêng sau Phase I.
 
