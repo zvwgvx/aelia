@@ -1,0 +1,89 @@
+# AELIA Task 5 (G-H1) — isolated Hindsight preflight stack.
+#
+# Loopback-only, digest-pinned, synthetic data only. This file does NOT enable
+# production ingestion: `aelia` ships with the Hindsight provider disabled by
+# default (`AELIA_HINDSIGHT_ENABLED` unset), and nothing here is wired into the
+# default runtime. Secrets reach the containers only through environment
+# variables interpolated by Compose at `up` time; never commit literal values.
+#
+# Adapted from the evaluation fixture at /tmp/aelia-upstreams/evaluation/compose.yaml
+# (sha256 1832fa3199d414a7c487a79b7c721975296f70f117acb6168068257b47f18b04).
+# Changes vs that fixture: pgvector pinned by digest (it was a floating
+# `pg18` tag), project-scoped volume name, no DB port published, explicit
+# bank-config API enablement, and comments recording what must be supplied
+# through the environment. The Hindsight image digest is unchanged.
+#
+# Required environment (names only — supply values out-of-band):
+#   HINDSIGHT_DB_PASSWORD     Postgres password for the preflight DB user
+#   HINDSIGHT_API_KEY         Tenant API key (ApiKeyTenantExtension, see
+#                             docs/architecture/hindsight-preflight.md §3)
+#   AELIA_INFERENCE_BASE_URL  OpenAI-compatible LLM base URL for retain/reflect
+#   AELIA_INFERENCE_API_KEY   LLM API key for that endpoint
+#   AELIA_INFERENCE_MODEL     LLM model name for that endpoint
+#
+# Run (isolated, synthetic):
+#   docker-compose -f deploy/hindsight/compose.yaml up -d
+#   curl -fsS http://127.0.0.1:8888/health/ready
+#   curl -fsS http://127.0.0.1:8888/version
+# Tear down (includes the throwaway preflight volume):
+#   docker-compose -f deploy/hindsight/compose.yaml down -v
+#
+# Ports 8888 (API) and 9999 (metrics) bind to 127.0.0.1 only. The database
+# publishes no host port; it is reachable only on the compose network.
+
+name: aelia-hindsight-preflight
+
+services:
+  db:
+    # pgvector/pgvector pg18 index digest, resolved 2026-12-14 via
+    # `docker manifest inspect pgvector/pgvector:pg18` (Docker-Content-Digest).
+    image: pgvector/pgvector@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+    environment:
+      POSTGRES_USER: hindsight_user
+      POSTGRES_PASSWORD: ${HINDSIGHT_DB_PASSWORD:?set HINDSIGHT_DB_PASSWORD}
+      POSTGRES_DB: hindsight_db
+    volumes:
+      - pg_data:/var/lib/postgresql/18/docker
+    networks: [aelia-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hindsight_user -d hindsight_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  hindsight:
+    # Pinned by digest in the evaluation fixture; verified resolvable
+    # 2026-12-14 (`docker manifest inspect` returns a multi-arch index).
+    # Upstream source pin: hindsightai/hindsight a37f1f3bc7541195ffbb1492b34d957198475698 (v1.3.2).
+    image: ghcr.io/vectorize-io/hindsight-api@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:9999:9999"
+    environment:
+      HINDSIGHT_API_DATABASE_URL: postgresql://hindsight_user:${HINDSIGHT_DB_PASSWORD:?set HINDSIGHT_DB_PASSWORD}@db:5432/hindsight_db
+      HINDSIGHT_API_LLM_PROVIDER: openai
+      HINDSIGHT_API_LLM_BASE_URL: ${AELIA_INFERENCE_BASE_URL:?set AELIA_INFERENCE_BASE_URL}
+      HINDSIGHT_API_LLM_API_KEY: ${AELIA_INFERENCE_API_KEY:?set AELIA_INFERENCE_API_KEY}
+      HINDSIGHT_API_LLM_MODEL: ${AELIA_INFERENCE_MODEL:?set AELIA_INFERENCE_MODEL}
+      # Single shared tenant schema behind one API key. This authenticates the
+      # caller but does NOT isolate two AELIA scopes from each other — see
+      # hindsight-preflight.md §2/§3. Two-scope isolation in the preflight is
+      # therefore storage-level (separate banks) plus caller-side checks,
+      # never tag filtering alone.
+      HINDSIGHT_API_TENANT_EXTENSION: hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension
+      HINDSIGHT_API_TENANT_API_KEY: ${HINDSIGHT_API_KEY:?set HINDSIGHT_API_KEY}
+      # GET bank config is always available; writes require this flag
+      # (default true upstream — set explicitly so the preflight PATCH
+      # readback test does not silently depend on a default).
+      HINDSIGHT_API_ENABLE_BANK_CONFIG_API: "true"
+    networks: [aelia-net]
+
+networks:
+  aelia-net:
+    driver: bridge
+
+volumes:
+  pg_data:

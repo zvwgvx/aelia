@@ -7,6 +7,11 @@ use std::time::Duration;
 /// this adapter boundary refuses to start a remote call unless explicitly configured.
 pub trait ProviderTransport {
     fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String>;
+    /// GET variant (operation polling). Default fails closed so fakes that
+    /// only model POST cannot silently satisfy a GET contract.
+    fn get_json(&self, _path: &str) -> Result<serde_json::Value, String> {
+        Err("GET not supported by this transport".into())
+    }
 }
 
 pub struct HttpTransport {
@@ -30,8 +35,13 @@ impl HttpTransport {
     }
 }
 
-impl ProviderTransport for HttpTransport {
-    fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+impl HttpTransport {
+    fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
         if path.starts_with("http://") || path.starts_with("https://") || path.contains('\\') {
             return Err("invalid provider path".into());
         }
@@ -64,7 +74,11 @@ impl ProviderTransport for HttpTransport {
         stream
             .set_write_timeout(Some(self.timeout))
             .map_err(|e| e.to_string())?;
-        let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let payload = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let payload = payload.as_deref().unwrap_or(b"");
         let host = self.base_url.split('/').nth(2).unwrap_or_default();
         let request_path = {
             let after_host = url_path.splitn(4, '/').collect::<Vec<_>>();
@@ -75,14 +89,14 @@ impl ProviderTransport for HttpTransport {
             }
         };
         let request = format!(
-            "POST {request_path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {request_path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.api_key,
             payload.len()
         );
         stream
             .write_all(request.as_bytes())
             .map_err(|e| e.to_string())?;
-        stream.write_all(&payload).map_err(|e| e.to_string())?;
+        stream.write_all(payload).map_err(|e| e.to_string())?;
         let mut response = Vec::new();
         stream
             .read_to_end(&mut response)
@@ -95,6 +109,15 @@ impl ProviderTransport for HttpTransport {
             return Err("provider HTTP error".into());
         }
         serde_json::from_str(body).map_err(|e| e.to_string())
+    }
+}
+
+impl ProviderTransport for HttpTransport {
+    fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.request_json("POST", path, Some(body))
+    }
+    fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        self.request_json("GET", path, None)
     }
 }
 

@@ -6,5 +6,5 @@ pub mod transport;
 pub use session_client::{DshSessionClient, DshSessionConfig};
 
 pub use dsharness::DsharnessConfig;
-pub use hindsight::HindsightConfig;
+pub use hindsight::{HindsightConfig, document_id_for};
 pub use transport::{HttpTransport, ProviderTransport};

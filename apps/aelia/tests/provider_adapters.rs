@@ -174,4 +174,8 @@ impl ProviderTransport for FakeTransport<'_> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.reply.clone()
     }
+    fn get_json(&self, _path: &str) -> Result<serde_json::Value, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.reply.clone()
+    }
 }

@@ -1,0 +1,81 @@
+# AELIA no-patch record for DSHarness sdk-minimal (Task 4, G-D0).
+#
+# DECISION: NO PATCH. This file is a precise, hash-pinned record, NOT an overlay
+# to apply. Applying it as a --patch overlay is a no-op by construction: every
+# row below restates the stock sdk-minimal row with its stock config (or omits
+# rows that are already narrowed in stock). It exists so a reviewer can verify
+# "the shipped profile already disables native tools" without trusting prose,
+# and so Task 12/18 can detect drift the moment upstream changes a row.
+#
+# Why not a real patch: patching was judged unsafe to apply automatically.
+#  - sdk-minimal is a complete standalone tree (one insert, no base layer).
+#    Disabling rows that other rows inject on (pty, subprocess, sandbox,
+#    filesystem, jobs, llm-retry, mcp-resources) risks boot failure that
+#    --dump-config cannot detect (it prints, never mounts).
+#  - The rows that matter for AELIA (persistent-bash/pwsh, terminal-bash/pwsh,
+#    tool-fs read/write/edit) are already disabled or narrowed in stock;
+#    a patch that re-disables them adds hash churn without changing risk.
+#  - tool-fs readImage:true is the one stock capability AELIA must refuse at
+#    the adapter (Task 12), not by profile surgery: image input is off-limits
+#    until Task 13 routes exist, and readImage only fires on image reads.
+# If a future task proves a row must change, replace this record with a real
+# overlay and re-run the boot gate in docs/architecture/dsh-feasibility.md §7.
+#
+# Pin (fixture checkout of deepseek-ai/deepseek-harness@bb6cdc38265d7e445b9ae6e18ff025cc918a9b87,
+# dsh-v0.3.0-rc.1; local import 76ae40949200d69942d7de6db84ee66b346afcb0):
+#   packages/bundle/sdk-minimal/cordis.patch.yml
+#     sha256 1994d595096d4139c6d7aaf8e30254af3308e6a73412f9efda313c45dba6502d
+#   packages/bundle/sdk-minimal/package.json (v0.3.0-rc.1, MIT)
+# Verified: `node apps/cli/lib/bin.js --profile sdk-minimal --dump-default-config`
+# (exit 0, 158 lines) and the sdk-minimal.spec.ts row inventory agree.
+#
+# Stock rows relevant to AELIA (id -> stock stance; all rows restated verbatim):
+#   persistent-bash / persistent-pwsh : enabled shell tools (platform-gated) -> REFUSE AT ADAPTER (see below)
+#   terminal-bash / terminal-pwsh     : enabled PTY substrate -> REFUSE AT ADAPTER
+#   tool-fs                           : read:false write:false edit:false readImage:true -> keep readImage refusal at adapter
+#   sandbox-policy                    : mode danger-full-access -> REFUSE embedded profile; adapter must run with
+#                                       its own sandbox or refuse start (Task 12 capability native_tools_mediated=false)
+#   mcp-resources                     : present, zero servers configured -> contributes no tools; keep zero-config
+#   compaction-basic / image-offload  : present (automatic) -> acceptable; compaction owns its auxiliary request
+#   token-meter                       : present (usage projection) -> acceptable, see feasibility Q7
+#   sessions (jsonl, compression:none): plaintext JSONL under $DSH_HOME/sessions -> retention-critical, see Q6
+#   system-prompt                     : personaPrefix from DSH_SYSTEM_PROMPT env ->
+#                                       AELIA must NOT leak secrets here; Task 13 owns prompt registry
+#
+# Adapter refusal (Task 12 contract, NOT this patch): with this profile the
+# advertised tool list is [bash|pwsh, read_image] (+ MCP when configured).
+# AELIA mediation requires native_tools_mediated=false and capture_off_verified
+# only for a profile whose advertised list is empty. Stock sdk-minimal does NOT
+# satisfy that; live activation stays off until either (a) a boot-verified
+# overlay empties the advertised list, or (b) Task 12 proves approval-gated
+# mediation (Q3) with the shell rows present but unreachable. Do not launch
+# this profile from the Rust CLI.
+#
+# Recommended future overlay (DO NOT APPLY without boot+probe re-run):
+#   - id: persistent-bash
+#     disabled: true
+#   - id: persistent-pwsh
+#     disabled: true
+#   - id: terminal-bash
+#     disabled: true
+#   - id: terminal-pwsh
+#     disabled: true
+#   - id: tool-fs
+#     config:
+#       read: false
+#       readImage: false
+#       write: false
+#       edit: false
+#   - id: sandbox-policy
+#     config:
+#       mode: read-only
+#       workspaceRoot: !!js process.cwd()
+#   - id: mcp-resources
+#     disabled: true
+#   - id: sessions
+#     config:
+#       root: !!js dshHomePath('sessions')
+#       compression: zstd
+
+# No-op overlay: see header. Keep the array (loader requires a top-level list).
+[]

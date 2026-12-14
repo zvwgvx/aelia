@@ -1,0 +1,7 @@
+# Test-only pinned overlay placeholder.
+# The hermetic fakes never parse this file; it exists so the profile
+# application path (start() injecting --profile/--patch) can be asserted
+# on argv without launching a real profile. Real activation still
+# requires the boot-verified overlay recorded in
+# deploy/dsh/profile.patch.yml (currently a no-op record, R1).
+[]

@@ -91,6 +91,10 @@ impl DsharnessConfig {
         Capabilities {
             kind: ProviderKind::Dsharness,
             inference: self.route.is_some(),
+            // Never claim native tools are disabled here: this is the
+            // inference-route adapter, and no profile patch has been
+            // boot-verified to empty the advertised tool list (R1). The
+            // field means "native tools provably off/mediated" — false.
             native_tools: false,
             auto_capture: false,
             streaming: false,
@@ -170,6 +174,9 @@ impl ProviderTransport for NoTransport {
         _path: &str,
         _body: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        Err("no transport configured".into())
+    }
+    fn get_json(&self, _path: &str) -> Result<serde_json::Value, String> {
         Err("no transport configured".into())
     }
 }

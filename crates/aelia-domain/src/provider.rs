@@ -43,6 +43,10 @@ pub enum ProviderKind {
 pub struct Capabilities {
     pub kind: ProviderKind,
     pub inference: bool,
+    /// True only when the pinned profile provably disables/mediates native
+    /// tools. Stock `sdk-minimal` advertises shell + read_image, so the DSH
+    /// adapter reports `false` (refusal R1) until a boot-verified overlay
+    /// empties the advertised list.
     pub native_tools: bool,
     pub auto_capture: bool,
     pub streaming: bool,
@@ -90,6 +94,14 @@ pub enum ProviderError {
     InvalidRequest,
     ScopeDenied,
     ProvenanceMissing,
+    /// A server→client request (approval / user-question) arrived that this
+    /// client cannot mediate. Fail-closed: the operation is never answered
+    /// with a permissive default.
+    UnmediatedRequest,
+    /// A memory operation reached a failed terminal state upstream.
+    OperationFailed(String),
+    /// A memory operation was cancelled upstream.
+    OperationCancelled,
 }
 
 impl fmt::Display for ProviderError {
@@ -103,6 +115,11 @@ impl fmt::Display for ProviderError {
             Self::InvalidRequest => write!(f, "invalid provider request"),
             Self::ScopeDenied => write!(f, "provider scope denied"),
             Self::ProvenanceMissing => write!(f, "provider result lacks required provenance"),
+            Self::UnmediatedRequest => {
+                write!(f, "server requested mediation this client cannot perform")
+            }
+            Self::OperationFailed(reason) => write!(f, "provider operation failed: {reason}"),
+            Self::OperationCancelled => write!(f, "provider operation was cancelled"),
         }
     }
 }
