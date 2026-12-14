@@ -1,0 +1,14 @@
+[workspace]
+members = ["apps/aelia", "crates/aelia-domain", "crates/aelia-core", "crates/aelia-infra"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[workspace.dependencies]
+aelia-domain = { path = "crates/aelia-domain" }
+aelia-core = { path = "crates/aelia-core" }
+aelia-infra = { path = "crates/aelia-infra" }

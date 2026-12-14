@@ -1,0 +1,13 @@
+# Copy values into your shell secret manager. Never commit a plaintext API key.
+# All routes are disabled until explicitly enabled.
+# AELIA_DSHARNESS_ENABLED=0
+# AELIA_DSHARNESS_BASE_URL=http://127.0.0.1:20128
+# AELIA_DSHARNESS_MODEL=openrouter/meta/muse-ember-1.1:free
+# AELIA_DSHARNESS_API_KEY_REF=env:AELIA_INFERENCE_API_KEY
+# AELIA_INFERENCE_API_KEY=<set in your secret manager, not in this file>
+
+# AELIA_HINDSIGHT_ENABLED=0
+# AELIA_HINDSIGHT_BASE_URL=http://127.0.0.1:8888
+# AELIA_HINDSIGHT_BANK_ID=local-aelia
+# AELIA_HINDSIGHT_API_KEY_REF=env:HINDSIGHT_API_KEY
+# HINDSIGHT_API_KEY=<set in your secret manager, not in this file>

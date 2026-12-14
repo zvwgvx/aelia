@@ -1,0 +1,21 @@
+[package]
+name = "aelia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+[dependencies]
+aelia-domain.workspace = true
+aelia-core.workspace = true
+aelia-infra.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+serde_json = "1"
+
+[[bench]]
+name = "concurrency"
+harness = false
+
+[dev-dependencies]
+rusqlite = { version = "0.38", features = ["bundled", "functions"] }
+tempfile = "3.27"

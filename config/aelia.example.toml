@@ -1,0 +1,4 @@
+# Used only when selected with: aelia init --config <path>
+# Choose a private, absolute local directory before running init.
+# state_dir = "/absolute/path/to/aelia-state"
+entity_id = "aelia"
