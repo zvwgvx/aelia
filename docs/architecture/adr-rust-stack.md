@@ -48,3 +48,55 @@ Characterization tests: `control_commit_completes_under_ordinary_saturation` (re
 - Bus lag is proxied by committed-sequence gaps (contiguous 1..N with no duplicates); there is no pub/sub bus in the tree to measure delivery lag against.
 
 Tier: LivePass for the local workload only (G-C1 measurement on this host). Not `ProductionEnabled`.
+
+### Perception load follow-up (2026-12-14)
+
+Local Apple M4/macOS ARM64, Rust 1.92, optimized build. The initial three-mode load run stalled both a fake Telegram poll and a fake reply sender for 5 s. Removing idle sleeps while a Telegram batch was making progress improved decoded-input → decision p95 from 89.29 ms to 36.32 ms in the separate ignored test. The three subsequent benchmark runs admitted all 1,000 offered 256-byte inputs each (plus one greeting to stall the sender), completed all 1,001 each, and reported no refusals or errors. Each reported one possible gap on cold start, not an observed dropped update.
+
+| Run | Elapsed | p50 | p95 | p99 | Pause |
+|---|---:|---:|---:|---:|---:|
+| 1 | 10.049 s | 2.429 ms | 31.037 ms | 44.606 ms | 1.400 ms |
+| 2 | 10.051 s | 2.347 ms | 31.406 ms | 45.533 ms | 0.922 ms |
+| 3 | 10.054 s | 2.310 ms | 37.947 ms | 50.704 ms | 1.157 ms |
+
+Approximately 99.5 offered messages/s completed in each run. macOS `/usr/bin/time -l` on the benchmark binary across the three runs: 30.69 s wall, 1.94 s user, 1.66 s system, 8,241,152 bytes peak RSS. Offered→decision p95 including the synthetic transport stall was 3.52–3.54 s; Discord-only admission→decision p95 was 2.97–3.06 ms. The benchmark does not measure per-stage writer versus queue wait or post-drain RSS; it injects no platform engine (disabled), so these samples cannot qualify the full planned performance gate. **Blocked:** all three runs exceed the 25 ms p95 threshold; the test and benchmark return nonzero. Keep the existing G-C1 runtime decision and leave activation disabled. Next performance investigation should profile ordered Telegram backlog and transaction cost without relaxing terminal-prefix guarantees or SLOs. No Tokio/process comparison was run.
+
+### Instrumented Perception remeasurement (2026-12-15)
+
+Same release workload, denominator, stall durations, and acceptance assertions. The coordinator now avoids re-decoding adopted state under its write transaction; normal Telegram cursor advancement uses compare-and-swap plus the terminal row in the same transaction. Participation completion is reported independently of reply claiming. Each run collected 1,001 stage samples and completed 1,000 offered inputs plus the greeting with no refusal or error. No platform credentials, network providers, or engine inference were involved.
+
+| Run | Decoded p50 / p95 / p99 (ms) | Telegram backlog p95 (ms) | SQLite begin wait / SQL / commit p95 (ms) | Coordinator p95 (ms) | Discord queue p95 (ms) | Pause (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2.575 / 27.770 / 39.242 | 37.413 | 0.009 / 0.516 / 1.225 | 1.879 | 1.520 | 1.082 |
+| 2 | 2.557 / 26.400 / 37.827 | 36.349 | 0.011 / 0.656 / 0.937 | 1.906 | 1.524 | 1.593 |
+| 3 | 2.465 / 26.041 / 37.590 | 36.030 | 0.009 / 0.511 / 1.078 | 1.709 | 1.518 | 1.215 |
+
+`/usr/bin/time -l`: 30.70 s wall, 1.75 s user, 1.65 s system, 8,667,136 bytes peak RSS across three runs. Offered→decision p95 including the poll stall remained 3.52–3.53 s. Stage percentiles are independent, not additive. SQLite writer acquisition is negligible here; after decoding the large post-stall batch, serial durable terminal processing (SQL and fsync for each update) accumulates enough backlog to miss p95. A two-update scheduling quantum did not produce repeatable improvement and was not kept. **This intermediate implementation still missed the gate**: all three runs exceed 25 ms. Writer wait is not the bottleneck. No evidence here for post-drain RSS or a real engine stall.
+
+### Durable Telegram prefix batching (2026-12-15)
+
+Under the unchanged load, a Telegram account with at least four pending ordered updates now commits up to six as one local transaction. Per-event decisions/state are evaluated in the original order. Receipts and reply submission are released only after the prefix commits. An injected failure in the middle of the batch rolls back earlier decisions, cognitive revisions and cursor together; no later offset is polled. No weakening of WAL durability or threshold. The separate release load test passed (p95 16.276 ms, p99 22.642 ms). Three release repetitions with `/usr/bin/time -l`:
+
+| Run | Decoded p50 / p95 / p99 (ms) | Telegram backlog p95 (ms) | Writer wait / SQL / commit p95 (ms) | Coordinator / Discord queue p95 (ms) | Pause (ms) | Transactions / batched |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2.645 / 17.038 / 24.129 | 22.651 | 0.010 / 0.635 / 1.767 | 2.623 / 1.517 | 1.821 | 809 / 46 |
+| 2 | 2.594 / 18.599 / 26.165 | 24.106 | 0.009 / 0.649 / 1.735 | 2.450 / 1.521 | 2.217 | 804 / 47 |
+| 3 | 2.540 / 17.168 / 24.960 | 22.732 | 0.009 / 0.634 / 1.542 | 2.452 / 1.517 | 2.115 | 806 / 47 |
+
+Each completed all 1,000 offered inputs plus the stall-triggering greeting, with no refusal or error and one cold-start possible-gap signal. Aggregate 30.73 s wall, 1.68 s user, 1.74 s system, 8,568,832 bytes peak RSS. Prefix metrics are transaction measurements, not replicated per item. The **synthetic decoded-ingress p95/p99 gates pass**, not the full production gate: offered→decision p95 still includes ~3.5 s of synthetic transport backlog, and real engine stall, post-drain RSS and live conformance are unverified.
+
+With the bounded cognition lane present, the same `cargo bench --offline --locked -p aelia --bench perception` passed three more repetitions: decoded p95 **17.149 / 14.108 / 12.508 ms**, p99 **23.382 / 20.994 / 16.313 ms**, pause **1.574 / 2.159 / 0.689 ms**. Same inputs, stalls and assertions; 1,001 completions and no refusals/errors in each run. No provider connection was enabled in this workload. A separate controlled held-engine test proved pause and fencing proceed while an admitted attempt waits for its engine reply; it is not a real provider timing measurement.
+
+The first post-grant run overlapped other verification. One of three repetitions missed both latency thresholds (p95 42.442 ms, p99 491.850 ms; Discord queue p95 152.099 ms versus 0.694 ms commit p95). The unchanged benchmark repeated without overlapping repository commands passed three of three: p95 **15.231 / 13.560 / 15.616 ms**, p99 **22.896 / 21.198 / 23.092 ms**, pause **2.818 / 1.798 / 1.524 ms**. The concurrent outlier is retained as a host-contention observation, not proven attributable to a specific process. Neither the offered workload nor the pass predicates changed; these are local synthetic results only.
+
+## Storage pressure follow-up (2026-12-15)
+
+The release perception fixture now opens the guarded SQLite writer used by `chat` and `serve`. With an uncommitted page flush on every write, decoded-ingress p95 reached **25.597 ms**, missing the unchanged **25 ms** gate. The guarded path now uses an estimated margin away from limits and flushes/rechecks before commit near a limit. `cargo test --release --offline --locked -p aelia --test perception_load -- --ignored --nocapture` passed after that change (p95 **17.180 ms**) and after the reader-contention fix below (p95 **23.104 ms**, p50 **2.591 ms**, p99 **32.458 ms**). The final run offered/accepted 1,000 inputs, completed 1,001 including the greeting, and reported zero refusals/errors, one cold-start possible gap and two synthetic transport stalls. Offered-input p95 was **3.501 s**; pause took **0.788 ms**. These are local synthetic results with no external service or model.
+
+A separate real SQLite regression reproduced **287.788 ms** waiting for a reader that held a snapshot during WAL truncation. Maintenance now attempts truncation without the normal writer busy wait, remeasures, and stays retryable until all resume thresholds and storage health pass. The test verifies no committed data is lost and the same refused command succeeds after the reader releases its snapshot. The free-space refusal test uses a configured threshold above available space instead of filling the filesystem. Watermarks and receipt margins are admission controls, not a preallocated reserve, quota, or verified hard-disk-failure guarantee.
+
+### Guarded ingress remeasurement (2026-12-15)
+
+Two three-run releases of the unchanged benchmark each missed the 25 ms decoded-ingress p95 threshold once: **25.080 ms** and **25.158 ms**, including the repeat without concurrent repository checks. The misses had Telegram decode-to-terminal p95 **33.877 ms** and **32.471 ms**; commit p95 was **1.158 ms** and **1.050 ms**, respectively. These separately computed percentiles locate the larger backlog; they do not isolate every source of host variance.
+
+The guarded path now reuses prepared statements for participation, state adoption, and storage measurements. It does not cache measurement results or change transaction size, watermarks, checkpoint/durability rules, or acceptance predicates. The five targeted suites passed **52/52**, including WAL pressure and atomic prefix rollback. The same `cargo bench --offline --locked -p aelia --bench perception` then passed all three repetitions: decoded p95 **21.330 / 20.192 / 20.464 ms**, p99 **28.595 / 26.957 / 26.819 ms**, Telegram backlog p95 **27.720 / 26.037 / 25.865 ms**, and pause **2.746 / 1.512 / 0.621 ms**. Each run completed 1,000 offered inputs plus one greeting, with no refusal/error, one cold-start gap and two synthetic stalls. Offered-input p95 remained **3.512–3.534 s**. These are local synthetic results, not evidence of production capacity or reliable improvement on other hardware.

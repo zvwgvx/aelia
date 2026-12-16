@@ -391,7 +391,15 @@ pins these without changing production code:
   `--profile sdk-minimal --patch deploy/dsh/profile.patch.yml
   --dump-config` (byte-identical, exit 0).
 
-## 11. Capability matrix delta (`docs/architecture/aelia-capabilities.md`)
+## 11. 2026-12-15 pinned initialization follow-up
+
+The cached `bb6cdc3…` fixture matched the sdk-minimal bundle hash in §1. `deploy/dsh/isolation-probe.patch.yml` disables native shell, terminal, file, MCP, attachments, capture upload and JSONL session persistence/checkpoint rows. The pinned `session-data-persisted` service has a verified upstream branch that creates in-memory session data when `sessionPersistence` is absent; no second session engine was written.
+
+`pinned_dsh_loopback_turn_has_no_native_tools_or_session_log` boots the actual pinned SDK CLI in fresh private directories with environment cleared, and points the real model adapter at a loopback SSE fixture. The model request had zero advertised tools; the synthetic turn settled as `OK` with `Some(10)` reported tokens; after exit there was no session log and no prompt sentinel in the probe home or work directory. It also found two real wire defects: the SDK CLI rejected the fixture-only `--` separator, and could send the inbox receipt before the `session/query` RPC response. The adapter now buffers bounded early frames for the matching session, and still requires matching message ID, turn end, idle and wait response before completion.
+
+**ContractPass against the pinned runtime and a synthetic model endpoint, not LivePass.** No real credentials or external inference were used. `start` still refuses non-fixture profiles; the real loopback probe submits only fixed synthetic text. No per-turn cancellation or token-delta notification is exposed on the pinned SDK JSON-RPC wire, and the normal composition still requires tokenizer, approved retention and typed mediation policy evidence before transient inference. Nothing is production enabled.
+
+## 12. Capability matrix delta (`docs/architecture/aelia-capabilities.md`)
 
 Link only (freeze at Task 21): DSHarness row moves from "public evidence
 only" to "G-D0 probed — Callback, R1/R2 refusals open". Hindsight row

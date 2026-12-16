@@ -269,10 +269,10 @@ Docker/Colima were available (`docker 29.10.2`, Colima running aarch64,
 absent). No images were present locally (`docker images` empty) and no
 container was started.
 
-### Blocker (precise)
+### Generative preflight blocker
 
-The live preflight cannot run because **no credentials are present in this
-environment's secret references**. Verified by name only (values never
+The December 14 generative preflight did not run because the required
+secret references were not visible to that invocation. Verified by name only (values never
 read/printed): `HINDSIGHT_DB_PASSWORD`, `HINDSIGHT_API_KEY`,
 `AELIA_INFERENCE_BASE_URL`, `AELIA_INFERENCE_API_KEY`,
 `AELIA_INFERENCE_MODEL`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` are all
@@ -288,7 +288,43 @@ already present; otherwise produce compile-checked ignored tests plus a
 precise blocker record and do not fake a live pass"), the live run is
 recorded as **BLOCKED**, not passed.
 
-### Unblock checklist (G-H1 → LivePass, per scope)
+### Isolated pinned deployment (2026-12-15)
+
+Both OCI index digests resolved to local `linux/arm64` images. The API image's version and revision labels matched the pin; no independent signature was verified. Disposable services ran on an internal network with no published ports; a loopback relay exposed only the API to the Rust test. PostgreSQL reported **18.7**, pgvector **1.0.0**, and the API **1.3.2**. An independently generated tenant key was required for the bank API; authenticated writes, readback, and reset passed in two new banks. A single tenant key could access both banks; this is not per-bank authorization.
+
+With `HINDSIGHT_API_LLM_PROVIDER=none`, offline bundled `BAAI/bge-small-en-v1.5` and `hindsight-ai/hs-rerank-1` served chunks-only recall. With the isolated endpoint and secret references supplied, the result of `cargo test --offline --locked -p aelia --test hindsight_preflight conformance_outbox_recall_late_retain_and_reconcile_after_restart -- --ignored --nocapture` was **1 passed, 0 failed, 6 filtered** (3.67 s). The production Rust worker's leased retain, GET poll, and scoped recall took **746.53 ms** and **710.77 ms** for the two initial documents; these are end-to-end smoke samples, not recall latency percentiles. The other bank's synthetic sentinel did not appear in recall. One retain was accepted before source suppression and settled afterward. The remote document was visible to the probe, while canonical reads excluded it. After reopening SQLite, reconciliation removed both suppressed documents and preserved the second bank's recall. Neither provider process was restarted, and the order of the remote write relative to source suppression was not measured.
+
+`LivePass` applies only to this policy, storage, retrieval, and reconciliation path. No Ember inference, extraction, reflect, mental-model refresh, independent restore cutover or §17.2 evaluation ran. The configured Muse Ember route and secret reference were not visible in the inspected AELIA sources. The Compose generative deployment was not started, and runtime ingestion remains off.
+
+### Provider interruption under record pressure (2026-12-15)
+
+The same isolated chunks-only deployment ran `cargo test --offline --locked -p aelia --test hindsight_preflight conformance_poll_survives_provider_outage_and_storage_pressure -- --ignored --nocapture`: **1 passed, 0 failed, 8 filtered** (1.16 s). With one real retain accepted, a private test driver suspended only the disposable Hindsight API/worker container. It left PostgreSQL running and did not replace any response. The worker recorded the failed GET poll as retryable with the same operation ID; canonical scoped recall returned `Unavailable` and the retained source remained intact but was not marked indexed.
+
+The Controller acknowledged **six** local greetings before record pressure gave **one** explicit retryable refusal; pause returned in **1.743 ms**. After SQLite/coordinator restart and provider resume, two further GET polls settled that same operation while ordinary admission remained blocked. The first could still return pending; success requires the durable terminal state and exact scoped source provenance. Observed index readiness took **469.611 ms** from after provider resume through coordinator start, settlement and status polling. The failed recall took **18.238 ms**; the separate completed, grounded recall took **125.755 ms**. These are single samples with an injected logical retry clock, not a retry-wall-time estimate or latency distribution.
+
+After adding private memory status, the same probe passed again (**1/1**, 1.11 s): one retrying retain and zero current projections during suspension, then zero retrying and one current projection at the expected source sequence. It again observed six greetings, one refusal and two recovery polls. Pause was **1.784 ms**, failed recall **17.229 ms**, observed recovery **463.502 ms**, and completed recall **105.259 ms**. The timings do not establish an improvement from the diagnostics change.
+
+To reproduce, use a new disposable pinned stack and an empty private absolute directory in `AELIA_HINDSIGHT_OUTAGE_DIR`, in addition to the normal live preflight environment. The driver acknowledges `suspend` with `suspended` after pausing only the API/worker and `resume` with `resumed` after unpausing it. Never point this probe at a shared service. This `LivePass` covers a temporary provider suspension and recovery of an already-submitted chunks-only retain. It does not verify process/container replacement, a database restart, a failed initial POST or delete, or a live model outage. The successful run cleaned up the isolated services and network.
+
+### Task-fenced investigation (2026-12-15)
+
+The [two-probe scenario](../../apps/aelia/tests/hindsight_preflight.rs) indexed the two conflicting seal reports from `chunks-v1` through the coordinator, then reopened the canonical store. Under one running task and a matching memory grant, the Controller's initial recall returned Rafa's report and a distinct counterevidence query returned Lei's report. Both came from real pinned Hindsight with current, scoped canonical provenance. The adopted state and journal head were unchanged. The two recalls and Controller checks took **386.012 ms** against a **3 s** task budget, with at most one retained source per read in this two-source scenario. This is one end-to-end sample, not a latency distribution.
+
+On a new isolated, chunks-only stack with the normal preflight environment, `cargo test --offline --locked -p aelia --test hindsight_preflight conformance_task_investigation_recovers_both_seal_reports -- --ignored --nocapture` passed **1/1** (9 filtered, 1.43 s). The plan and expected source order were fixed before the run. `LivePass` covers only retrieval of separately attributed reports under this plan. No model decided which report was true, adopted a belief, or ran a tool callback. Production Chat, generative synthesis, and full §17.2 comparison were not exercised.
+
+### Independent rebuild after retained restore (2026-12-15)
+
+Two sequential runs used the same pinned arm64 images, but independent disposable Hindsight and PostgreSQL instances, networks, tenant keys and database storage. The first indexed two attributed location reports, captured a retained checkpoint with two canonical belief revisions, and committed a source correction. The original document still returned HTTP 200 on the old provider before that stack was removed. Only the private synthetic SQLite authority and checkpoint crossed the phase boundary; no provider rows or volumes did.
+
+The second run applied the authority's deletion ledger before exposing the restored store. The old proposition remained redacted, the independently supported adoption survived, and the post-checkpoint replacement was outside the recovery cutoff. The restored branch remained paused and could not attach to a provider. An eligible format-1 package from that branch imported **one** experience and **one** current adopted belief into a third, clean SQLite directory. The production Rust retain/GET-poll worker created exactly one current projection on the fresh provider. The retained source was grounded on recall after target reopen; the old and out-of-cutoff documents were HTTP 404, and any candidates for their queries had only the eligible source's provenance. This is not an abstention result.
+
+`conformance_checkpoint_before_independent_rebuild` and `conformance_rebuild_from_restored_eligible_sources_only` each passed **1/1** (11 filtered; 2.08 s and 1.60 s). Observed retain-to-grounded-read time on the fresh target was **778.068 ms**, one chunks-only sample including polling and recall. Both disposable stacks, volumes and SQLite fixtures were cleaned up. This was a `LivePass` for the isolated restore→format-1 import→chunks reindex path, not full belief-history transfer, general replay, in-place promotion or generative equivalence.
+
+On 2026-12-16 the same two cases exercised [portable format 2](aelia-recovery.md#local-portable-history) on two more fresh stacks. Phase one passed **1/1** (2.95 s); phase two passed **1/1** (1.58 s), 11 filtered each. The target imported **one experience and two belief revisions**. After reopen both revisions matched the restored history, including redaction of the first proposition and the second revision's review and provenance. Exactly one retain was queued and indexed; neither the suppressed nor the post-cutoff text crossed in the package or appeared as a provider document. Current grounding and quarantine checks still passed. Retain-to-grounded-read was **751.824 ms**, one sample, not a throughput comparison. The disposable stacks, storage and fixtures were cleaned up.
+
+To repeat the current format-2 scenario, run the two opt-in cases in order against fresh pinned loopback stacks with the same private absolute `AELIA_HINDSIGHT_REBUILD_DIR` (initially empty) and a disposable `AELIA_HINDSIGHT_REBUILD_BANK` (`rebuild-…`). Do not attach them to a shared service. No inference, production activation or claim of general history portability changed.
+
+### Generative unblock checklist (G-H1 → LivePass, per scope)
 
 Supply values out-of-band through the environment (never in repo files):
 
@@ -317,15 +353,15 @@ Supply values out-of-band through the environment (never in repo files):
 
 | Capability | Pinned-API evidence | Status |
 |---|---|---|
-| Bank create / config GET+PATCH+DELETE | OpenAPI paths + `BankConfigResponse/Update` | Documented; PATCH readback **blocked-live** (test ready) |
-| Async retain + operation_id idempotency | `RetainRequest.operation_id`, `RetainResponse` | Documented; needs live probe (incl. 409 reuse case) |
-| Operation poll GET + terminal states | `OperationStatusResponse` | Documented; adapter currently POST-polls (Task 16 fix) |
-| Recall + provenance metadata round-trip | `RecallResult` | Documented; extractor preservation **blocked-live** |
-| Cross-bank isolation (2 scopes) | Bank-partitioned API + tenant source (§2) | Source-proven limitation; live leak test ready |
+| Bank create / config GET+PATCH+DELETE | OpenAPI paths + `BankConfigResponse/Update` | Authenticated readback/reset passed in the isolated deployment |
+| Async retain + operation_id idempotency | `RetainRequest.operation_id`, `RetainResponse` | Chunks-only asynchronous retain passed; 409 reuse and generative extraction unverified |
+| Operation poll GET + terminal states | `OperationStatusResponse` | Worker GET-poll to settled recall passed on the pinned deployment |
+| Recall + provenance metadata round-trip | `RecallResult` | Chunks-only source/revision/generation passed; generative extractor preservation unverified |
+| Cross-bank isolation (2 scopes) | Bank-partitioned API + tenant source (§2) | Scoped chunks-only recall passed; not a tenant security boundary |
 | Tenant-per-scope storage isolation | `ApiKeyTenantExtension` source | **Blocked**: requires custom extension or per-scope deployment |
 | Reflect + `based_on` evidence | `ReflectResponse`, `include.facts` gate | Documented; live evidence-field probe ready |
 | `bank_config_revision` from upstream | Absent in schema + source | **Blocked-by-upstream**: derive locally (§5) |
-| Document delete + counts | `DeleteDocumentResponse` | Documented; sync/async + post-delete reads **blocked-live** |
+| Document delete + counts | `DeleteDocumentResponse` | Worker reconciliation and post-delete 404 passed in chunks-only deployment; other deletion modes unverified |
 | Per-memory delete | No such endpoint | **Unsupported**: use document delete (Task 15 ledger maps scope→documents) |
 | Late-write after delete | Retain upsert-by-`document_id` | Documented risk; fencing required (Task 15) |
 
@@ -335,14 +371,15 @@ Supply values out-of-band through the environment (never in repo files):
   stack adapted from `/tmp/aelia-upstreams/evaluation/compose.yaml`
   (pgvector floating `pg18` tag replaced with the resolved index digest;
   Hindsight digest unchanged).
-- `apps/aelia/tests/hindsight_preflight.rs` — 6 ignored tests:
+- `apps/aelia/tests/hindsight_preflight.rs` — ten ignored tests:
   health/version, two-scope isolation+provenance, reflect evidence,
-  bank-config readback+local revision, delete+reconcile (incl. late-write
-  probe), env-gate shape. All live tests fail closed with `BLOCKED:`
-  messages when env refs are absent; base URL must be loopback.
+  bank-config readback+local revision, delete+reconcile, env-gate shape,
+  leased outbox/recall/restart conformance, frozen chunks-only evaluation,
+  provider interruption under storage pressure, and task-fenced investigation.
+  Live tests require opt-in environment references and a loopback base URL.
 - This document.
 
-No production code was changed. The existing disabled-by-default adapter
-remains the hermetic contract (`ContractPass` via `memory_service.rs` /
-`provider_adapters.rs` fake transports); nothing here enables ingestion,
-and no secret value was written to any file or log.
+The provider adapter remains disabled by default. Loopback/fixture tests
+(`memory_service.rs`, `provider_adapters.rs`, `investigation.rs`) establish
+contracts independently of the scoped live results; neither enables ingestion.
+No production secret value was written to any file or log.
