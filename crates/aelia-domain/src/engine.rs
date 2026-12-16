@@ -1,10 +1,15 @@
 use crate::{AttemptRef, EntityId};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub const ENGINE_MEMORY_MAX_CALLS: usize = 4;
+pub const ENGINE_MEMORY_MAX_QUERY_BYTES: usize = 2_048;
+pub const ENGINE_MEMORY_MAX_RESULT_BYTES: usize = 24 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct EngineRequest {
     pub attempt: AttemptRef,
     pub entity: EntityId,
     pub session_id: String,
+    pub system_prompt: Option<String>,
     pub prompt: String,
     pub context_ref: String,
     pub identity_revision: u64,
@@ -34,7 +39,30 @@ pub trait MediationSink {
     fn on_mediation_request(&mut self, request: &MediationRequest);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineFailure {
+    Failed,
+    Exhausted,
+    Cancelled,
+    TimedOut,
+    InvalidOutput,
+    MissingFinalResponse,
+}
+
+impl EngineFailure {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "terminal_failure",
+            Self::Exhausted => "generation_exhausted",
+            Self::Cancelled => "engine_cancelled",
+            Self::TimedOut => "provider_timeout",
+            Self::InvalidOutput => "invalid_structured_output",
+            Self::MissingFinalResponse => "missing_final_response",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum EngineResult {
     Completed {
         attempt: AttemptRef,
@@ -50,6 +78,47 @@ pub enum EngineResult {
         attempt: AttemptRef,
         reason: String,
     },
+    TerminalFailure {
+        attempt: AttemptRef,
+        failure: EngineFailure,
+        usage_tokens: Option<u64>,
+    },
+}
+
+impl std::fmt::Debug for EngineResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Completed {
+                attempt,
+                text,
+                usage_tokens,
+                ..
+            } => f
+                .debug_struct("Completed")
+                .field("attempt", attempt)
+                .field("text_bytes", &text.len())
+                .field("usage_tokens", usage_tokens)
+                .finish(),
+            Self::Uncertain { attempt, .. } => f
+                .debug_struct("Uncertain")
+                .field("attempt", attempt)
+                .finish(),
+            Self::Rejected { attempt, .. } => f
+                .debug_struct("Rejected")
+                .field("attempt", attempt)
+                .finish(),
+            Self::TerminalFailure {
+                attempt,
+                failure,
+                usage_tokens,
+            } => f
+                .debug_struct("TerminalFailure")
+                .field("attempt", attempt)
+                .field("failure", failure)
+                .field("usage_tokens", usage_tokens)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +134,145 @@ pub enum EngineCancelStatus {
     Uncertain,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    pub profile_revision: Option<&'static str>,
+    pub native_tools_mediated: bool,
+    pub capture_off_verified: bool,
+    pub session_retention_verified: bool,
+    pub token_budget_verified: bool,
+    pub streaming: bool,
+    pub per_turn_cancel: bool,
+}
+
+impl EngineCapabilities {
+    pub const fn allows_transient(self) -> bool {
+        self.native_tools_mediated
+            && self.capture_off_verified
+            && self.session_retention_verified
+            && self.token_budget_verified
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapabilityKind {
+    ToolPropose,
+    OwnerQuestion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineCapabilityRequest {
+    pub attempt: AttemptRef,
+    pub session_id: String,
+    pub kind: CapabilityKind,
+    pub name: Option<String>,
+    pub call_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EngineMemoryRequest {
+    pub attempt: AttemptRef,
+    pub session_id: String,
+    pub call_id: String,
+    pub query: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EngineMemoryEvidence {
+    pub text: String,
+    pub provenance: crate::Provenance,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum EngineMemoryOutcome {
+    Evidence(Vec<EngineMemoryEvidence>),
+    Empty,
+    Denied,
+    Unavailable,
+    StaleAttempt,
+    Deadline,
+    BudgetExhausted,
+}
+
+pub trait CapabilitySink: Send {
+    fn rejected(&mut self, request: EngineCapabilityRequest);
+
+    fn investigate(
+        &mut self,
+        _request: EngineMemoryRequest,
+        _remaining: std::time::Duration,
+    ) -> EngineMemoryOutcome {
+        EngineMemoryOutcome::Denied
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    Chunk {
+        attempt: AttemptRef,
+        sequence: u64,
+        text: String,
+    },
+    Usage {
+        attempt: AttemptRef,
+        total_tokens: u64,
+    },
+}
+
+pub trait EngineEventSink {
+    fn observe(&mut self, event: EngineEvent) -> Result<(), crate::ProviderError>;
+}
+
 pub trait EnginePort {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities::default()
+    }
+    fn prepare_session(
+        &mut self,
+        _request: &EngineRequest,
+    ) -> Result<Option<String>, crate::ProviderError> {
+        Ok(None)
+    }
     fn execute(&mut self, request: &EngineRequest) -> Result<EngineResult, crate::ProviderError>;
+    fn execute_with_capabilities(
+        &mut self,
+        request: &EngineRequest,
+        _sink: &mut dyn CapabilitySink,
+    ) -> Result<EngineResult, crate::ProviderError> {
+        self.execute(request)
+    }
+    fn execute_with_events(
+        &mut self,
+        request: &EngineRequest,
+        sink: &mut dyn EngineEventSink,
+    ) -> Result<EngineResult, crate::ProviderError> {
+        let result = self.execute(request)?;
+        if let EngineResult::Completed {
+            attempt,
+            text,
+            usage_tokens,
+            ..
+        } = &result
+        {
+            if *attempt != request.attempt {
+                return Err(crate::ProviderError::StaleAttempt);
+            }
+            if !text.is_empty() {
+                sink.observe(EngineEvent::Chunk {
+                    attempt: *attempt,
+                    sequence: 0,
+                    text: text.clone(),
+                })?;
+            }
+            if let Some(total_tokens) = usage_tokens {
+                sink.observe(EngineEvent::Usage {
+                    attempt: *attempt,
+                    total_tokens: *total_tokens,
+                })?;
+            }
+        }
+        Ok(result)
+    }
     fn cancel(&mut self, attempt: AttemptRef) -> Result<EngineCancelStatus, crate::ProviderError>;
     fn health(&self) -> Result<EngineHealth, crate::ProviderError>;
 }

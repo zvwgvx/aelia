@@ -1,4 +1,4 @@
-use crate::EntityId;
+use crate::{ConversationScope, EntityId, SourceEventIdentity, valid_perception_id};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retention {
@@ -51,6 +51,7 @@ pub struct EventProvenance {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventScope {
     pub visibility: String,
+    pub conversation: Option<ConversationScope>,
     pub retention_class: RetentionClass,
     pub memory_eligible: bool,
 }
@@ -74,11 +75,13 @@ pub struct EventDraft {
     pub kind: String,
     pub base_state_revision: Option<u64>,
     pub task_ref: Option<String>,
+    pub task_attempt_ref: Option<String>,
     pub context_ref: Option<String>,
-    pub occurred_at: u64,
+    pub occurred_at: Option<u64>,
     pub observed_at: u64,
     pub ingested_at: u64,
     pub source: EventSource,
+    pub source_identity: SourceEventIdentity,
     pub correlation_id: Option<String>,
     pub causation_id: Option<String>,
     pub provenance: EventProvenance,
@@ -98,7 +101,7 @@ impl EventDraft {
     /// Pre-transaction validation. Returns `CommitError::InvalidInput` for a
     /// missing/blank scope, kind, source or provenance field.
     pub fn validate(&self) -> Result<(), CommitError> {
-        if self.schema_version == 0
+        if self.schema_version != 1
             || !valid_envelope_id(&self.event_id)
             || !valid_envelope_id(&self.kind)
             || !valid_envelope_id(&self.source.adapter_id)
@@ -107,8 +110,17 @@ impl EventDraft {
             || self.scope.visibility.trim().is_empty()
             || !valid_envelope_id(&self.scope.visibility)
             || self.provenance.source_ref.trim().is_empty()
-            || (matches!(self.payload, EventPayload::StateChanged { .. })
-                && self.base_state_revision.is_none())
+            || self.provenance.verification.trim().is_empty()
+            || self.task_attempt_ref.is_some() && self.task_ref.is_none()
+            || self
+                .scope
+                .conversation
+                .as_ref()
+                .is_some_and(|scope| !scope.is_valid())
+            || (self.scope.visibility == "local") != self.scope.conversation.is_none()
+            || matches!(&self.source_identity, SourceEventIdentity::Stable(id) if !valid_perception_id(id))
+            || matches!(&self.payload, EventPayload::StateChanged { .. })
+                != self.base_state_revision.is_some()
         {
             return Err(CommitError::InvalidInput);
         }
@@ -135,10 +147,13 @@ pub struct EventEnvelope {
     pub identity_revision: u64,
     pub base_state_revision: Option<u64>,
     pub task_ref: Option<String>,
+    pub task_attempt_ref: Option<String>,
     pub context_ref: Option<String>,
-    pub occurred_at: u64,
+    pub occurred_at: Option<u64>,
     pub observed_at: u64,
+    pub ingested_at: u64,
     pub source: EventSource,
+    pub source_identity: SourceEventIdentity,
     pub correlation_id: Option<String>,
     pub causation_id: Option<String>,
     pub provenance: EventProvenance,
@@ -216,6 +231,17 @@ pub enum CanonicalCommand {
         text: String,
         retention: Retention,
     },
+    CorrectLocalExperience {
+        key: String,
+        source_sequence: u64,
+        text: String,
+    },
+    RetainLocalPresentation {
+        key: String,
+        delivery: crate::DeliveryId,
+        rendered_text: String,
+        purpose: String,
+    },
     /// Full-envelope commit. `jobs` are inserted into the shared outbox in
     /// the same transaction as the event.
     Envelope {
@@ -230,6 +256,8 @@ impl CanonicalCommand {
         match self {
             Self::SetState { key, .. }
             | Self::Experience { key, .. }
+            | Self::CorrectLocalExperience { key, .. }
+            | Self::RetainLocalPresentation { key, .. }
             | Self::Envelope { key, .. } => key,
         }
     }

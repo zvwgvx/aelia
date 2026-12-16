@@ -61,6 +61,497 @@ fn config_file_is_explicit_and_unknown_fields_do_not_create_a_database() {
     );
 }
 
+#[test]
+fn config_with_literal_secret_is_rejected_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "entity_id = \"from-config\"\nstate_dir = {:?}\n\
+             [engine.routes.\"agent.primary\"]\nenabled = true\nmodel = \"some-model\"\n\
+             base_url = \"http://127.0.0.1:20128\"\napi_key_ref = \"sk-literal-secret-value\"\n",
+            path
+        ),
+    )
+    .unwrap();
+    let rejected = cli(dir.path(), &["init", "--config", config.to_str().unwrap()]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("secret must be a reference"),
+        "stderr must name the secret-ref rule: {stderr}"
+    );
+    assert!(!stderr.contains("sk-literal-secret-value"));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_config_fails_closed_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let real = dir.path().join("real.toml");
+    std::fs::write(
+        &real,
+        format!("entity_id = \"from-config\"\nstate_dir = {:?}\n", path),
+    )
+    .unwrap();
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let rejected = cli(dir.path(), &["init", "--config", link.to_str().unwrap()]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn oversize_config_fails_closed_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let config = dir.path().join("big.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "entity_id = \"from-config\"\nstate_dir = {:?}\n#{}",
+            path,
+            "p".repeat(70_000)
+        ),
+    )
+    .unwrap();
+    let rejected = cli(dir.path(), &["init", "--config", config.to_str().unwrap()]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn root_dotenv_is_never_auto_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    std::fs::write(
+        dir.path().join(".env"),
+        "AELIA_ENTITY_ID=from-dotenv\nAELIA_STATE_DIR=/nonexistent-dotenv-state\n",
+    )
+    .unwrap();
+    let init = cli(dir.path(), &["init", "--state-dir", path.to_str().unwrap()]);
+    assert!(init.status.success(), "{init:?}");
+    let status = cli(dir.path(), &["status", path.to_str().unwrap()]);
+    assert!(status.status.success(), "{status:?}");
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        text.starts_with("entity=aelia\n"),
+        "default entity must win over .env: {text}"
+    );
+    assert!(!Path::new("/nonexistent-dotenv-state").exists());
+}
+
+#[test]
+fn declared_env_overrides_file_and_flag_overrides_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let from_env_path = dir.path().join("from-env");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "entity_id = \"file-entity\"\nstate_dir = {:?}\n",
+            from_env_path
+        ),
+    )
+    .unwrap();
+    let init = cli_env(
+        dir.path(),
+        &["init", "--config", config.to_str().unwrap()],
+        &[("AELIA_ENTITY_ID", "env-entity")],
+    );
+    assert!(init.status.success(), "{init:?}");
+    let status = cli(dir.path(), &["status", from_env_path.to_str().unwrap()]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .starts_with("entity=env-entity\n")
+    );
+
+    let from_flag_path = dir.path().join("from-flag");
+    std::fs::write(
+        &config,
+        format!(
+            "entity_id = \"file-entity\"\nstate_dir = {:?}\n",
+            from_flag_path
+        ),
+    )
+    .unwrap();
+    let init = cli_env(
+        dir.path(),
+        &[
+            "init",
+            "--config",
+            config.to_str().unwrap(),
+            "--entity-id",
+            "flag-entity",
+        ],
+        &[("AELIA_ENTITY_ID", "env-entity")],
+    );
+    assert!(init.status.success(), "{init:?}");
+    let status = cli(dir.path(), &["status", from_flag_path.to_str().unwrap()]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .starts_with("entity=flag-entity\n")
+    );
+}
+
+#[test]
+fn init_prints_redacted_config_without_secret_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "entity_id = \"from-config\"\nstate_dir = {:?}\n\
+             [engine.routes.\"agent.primary\"]\nmodel = \"some-model\"\n\
+             api_key_ref = \"env:AELIA_INFERENCE_API_KEY\"\n",
+            path
+        ),
+    )
+    .unwrap();
+    let init = cli_env(
+        dir.path(),
+        &["init", "--config", config.to_str().unwrap()],
+        &[("AELIA_INFERENCE_API_KEY", "test-secret-value-xyz")],
+    );
+    assert!(init.status.success(), "{init:?}");
+    let stdout = String::from_utf8(init.stdout).unwrap();
+    assert!(stdout.contains("agent.primary"), "stdout: {stdout}");
+    assert!(stdout.contains("env:AELIA_INFERENCE_API_KEY"));
+    assert!(
+        !stdout.contains("test-secret-value-xyz"),
+        "resolved secret must never be displayed: {stdout}"
+    );
+}
+
+#[test]
+fn configured_local_text_commits_a_distinct_canonical_source_on_each_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!("entity_id = \"from-config\"\nstate_dir = {:?}\n", path),
+    )
+    .unwrap();
+    let run = |address| {
+        cli(
+            dir.path(),
+            &[
+                "local-text",
+                "--config",
+                config.to_str().unwrap(),
+                "sam",
+                address,
+                "hello",
+            ],
+        )
+    };
+    let entity = aelia_domain::EntityId::new("from-config");
+    let observed = run("someone-else");
+    assert!(observed.status.success(), "{observed:?}");
+    assert_eq!(observed.stdout, b"observe\n");
+    let sequence = {
+        let store = aelia_infra::storage::SqliteStore::open(&path, &entity).unwrap();
+        let record = store
+            .participation_for_source("local:cli-local-text:0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.decision.outcome,
+            aelia_domain::DecisionOutcome::Observe
+        );
+        store.head().unwrap().sequence
+    };
+
+    let addressed = run("from-config");
+    assert!(addressed.status.success(), "{addressed:?}");
+    assert_eq!(addressed.stdout, b"respond\nHello.\n");
+    let store = aelia_infra::storage::SqliteStore::open(&path, &entity).unwrap();
+    let record = store
+        .participation_for_source(&format!("local:cli-local-text:{sequence}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.decision.recipient,
+        Some(aelia_domain::ActorId::new("sam"))
+    );
+    assert_eq!(
+        record.decision.outcome,
+        aelia_domain::DecisionOutcome::Respond
+    );
+}
+
+#[test]
+fn configured_entry_points_refuse_an_unverified_engine_before_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\n[engine.routes.\"agent.primary\"]\nenabled = true\n\
+             model = \"fixture\"\napi_key_ref = \"env:AELIA_INFERENCE_API_KEY\"\n",
+            path
+        ),
+    )
+    .unwrap();
+    for command in ["local-text", "chat", "serve"] {
+        let mut args = vec![command, "--config", config.to_str().unwrap()];
+        if command == "local-text" {
+            args.extend(["sam", "aelia", "hello"]);
+        }
+        let output = cli(dir.path(), &args);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Engine activation is blocked"));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn explicit_owner_retention_and_correction_use_the_canonical_writer() {
+    use aelia_infra::storage::SqliteStore;
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let state = path.to_str().unwrap();
+    let record = |args: &[&str], payload: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
+            .env_clear()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(payload);
+        child.wait_with_output().unwrap()
+    };
+    let consent = ["memory", "retain", "witness-1", "--index-eligible"];
+    let admit = [consent.as_slice(), &[state, "field-observer"]].concat();
+    let original = b"Tavi reported the gate open without verification.";
+    let absent = record(&admit, original);
+    assert!(!absent.status.success() && !path.exists());
+    let entity = aelia_domain::EntityId::new("field-observer");
+    let init = cli(dir.path(), &["init", state, entity.as_str()]);
+    assert!(init.status.success(), "{init:?}");
+    let wrong = record(
+        &[consent.as_slice(), &[state, "other-entity"]].concat(),
+        original,
+    );
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("EntityMismatch"));
+    let locked = SqliteStore::open(&path, &entity).unwrap();
+    let head = locked.head().unwrap();
+    let refused = record(&admit, original);
+    assert!(!refused.status.success());
+    assert_eq!(locked.head().unwrap(), head);
+    drop(locked);
+    for (args, text) in [
+        (
+            &["memory", "retain", "witness-1", state, entity.as_str()][..],
+            &original[..],
+        ),
+        (
+            &["memory", "retain", "witness-1", "--index-eligible", state][..],
+            &original[..],
+        ),
+        (&admit[..], &b" \n"[..]),
+        (&admit[..], &b"\xff"[..]),
+        (&admit[..], &vec![b'x'; 64_001][..]),
+    ] {
+        let refused = record(args, text);
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        assert_eq!(SqliteStore::inspect_existing(&path).unwrap().1, head);
+    }
+    let first = record(&admit, original);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(first.stdout, b"status=applied\nsequence=1\n");
+    let duplicate = record(&admit, original);
+    assert!(duplicate.status.success(), "{duplicate:?}");
+    assert_eq!(duplicate.stdout, b"status=duplicate\nsequence=1\n");
+    assert!(!record(&admit, b"a different report").status.success());
+
+    let correction = [
+        "memory",
+        "correct",
+        "retraction-1",
+        "1",
+        state,
+        entity.as_str(),
+    ];
+    let replacement = b"Tavi retracted the report: the latch was not visible.";
+    let corrected = record(&correction, replacement);
+    assert!(corrected.status.success(), "{corrected:?}");
+    let output = String::from_utf8(corrected.stdout).unwrap();
+    let (status, sequence) = output.trim_end().split_once("\nsequence=").unwrap();
+    assert_eq!(status, "status=applied");
+    let sequence = sequence.parse::<u64>().unwrap();
+    assert!(sequence > 1);
+    let duplicate = record(&correction, replacement);
+    assert!(duplicate.status.success(), "{duplicate:?}");
+    assert_eq!(
+        duplicate.stdout,
+        format!("status=duplicate\nsequence={sequence}\n").as_bytes()
+    );
+    let store = SqliteStore::open(&path, &entity).unwrap();
+    assert_eq!(store.head().unwrap().state_revision, head.state_revision);
+    assert!(store.suppression_generation(1).unwrap() > 0);
+    assert_eq!(store.read_retained(1).unwrap(), None);
+    assert_eq!(
+        store.read_retained(sequence).unwrap().as_deref(),
+        std::str::from_utf8(replacement).ok()
+    );
+    assert_eq!(store.memory_diagnostics(0).unwrap().queued_retains, 1);
+}
+
+#[test]
+fn explicit_owner_belief_review_tracks_correction_and_retraction() {
+    use aelia_domain::{
+        BeliefConfidence, BeliefReason, BeliefStatus, CanonicalCommand, EntityId, MemoryBinding,
+        Retention,
+    };
+    use aelia_infra::storage::SqliteStore;
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let state = path.to_str().unwrap();
+    let run = |args: &[&str]| cli(dir.path(), args);
+    let bind = ["memory", "bind", "juniper", state];
+    let adopt = ["belief", "adopt", "reported-open", "1", state];
+    assert!(!run(&bind).status.success());
+    assert!(!run(&adopt).status.success());
+    assert!(!path.exists());
+
+    let entity = EntityId::new("aelia");
+    let claim = "Tavi reported the latch open but did not independently verify it.";
+    let mut store = SqliteStore::open(&path, &entity).unwrap();
+    for (key, retention) in [
+        ("report", Retention::IndexEligible),
+        ("journal", Retention::Journal),
+    ] {
+        store
+            .commit(&CanonicalCommand::Experience {
+                key: key.into(),
+                source: "local-operator-report".into(),
+                text: claim.into(),
+                retention,
+            })
+            .unwrap();
+    }
+    let before = store.head().unwrap();
+    assert!(
+        !run(&bind).status.success(),
+        "binding bypassed the existing writer"
+    );
+    drop(store);
+    assert!(
+        !run(&adopt).status.success(),
+        "adoption implicitly bound a bank"
+    );
+    let bound = run(&bind);
+    assert!(bound.status.success(), "{bound:?}");
+    assert!(run(&bind).status.success());
+    assert!(!run(&["memory", "bind", "foreign", state]).status.success());
+    assert!(
+        !run(&["belief", "adopt", "journal", "2", state])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&["belief", "adopt", "absent", "3", state])
+            .status
+            .success()
+    );
+    assert_eq!(SqliteStore::inspect_existing(&path).unwrap().1, before);
+
+    let approved = run(&adopt);
+    assert!(approved.status.success(), "{approved:?}");
+    assert_eq!(approved.stdout, b"status=adopted\nrevision=1\nsequence=3\n");
+    assert!(!run(&adopt).status.success());
+    let binding = MemoryBinding {
+        bank: "juniper".into(),
+        revision: 1,
+        conversation: None,
+    };
+    let store = SqliteStore::open(&path, &entity).unwrap();
+    let initial = store
+        .belief_revision(&binding, "reported-open", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.proposition.as_deref(), Some(claim));
+    assert_eq!(initial.reason, BeliefReason::Reviewed);
+    assert_eq!(initial.confidence, BeliefConfidence::Provisional);
+    assert_eq!(initial.supporting.len(), 1);
+    assert_eq!(initial.supporting[0].source_id, "aelia:1");
+    assert_eq!(initial.supporting[0].source_revision, 1);
+    assert_eq!(initial.supporting[0].deletion_generation, 0);
+    assert_eq!(initial.supporting[0].scope, "juniper");
+    assert_eq!(store.head().unwrap().state_revision, 1);
+    assert_eq!(store.memory_diagnostics(0).unwrap().current_projections, 0);
+    drop(store);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
+        .env_clear()
+        .args(["memory", "correct", "retraction", "1", state])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Tavi retracted the report; the latch was not visible.")
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(
+        !run(&["belief", "adopt", "obsolete", "1", state])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&["belief", "retract", "reported-open", "2", state])
+            .status
+            .success()
+    );
+    let retracted = run(&["belief", "retract", "reported-open", "1", state]);
+    assert!(retracted.status.success(), "{retracted:?}");
+    assert_eq!(
+        retracted.stdout,
+        b"status=retracted\nrevision=2\nsequence=6\n"
+    );
+    let store = SqliteStore::open(&path, &entity).unwrap();
+    assert_eq!(store.head().unwrap().state_revision, 3);
+    assert!(
+        store
+            .adopted_belief(&binding, "reported-open")
+            .unwrap()
+            .is_none()
+    );
+    let old = store
+        .belief_revision(&binding, "reported-open", 1)
+        .unwrap()
+        .unwrap();
+    assert!(old.redacted && old.proposition.is_none());
+    let latest = store
+        .belief_revision(&binding, "reported-open", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.status, BeliefStatus::Retracted);
+    assert_eq!(latest.supporting, initial.supporting);
+    assert_eq!(store.memory_diagnostics(0).unwrap().queued_retains, 1);
+}
+
 fn cli(cwd: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
@@ -68,4 +559,13 @@ fn cli(cwd: &Path, args: &[&str]) -> std::process::Output {
         .current_dir(cwd)
         .output()
         .unwrap()
+}
+
+fn cli_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aelia"));
+    command.env_clear().args(args).current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
 }

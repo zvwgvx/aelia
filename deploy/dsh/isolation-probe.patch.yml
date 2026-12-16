@@ -1,0 +1,25 @@
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- id: attachment-local
+  disabled: true
+- id: image-offload
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: sessions
+  disabled: true
+- id: session-checkpoint-policy
+  disabled: true
+- id: sandbox-policy
+  config:
+    mode: read-only

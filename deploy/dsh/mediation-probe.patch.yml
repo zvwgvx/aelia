@@ -1,0 +1,16 @@
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: working-directory-context
+  disabled: true
+- id: session-title
+  disabled: true
+- id: llm-retry
+  disabled: true
+- id: compaction-basic
+  disabled: true
+- id: sdk-jsonrpc-server
+  disabled: true
+- insert:
+    - id: aelia-memory-bridge
+      name: ./memory-bridge.mjs
+      inject: [agents, tools, systemPrompt, sdkAppStartup, loader, llm]

@@ -1,133 +1,327 @@
 use aelia_domain::ProviderError;
-use std::io::{Read, Write};
+use reqwest::{Method, StatusCode, Url, blocking::Client};
+use std::io::{self, Read};
 use std::time::Duration;
 
-/// Deliberately tiny HTTP/1.1 JSON transport for local fixture probes.
-/// Production remote routes need TLS, bounded streaming and cancellation;
-/// this adapter boundary refuses to start a remote call unless explicitly configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteTransportError {
+    Retryable,
+    DocumentNotFound,
+    Unverified,
+}
+
 pub trait ProviderTransport {
     fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String>;
+    fn post_json_bounded(
+        &self,
+        _path: &str,
+        _body: &serde_json::Value,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        Err("per-request deadline not supported by this transport".into())
+    }
     /// GET variant (operation polling). Default fails closed so fakes that
     /// only model POST cannot silently satisfy a GET contract.
     fn get_json(&self, _path: &str) -> Result<serde_json::Value, String> {
         Err("GET not supported by this transport".into())
     }
+    fn get_delete_target_json(
+        &self,
+        _path: &str,
+    ) -> Result<serde_json::Value, DeleteTransportError> {
+        Err(DeleteTransportError::Unverified)
+    }
+    fn delete_json(&self, _path: &str) -> Result<serde_json::Value, DeleteTransportError> {
+        Err(DeleteTransportError::Unverified)
+    }
+}
+
+const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ERROR_BYTES: u64 = 4 * 1024;
+
+struct RequestError {
+    message: &'static str,
+    retryable: bool,
+    document_not_found: bool,
+}
+
+impl From<RequestError> for DeleteTransportError {
+    fn from(error: RequestError) -> Self {
+        if error.retryable {
+            Self::Retryable
+        } else if error.document_not_found {
+            Self::DocumentNotFound
+        } else {
+            Self::Unverified
+        }
+    }
+}
+
+impl From<&'static str> for RequestError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            retryable: false,
+            document_not_found: false,
+        }
+    }
 }
 
 pub struct HttpTransport {
-    base_url: String,
-    api_key: String,
+    base_url: Url,
+    authorization: reqwest::header::HeaderValue,
+    client: Client,
     timeout: Duration,
 }
 
 impl HttpTransport {
     pub fn new(base_url: String, api_key: String) -> Result<Self, ProviderError> {
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
-            || api_key.is_empty()
+        Self::with_deadline(base_url, api_key, Duration::from_secs(5))
+    }
+
+    pub fn with_deadline(
+        base_url: String,
+        api_key: String,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
+        if api_key.is_empty() || api_key.len() > 8192 {
+            return Err(ProviderError::InvalidRequest);
+        }
+        Self::with_authorization(&base_url, &format!("Bearer {api_key}"), timeout)
+    }
+
+    pub(crate) fn with_authorization(
+        base_url: &str,
+        authorization: &str,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
+        let base_url = Url::parse(base_url).map_err(|_| ProviderError::InvalidRequest)?;
+        let loopback = base_url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host().is_none()
+            || (base_url.scheme() == "http" && !loopback)
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+            || base_url.fragment().is_some()
+            || base_url.query().is_some()
+            || authorization.is_empty()
+            || authorization.len() > 8_208
+            || timeout.is_zero()
         {
             return Err(ProviderError::InvalidRequest);
         }
+        let mut authorization = reqwest::header::HeaderValue::from_str(authorization)
+            .map_err(|_| ProviderError::InvalidRequest)?;
+        authorization.set_sensitive(true);
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout.min(Duration::from_secs(3)))
+            .timeout(timeout)
+            .build()
+            .map_err(|_| ProviderError::Unavailable)?;
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_owned(),
-            api_key,
-            timeout: Duration::from_secs(45),
+            base_url,
+            authorization,
+            client,
+            timeout,
         })
+    }
+
+    fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, RequestError> {
+        if timeout.is_zero() {
+            return Err("provider deadline reached".into());
+        }
+        let started = std::time::Instant::now();
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains(['\\', '\r', '\n', '?', '#'])
+            || path.split('/').any(|segment| matches!(segment, "." | ".."))
+        {
+            return Err("invalid provider path".into());
+        }
+        let url = Url::parse(&format!(
+            "{}{path}",
+            self.base_url.as_str().trim_end_matches('/')
+        ))
+        .map_err(|_| "invalid provider path")?;
+        if url.origin() != self.base_url.origin() {
+            return Err("invalid provider origin".into());
+        }
+        let is_read = method == Method::GET;
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Some(body) = body {
+            let bytes = serde_json::to_vec(body).map_err(|_| "invalid provider request")?;
+            if bytes.len() as u64 > MAX_JSON_BYTES {
+                return Err("provider request too large".into());
+            }
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes);
+        }
+        let remaining = timeout.min(self.timeout).saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err("provider deadline reached".into());
+        }
+        let response = request
+            .timeout(remaining)
+            .send()
+            .map_err(|error| RequestError {
+                message: "provider transport failed",
+                retryable: error.is_timeout() || (error.is_connect() && transient_io(&error)),
+                document_not_found: false,
+            })?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            let mut error = RequestError::from("provider resource not found");
+            if is_read && path.contains("/documents/") {
+                error.document_not_found = read_json(response, MAX_ERROR_BYTES)
+                    .is_ok_and(|value| value == serde_json::json!({"detail":"Document not found"}));
+            }
+            return Err(error);
+        }
+        if !status.is_success() {
+            return Err(RequestError {
+                message: "provider HTTP error",
+                retryable: matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ),
+                document_not_found: false,
+            });
+        }
+        read_json(response, MAX_JSON_BYTES)
     }
 }
 
-impl HttpTransport {
-    fn request_json(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
-        if path.starts_with("http://") || path.starts_with("https://") || path.contains('\\') {
-            return Err("invalid provider path".into());
+fn read_json(
+    response: reqwest::blocking::Response,
+    max_bytes: u64,
+) -> Result<serde_json::Value, RequestError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes)
+    {
+        return Err("provider response too large".into());
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| RequestError {
+            message: "provider read failed",
+            retryable: transient_io(&error),
+            document_not_found: false,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("provider response too large".into());
+    }
+    if bytes.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid provider JSON".into())
+}
+
+fn transient_io(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::TimedOut
+            )
+        }) {
+            return true;
         }
-        let url_path = format!(
-            "{}{}",
-            self.base_url.trim_end_matches('/'),
-            if path.starts_with('/') {
-                path.to_owned()
-            } else {
-                format!("/{path}")
-            }
-        );
-        let mut stream = if let Some(rest) = url_path.strip_prefix("http://") {
-            let host_port = rest.split('/').next().unwrap_or_default();
-            let mut parts = host_port.rsplitn(2, ':');
-            let port = parts
-                .next()
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(80);
-            let host = parts.next().unwrap_or(host_port);
-            std::net::TcpStream::connect((host, port)).map_err(|e| e.to_string())?
-        } else if url_path.starts_with("https://") {
-            return Err("HTTPS requires the production TLS transport".into());
-        } else {
-            return Err("invalid provider URL".into());
-        };
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|e| e.to_string())?;
-        let payload = body
-            .map(serde_json::to_vec)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let payload = payload.as_deref().unwrap_or(b"");
-        let host = self.base_url.split('/').nth(2).unwrap_or_default();
-        let request_path = {
-            let after_host = url_path.splitn(4, '/').collect::<Vec<_>>();
-            if after_host.len() >= 4 {
-                format!("/{}", after_host[3..].join("/"))
-            } else {
-                "/".into()
-            }
-        };
-        let request = format!(
-            "{method} {request_path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.api_key,
-            payload.len()
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| e.to_string())?;
-        stream.write_all(payload).map_err(|e| e.to_string())?;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&response);
-        let Some((head, body)) = text.split_once("\r\n\r\n") else {
-            return Err("malformed HTTP response".into());
-        };
-        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-            return Err("provider HTTP error".into());
+        match error.source() {
+            Some(source) => error = source,
+            None => return false,
         }
-        serde_json::from_str(body).map_err(|e| e.to_string())
     }
 }
 
 impl ProviderTransport for HttpTransport {
     fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        self.request_json("POST", path, Some(body))
+        self.request_json(Method::POST, path, Some(body), self.timeout)
+            .map_err(|error| error.message.into())
+    }
+    fn post_json_bounded(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.request_json(Method::POST, path, Some(body), timeout)
+            .map_err(|error| error.message.into())
     }
     fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
-        self.request_json("GET", path, None)
+        self.request_json(Method::GET, path, None, self.timeout)
+            .map_err(|error| error.message.into())
+    }
+    fn get_delete_target_json(
+        &self,
+        path: &str,
+    ) -> Result<serde_json::Value, DeleteTransportError> {
+        self.request_json(Method::GET, path, None, self.timeout)
+            .map_err(Into::into)
+    }
+    fn delete_json(&self, path: &str) -> Result<serde_json::Value, DeleteTransportError> {
+        self.request_json(Method::DELETE, path, None, self.timeout)
+            .map_err(Into::into)
     }
 }
 
 pub fn resolve_secret(reference: &aelia_domain::SecretRef) -> Option<String> {
-    match reference {
-        aelia_domain::SecretRef::Env(name) => std::env::var(name).ok().filter(|v| !v.is_empty()),
-        aelia_domain::SecretRef::File(path) => std::fs::read_to_string(path)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty()),
-        aelia_domain::SecretRef::Unavailable => None,
-    }
+    const MAX_SECRET_BYTES: u64 = 8192;
+    let value = match reference {
+        aelia_domain::SecretRef::Env(name) => std::env::var(name).ok()?,
+        aelia_domain::SecretRef::File(path) => {
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_SECRET_BYTES {
+                return None;
+            }
+            let file = std::fs::File::open(path).ok()?;
+            let opened = file.metadata().ok()?;
+            if !opened.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
+                    return None;
+                }
+            }
+            let mut text = String::new();
+            file.take(MAX_SECRET_BYTES + 1)
+                .read_to_string(&mut text)
+                .ok()?;
+            if text.len() as u64 > MAX_SECRET_BYTES {
+                return None;
+            }
+            text.trim().to_owned()
+        }
+        aelia_domain::SecretRef::Unavailable => return None,
+    };
+    (!value.is_empty() && value.len() as u64 <= MAX_SECRET_BYTES).then_some(value)
 }

@@ -19,6 +19,28 @@ fn missing_optional_provider_only_blocks_its_capability() {
 }
 
 #[test]
+fn optional_engine_recovery_reopens_reasoning_without_blocking_local_text() {
+    let mut lifecycle = Lifecycle::new(false);
+    let healthy = Availability {
+        canonical_store: true,
+        authority: true,
+        engine: true,
+    };
+    lifecycle.begin_recovery().unwrap();
+    lifecycle
+        .finish_recovery(Availability {
+            engine: false,
+            ..healthy
+        })
+        .unwrap();
+    assert!(lifecycle.allows(Capability::LocalText));
+    assert!(!lifecycle.allows(Capability::Reasoning));
+    lifecycle.update_health(healthy);
+    assert_eq!(lifecycle.state(), LifecycleState::Ready);
+    assert!(lifecycle.allows(Capability::Reasoning));
+}
+
+#[test]
 fn optional_recovery_does_not_override_unhealthy_required_store() {
     let mut lifecycle = Lifecycle::new(false);
     lifecycle.begin_recovery().unwrap();

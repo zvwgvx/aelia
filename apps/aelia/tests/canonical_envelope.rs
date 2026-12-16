@@ -3,7 +3,7 @@ mod support;
 use aelia_core::ports::canonical::CanonicalStore;
 use aelia_domain::{
     CanonicalCommand, CommitError, CommitStatus, EntityId, EventDraft, EventPayload,
-    EventProvenance, EventScope, EventSource, OutboxJobSpec, RetentionClass,
+    EventProvenance, EventScope, EventSource, OutboxJobSpec, RetentionClass, SourceEventIdentity,
 };
 use aelia_infra::storage::SqliteStore;
 use rusqlite::Connection;
@@ -18,10 +18,12 @@ fn draft(kind: &str, payload: EventPayload, retention_class: RetentionClass) -> 
         kind: kind.into(),
         base_state_revision: None,
         task_ref: None,
+        task_attempt_ref: None,
         context_ref: Some("ctx-1".into()),
-        occurred_at: 1_000,
+        occurred_at: Some(1_000),
         observed_at: 1_001,
-        ingested_at: 0,
+        ingested_at: 1_002,
+        source_identity: SourceEventIdentity::Unavailable,
         source: EventSource {
             adapter_id: "test-adapter".into(),
             actor_id: None,
@@ -36,6 +38,7 @@ fn draft(kind: &str, payload: EventPayload, retention_class: RetentionClass) -> 
         },
         scope: EventScope {
             visibility: "local".into(),
+            conversation: None,
             retention_class,
             memory_eligible: retention_class == RetentionClass::IndexEligible,
         },
@@ -112,6 +115,87 @@ fn duplicate_commit_returns_original_sequence_without_second_outbox_row() {
         .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
         .unwrap();
     assert_eq!((events, jobs), (1, 1));
+}
+
+#[test]
+fn retained_retry_ignores_local_timestamps_and_keeps_the_original_receipt() {
+    let dir = TestDir::new();
+    let mut store = store(&dir);
+    let command = experience_command(
+        "timestamped",
+        "approved fixture",
+        RetentionClass::IndexEligible,
+        "mem-timestamped",
+    );
+    let first = store.commit(command.clone()).unwrap();
+    let mut retry = command;
+    if let CanonicalCommand::Envelope { draft, .. } = &mut retry {
+        draft.observed_at += 100;
+        draft.ingested_at += 100;
+    }
+    let duplicate = store.commit(retry).unwrap();
+    assert_eq!(duplicate.status, CommitStatus::Duplicate);
+    assert_eq!(duplicate.sequence, first.sequence);
+    let conn = inspector(&dir);
+    let row: (i64, i64) = conn
+        .query_row(
+            "SELECT observed_at, (SELECT count(*) FROM outbox) FROM events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (1_001, 1));
+}
+
+#[test]
+fn suppression_does_not_leave_the_full_envelope_text_readable_in_json() {
+    let dir = TestDir::new();
+    let mut store = SqliteStore::open(&dir.0, &EntityId::new("aelia")).unwrap();
+    let command = experience_command(
+        "suppress",
+        "unique retained fixture marker",
+        RetentionClass::IndexEligible,
+        "mem-suppress",
+    );
+    let sequence = store.commit(&command).unwrap().sequence.unwrap();
+    store.suppress_source(sequence).unwrap();
+    assert_eq!(store.read_retained(sequence).unwrap(), None);
+    let copies: (bool, bool) = inspector(&dir)
+        .query_row(
+            "SELECT approved_text IS NULL, payload_json IS NULL FROM events WHERE sequence=?1",
+            [i64::try_from(sequence).unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(copies, (true, true));
+    assert!(
+        store
+            .backup_to_new_directory(&dir.0.join("backup"))
+            .is_err()
+    );
+}
+
+#[test]
+fn checkpoint_refuses_unclassified_generic_envelope_content() {
+    let dir = TestDir::new();
+    let mut store = SqliteStore::open(&dir.0, &EntityId::new("aelia")).unwrap();
+    store
+        .commit(&CanonicalCommand::Envelope {
+            key: "generic".into(),
+            draft: Box::new(draft(
+                "perception.text.received",
+                EventPayload::Generic {
+                    kind: "text".into(),
+                    json: r#"{"text":"private fixture"}"#.into(),
+                },
+                RetentionClass::Journal,
+            )),
+            jobs: vec![],
+        })
+        .unwrap();
+    let backup = dir.0.join("backup");
+    assert!(store.backup_to_new_directory(&backup).is_err());
+    assert!(!backup.exists());
 }
 
 #[test]

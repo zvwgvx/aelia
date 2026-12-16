@@ -9,4 +9,11 @@ aelia-domain.workspace = true
 aelia-core.workspace = true
 rusqlite = { version = "0.38", features = ["backup", "bundled"] }
 sha2 = "0.10"
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tungstenite = { version = "=0.26.2", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

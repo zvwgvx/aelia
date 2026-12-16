@@ -43,7 +43,7 @@ pub fn reduce(state: GoalState, command: GoalCommand) -> Result<GoalState, GoalE
             },
         ) if evidence > 0 => Ok(State::Achieved { evidence }),
         (State::Active, Cmd::Achieve { .. }) => Err(GoalError::EvidenceRequired),
-        (State::Active, Cmd::Fail) => Ok(State::Failed),
+        (State::Active | State::Suspended | State::Proposed, Cmd::Fail) => Ok(State::Failed),
         (State::Proposed | State::Active | State::Suspended, Cmd::Abandon) => Ok(State::Abandoned),
         _ => Err(GoalError::InvalidTransition),
     }

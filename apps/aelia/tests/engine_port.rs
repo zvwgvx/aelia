@@ -1,6 +1,6 @@
 use aelia_domain::{
-    AttemptRef, EngineCancelStatus, EngineHealth, EnginePort, EngineRequest, EngineResult,
-    ProviderError, TaskId,
+    AttemptRef, EngineCancelStatus, EngineFailure, EngineHealth, EnginePort, EngineRequest,
+    EngineResult, ProviderError, TaskId,
 };
 use aelia_infra::provider::{DshSessionClient, DshSessionConfig};
 use std::path::PathBuf;
@@ -35,13 +35,21 @@ fn fake_script(opts: FakeOpts) -> String {
         } else {
             ", usage:{inputTokens:4, outputTokens:5, totalTokens:9}"
         };
+        let text = if opts.missing_text {
+            ""
+        } else {
+            "fixture reply"
+        };
         let assistant = format!(
-            r#"process.stdout.write(JSON.stringify({{jsonrpc:'2.0', method:'session.event', params:{{sessionId:req.params.sessionId, event:{{type:'assistant/message', seq:5, time:5, data:{{turn:1, step:0, stream:[], message:{{content:[{{type:'text', text:'fixture reply'}}]}}{usage_field}}}}}}}}}) + '\n');"#,
-            usage_field = usage_field
+            r#"process.stdout.write(JSON.stringify({{jsonrpc:'2.0', method:'session.event', params:{{sessionId:req.params.sessionId, event:{{type:'assistant/message', seq:5, time:5, data:{{turn:1, step:0, stream:[], message:{{content:[{{type:'text', text:'{text}'}}]}}{usage_field}}}}}}}}}) + '\n');"#,
         );
+        let mut reason = serde_json::json!({"kind": opts.reason});
+        if let Some(code) = opts.error_code {
+            reason["error"] =
+                serde_json::json!({"code": code, "message": "sensitive upstream detail"});
+        }
         let turn_end = format!(
-            r#"process.stdout.write(JSON.stringify({{jsonrpc:'2.0', method:'session.event', params:{{sessionId:req.params.sessionId, event:{{type:'turn/end', seq:6, time:6, data:{{turn:1, reason:{{kind:'{reason}'}}}}}}}}}}) + '\n');"#,
-            reason = opts.reason
+            r#"process.stdout.write(JSON.stringify({{jsonrpc:'2.0', method:'session.event', params:{{sessionId:req.params.sessionId, event:{{type:'turn/end', seq:6, time:6, data:{{turn:1, reason:{reason}}}}}}}}}) + '\n');"#,
         );
         format!("{assistant}\n      {turn_end}")
     };
@@ -85,7 +93,7 @@ process.stdin.on('data', (chunk) => {{
     if (!line.trim()) continue;
     const req = JSON.parse(line);
     if (req.method === 'initialize') {{
-      process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{serverInfo:{{name:'deepseek-harness-sdk-runtime', version:'0.3.0-rc.1'}}}}}}) + '\n');
+      process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{serverInfo:{{name:'deepseek-harness-sdk-runtime', version:'0.0.1'}}}}}}) + '\n');
     }} else if (req.method === 'session/query') {{
       process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{kind:'prompt', messageId:'msg-1'}}}}) + '\n');
       {stale_pre_receipt}
@@ -108,6 +116,8 @@ process.stdin.on('data', (chunk) => {{
 #[derive(Clone, Copy)]
 struct FakeOpts {
     reason: &'static str,
+    error_code: Option<&'static str>,
+    missing_text: bool,
     usage_on_turn_end: bool,
     usage_absent: bool,
     stale_pre_receipt: bool,
@@ -119,6 +129,8 @@ impl Default for FakeOpts {
     fn default() -> Self {
         Self {
             reason: "completed",
+            error_code: None,
+            missing_text: false,
             usage_on_turn_end: false,
             usage_absent: false,
             stale_pre_receipt: false,
@@ -164,11 +176,19 @@ fn request(session: &str) -> EngineRequest {
         },
         entity: aelia_domain::EntityId::new("aelia"),
         session_id: session.into(),
+        system_prompt: None,
         prompt: "Reply OK".into(),
         context_ref: "ctx-1".into(),
         identity_revision: 1,
         state_revision: 1,
-        deadline_unix_ms: 9_999_999_999,
+        deadline_unix_ms: u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 5_000,
         max_output_tokens: 256,
     }
 }
@@ -199,6 +219,25 @@ fn engine_port_maps_prompt_query_and_events_to_fenced_result() {
     assert_eq!(
         client.cancel(request.attempt).unwrap(),
         EngineCancelStatus::NoPerTurnCancel
+    );
+}
+
+#[test]
+fn prepared_dsh_sessions_are_opaque_and_not_reused() {
+    let mut client = fake_client(FakeOpts::default(), "opaque-session");
+    let mut request = request("");
+    request.entity = aelia_domain::EntityId::new("entity-private-sentinel");
+    let session = client.prepare_session(&request).unwrap().unwrap();
+    let next = client.prepare_session(&request).unwrap().unwrap();
+    for id in [&session, &next] {
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!id.contains("entity-private-sentinel"));
+    }
+    assert_ne!(session, next);
+    request.session_id = session;
+    assert!(
+        matches!(client.execute(&request), Ok(EngineResult::Completed { attempt, .. }) if attempt == request.attempt)
     );
 }
 
@@ -265,37 +304,53 @@ fn stale_pre_receipt_turn_cannot_settle_this_attempt() {
 }
 
 #[test]
-fn non_completed_turn_end_reasons_are_uncertain_never_completed() {
-    for (reason, tag) in [
-        ("max-tokens", "maxtok"),
-        ("error", "err"),
-        ("aborted", "abort"),
-        ("blocked", "blocked"),
-        ("interrupted", "interrupted"),
-        ("forked", "forked"),
+fn known_terminal_failure_does_not_expose_text_or_claim_success() {
+    use EngineFailure::*;
+    for (reason, error_code, failure) in [
+        ("max-tokens", None, Exhausted),
+        ("error", None, Failed),
+        ("aborted", None, Cancelled),
+        ("blocked", None, Failed),
+        ("interrupted", None, Cancelled),
+        ("forked", None, Failed),
+        ("error", Some("TIMEOUT"), TimedOut),
+        ("error", Some("INVALID_TOOL_ARGUMENTS"), InvalidOutput),
+        ("error", Some("AELIA_GENERATION_BUDGET"), Exhausted),
+        ("error", Some("EMPTY_RESPONSE"), MissingFinalResponse),
+        ("completed", None, MissingFinalResponse),
     ] {
+        let tag = error_code.unwrap_or(reason);
         let mut client = fake_client(
             FakeOpts {
                 reason,
+                error_code,
+                missing_text: reason == "completed",
                 ..FakeOpts::default()
             },
             tag,
         );
         let req = request(&format!("fixture-{tag}"));
-        match client.execute(&req).unwrap() {
-            EngineResult::Uncertain {
-                attempt,
-                reason: why,
-            } => {
-                assert_eq!(attempt, req.attempt);
-                assert!(
-                    why.contains(reason) || why.contains("max-tokens"),
-                    "{reason}: unexpected uncertain reason {why:?}"
-                );
-            }
-            other => panic!("{reason}: expected Uncertain, got {other:?}"),
-        }
+        assert_eq!(
+            client.execute(&req).unwrap(),
+            EngineResult::TerminalFailure {
+                attempt: req.attempt,
+                failure,
+                usage_tokens: Some(9),
+            },
+            "{tag}"
+        );
     }
+    let mut client = fake_client(
+        FakeOpts {
+            reason: "unrecognized",
+            ..FakeOpts::default()
+        },
+        "unrecognized",
+    );
+    assert!(matches!(
+        client.execute(&request("fixture-unrecognized")).unwrap(),
+        EngineResult::Uncertain { .. }
+    ));
 }
 
 #[test]
@@ -399,7 +454,7 @@ process.stdin.on('data',(chunk)=>{{
   for (const line of lines) {{
     if(!line.trim()) continue;
     const req=JSON.parse(line);
-    if(req.method==='initialize') process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{serverInfo:{{name:'deepseek-harness-sdk-runtime', version:'0.3.0-rc.1'}}}}}})+'\n');
+    if(req.method==='initialize') process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{serverInfo:{{name:'deepseek-harness-sdk-runtime', version:'0.0.1'}}}}}})+'\n');
     else if(req.method==='shutdown') {{ process.stdout.write(JSON.stringify({{jsonrpc:'2.0', id:req.id, result:{{}}}})+'\n'); process.exit(0); }}
   }}
 }});

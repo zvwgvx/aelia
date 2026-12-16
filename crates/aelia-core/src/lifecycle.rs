@@ -16,6 +16,20 @@ pub enum LifecycleState {
     Stopped,
 }
 
+impl LifecycleState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Booting => "booting",
+            Self::Recovering => "recovering",
+            Self::Ready => "ready",
+            Self::Degraded => "degraded",
+            Self::Paused => "paused",
+            Self::Draining => "draining",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability {
     LocalText,
@@ -83,6 +97,12 @@ impl Lifecycle {
         if self.state == LifecycleState::Ready && (!self.required_healthy() || !self.health.engine)
         {
             self.state = LifecycleState::Degraded;
+        } else if self.state == LifecycleState::Degraded
+            && self.recovery_valid
+            && self.required_healthy()
+            && self.health.engine
+        {
+            self.state = LifecycleState::Ready;
         }
     }
     pub fn allows(&self, capability: Capability) -> bool {

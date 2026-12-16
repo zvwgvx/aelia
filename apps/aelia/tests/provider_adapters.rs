@@ -152,6 +152,173 @@ fn hindsight_rejects_foreign_scope_and_disabled_retain_until_generation_policy_p
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn bounded_recall_rejects_transports_that_cannot_apply_a_deadline() {
+    use aelia_core::ports::memory::MemoryKernel;
+    use aelia_domain::{MemoryBinding, MemoryReadBudget, ProviderError};
+    use aelia_infra::provider::hindsight_worker::HindsightWorker;
+    use std::time::Duration;
+
+    let calls = AtomicUsize::new(0);
+    let transport = FakeTransport {
+        calls: &calls,
+        reply: Ok(json!({"results": []})),
+    };
+    let config = HindsightConfig::from_env(
+        [
+            ("AELIA_HINDSIGHT_ENABLED", Some("1".into())),
+            ("AELIA_HINDSIGHT_BANK_ID", Some("bank-a".into())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut worker = HindsightWorker::new(config, transport);
+    assert_eq!(
+        worker.recall_bounded(
+            &MemoryBinding {
+                bank: "bank-a".into(),
+                conversation: None,
+                revision: 1
+            },
+            "fixture",
+            MemoryReadBudget {
+                max_items: 2,
+                max_bytes: 1024,
+                ..MemoryReadBudget::RECALL
+            },
+            Duration::from_millis(100),
+        ),
+        Err(ProviderError::Unavailable),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn hindsight_uses_the_admitted_recall_token_budget() {
+    use aelia_core::ports::memory::MemoryKernel;
+    use aelia_domain::{MemoryBinding, MemoryReadBudget, ProviderError};
+    use aelia_infra::provider::hindsight_worker::HindsightWorker;
+    use std::{cell::RefCell, time::Duration};
+
+    struct RecallWire<'a>(&'a RefCell<Vec<u64>>);
+
+    impl ProviderTransport for RecallWire<'_> {
+        fn post_json(
+            &self,
+            path: &str,
+            body: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(path, "/v1/default/banks/bank-a/memories/recall");
+            self.0
+                .borrow_mut()
+                .push(body["max_tokens"].as_u64().unwrap());
+            Ok(json!({"results": []}))
+        }
+
+        fn post_json_bounded(
+            &self,
+            path: &str,
+            body: &serde_json::Value,
+            timeout: Duration,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(timeout, Duration::from_secs(1));
+            self.post_json(path, body)
+        }
+
+        fn get_json(&self, _: &str) -> Result<serde_json::Value, String> {
+            panic!("unexpected GET")
+        }
+    }
+
+    let config = HindsightConfig::from_env(
+        [
+            ("AELIA_HINDSIGHT_ENABLED", Some("1".into())),
+            ("AELIA_HINDSIGHT_BANK_ID", Some("bank-a".into())),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let recorded = RefCell::new(Vec::new());
+    let mut worker = HindsightWorker::new(config, RecallWire(&recorded));
+    let binding = MemoryBinding {
+        bank: "bank-a".into(),
+        conversation: None,
+        revision: 1,
+    };
+    worker
+        .recall(&binding, "fixture", MemoryReadBudget::RECALL)
+        .unwrap();
+    worker
+        .recall_bounded(
+            &binding,
+            "fixture",
+            MemoryReadBudget::EXTENDED,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(
+        worker.recall(
+            &binding,
+            "fixture",
+            MemoryReadBudget {
+                max_recall_tokens: 16_385,
+                ..MemoryReadBudget::EXTENDED
+            }
+        ),
+        Err(ProviderError::InvalidRequest)
+    );
+    assert_eq!(*recorded.borrow(), [8192, 16384]);
+}
+
+#[test]
+fn per_request_http_deadline_applies_to_the_response_body() {
+    use aelia_infra::provider::HttpTransport;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = HttpTransport::with_deadline(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic-key".into(),
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let (ready, headers) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = [0; 1024];
+        assert_ne!(stream.read(&mut request).unwrap(), 0);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{",
+            )
+            .unwrap();
+        ready.send(()).unwrap();
+        if hold.recv_timeout(Duration::from_secs(3)).is_ok() {
+            let _ = stream.write_all(b"}");
+        }
+    });
+    let start = Instant::now();
+    let result = transport.post_json_bounded("/recall", &json!({}), Duration::from_millis(300));
+    let elapsed = start.elapsed();
+    let _ = release.send(());
+    server.join().unwrap();
+    headers.try_recv().unwrap();
+    assert!(result.is_err(), "the incomplete response was accepted");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "per-request bound ignored: {elapsed:?}"
+    );
+}
+
 fn attempt(task: u64, fence: u64) -> AttemptRef {
     AttemptRef {
         task_id: TaskId(task),

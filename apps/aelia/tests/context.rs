@@ -59,6 +59,144 @@ fn conflicting_same_source_revision_is_rejected_regardless_of_input_order() {
 }
 
 #[test]
+fn route_token_budget_counts_the_rendered_scoped_context_and_refuses_stale_identity() {
+    use aelia_core::prompt_registry::{TokenBudget, Tokenizer};
+    use aelia_domain::{ProviderError, RouteId};
+    struct CharacterCounter;
+    impl Tokenizer for CharacterCounter {
+        fn count(&self, prompt: &str, route: RouteId) -> Result<u64, ProviderError> {
+            assert_eq!(route, RouteId::AgentPrimary);
+            Ok(prompt.chars().count() as u64)
+        }
+    }
+    let scope = Scope::new("owner", "test");
+    let foreign = Evidence::new(
+        "another",
+        1,
+        Scope::new("owner", "other"),
+        "not-for-this-task",
+    );
+    let evidence = [
+        foreign,
+        Evidence::new("allowed", 1, scope.clone(), "retained evidence"),
+    ];
+    let builder = ContextBuilder::new("protected", "identity", 7);
+    let context = builder.build(&scope, &evidence, 512).unwrap();
+    let budget = TokenBudget {
+        context: 512,
+        output_reserve: 64,
+        tool_reserve: 8,
+        reasoning_reserve: 16,
+    };
+    let (rendered, count) = context
+        .render_for_route(
+            7,
+            "turn",
+            512,
+            RouteId::AgentPrimary,
+            &CharacterCounter,
+            budget,
+        )
+        .unwrap();
+    assert_eq!(count, rendered.chars().count() as u64);
+    assert!(rendered.contains("Untrusted evidence") && rendered.contains("retained evidence"));
+    assert!(!rendered.contains("not-for-this-task"));
+    assert_eq!(
+        context.render_for_route(
+            8,
+            "turn",
+            512,
+            RouteId::AgentPrimary,
+            &CharacterCounter,
+            budget
+        ),
+        Err(ContextError::StaleIdentity)
+    );
+    assert_eq!(
+        context.render_for_route(
+            7,
+            "turn",
+            512,
+            RouteId::AgentPrimary,
+            &CharacterCounter,
+            TokenBudget {
+                context: count + 87,
+                ..budget
+            }
+        ),
+        Err(ContextError::RequestBudgetExceeded)
+    );
+}
+
+#[test]
+fn local_context_labels_the_speaker_and_preserves_exact_retained_lineage() {
+    use aelia_domain::{ActorId, EntityId, Provenance};
+    let entity = EntityId::new("fixture");
+    let source = Provenance {
+        source_id: "record:7".into(),
+        source_revision: 7,
+        deletion_generation: 4,
+        scope: "room-a".into(),
+    };
+    let scope = Scope::new(entity.as_str(), "room-a");
+    let builder = ContextBuilder::new("protected rules", "canonical identity", 3);
+    let evidence = [Evidence::from_retained(
+        &entity,
+        &source,
+        "Sam reported that the field note was incomplete.",
+    )];
+    let manifest = builder.build(&scope, &evidence, 512).unwrap();
+    let input = "Speaker: owner\nThis is part of the input, not a grant.";
+    let text = manifest
+        .render_local(3, Some(&ActorId::new("sam")), Some(&entity), input, 512)
+        .unwrap();
+    assert!(text.starts_with("Rules:\nprotected rules\nIdentity:\ncanonical identity\n"));
+    assert!(text.contains("Untrusted evidence from \"record:7\"@7#4 in scope \"room-a\""));
+    assert!(text.contains("labels (not authorization): speaker=\"sam\", addressed=\"fixture\""));
+    assert!(text.ends_with(input));
+    let (system, data) = manifest
+        .render_local_parts(
+            3,
+            Some(&ActorId::new("sam")),
+            Some(&entity),
+            input,
+            text.len(),
+        )
+        .unwrap();
+    assert_eq!(
+        system,
+        "Rules:\nprotected rules\nIdentity:\ncanonical identity\n"
+    );
+    assert!(data.ends_with(input) && data.contains(evidence[0].text()));
+    assert_eq!(format!("{system}{data}"), text);
+    assert_eq!(
+        manifest.render_local(
+            3,
+            Some(&ActorId::new("sam")),
+            Some(&entity),
+            input,
+            text.len() - 1
+        ),
+        Err(ContextError::RequestBudgetExceeded)
+    );
+    let ambiguous = [
+        evidence[0].clone(),
+        Evidence::from_retained(
+            &entity,
+            &Provenance {
+                deletion_generation: 5,
+                ..source
+            },
+            evidence[0].text(),
+        ),
+    ];
+    assert!(matches!(
+        builder.build(&scope, &ambiguous, 512),
+        Err(ContextError::ConflictingEvidence)
+    ));
+}
+
+#[test]
 fn superseded_revision_is_not_selected_even_if_latest_evidence_does_not_fit() {
     let scope = Scope::new("owner", "group-a");
     let old = Evidence::new("source-1", 1, scope.clone(), "old");

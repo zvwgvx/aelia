@@ -1,13 +1,111 @@
-# Copy values into your shell secret manager. Never commit a plaintext API key.
-# All routes are disabled until explicitly enabled.
-# AELIA_DSHARNESS_ENABLED=0
-# AELIA_DSHARNESS_BASE_URL=http://127.0.0.1:20128
-# AELIA_DSHARNESS_MODEL=openrouter/meta/muse-ember-1.1:free
-# AELIA_DSHARNESS_API_KEY_REF=env:AELIA_INFERENCE_API_KEY
-# AELIA_INFERENCE_API_KEY=<set in your secret manager, not in this file>
+# Provider route examples (Task 6, spec section 10).
+# Every route is disabled by default. Copy values into your shell secret
+# manager; never commit a plaintext API key. A route counts as enabled
+# only when `enabled = true` AND an api_key_ref is present.
+# Declared env overrides (whitelist): AELIA_ENGINE_<ROUTE>_<FIELD>, e.g.
+# AELIA_ENGINE_AGENT_PRIMARY_MODEL, AELIA_ENGINE_AGENT_PRIMARY_API_KEY_REF.
+# Explicit flags: --config-key engine.agent.primary.model <value>.
 
-# AELIA_HINDSIGHT_ENABLED=0
-# AELIA_HINDSIGHT_BASE_URL=http://127.0.0.1:8888
-# AELIA_HINDSIGHT_BANK_ID=local-aelia
-# AELIA_HINDSIGHT_API_KEY_REF=env:HINDSIGHT_API_KEY
-# HINDSIGHT_API_KEY=<set in your secret manager, not in this file>
+[engine.routes."agent.primary"]
+enabled = false
+provider = "dsharness"
+model = "openrouter/meta/muse-ember-1.1:free"
+# model_version = "pinned-version"
+base_url = "http://100.96.0.2:20128/v1"
+context_tokens = 262144
+max_output_tokens = 32768
+modalities = ["text"]
+streaming = false
+structured_output = false
+locality = "remote"
+concurrency = 1
+deadline_ms = 300000
+quota_tokens_per_minute = 262144
+# fallback_route = "memory.extract"
+api_key_ref = "env:AELIA_INFERENCE_API_KEY"
+
+[engine.routes."memory.extract"]
+enabled = false
+provider = "hindsight"
+base_url = "http://100.96.0.2:20128/v1"
+model = "openrouter/meta/muse-ember-1.1:free"
+context_tokens = 131072
+max_output_tokens = 16384
+modalities = ["text"]
+locality = "remote"
+concurrency = 1
+deadline_ms = 300000
+api_key_ref = "env:AELIA_INFERENCE_API_KEY"
+
+[engine.routes."memory.reflect"]
+enabled = false
+provider = "hindsight"
+base_url = "http://100.96.0.2:20128/v1"
+model = "openrouter/meta/muse-ember-1.1:free"
+context_tokens = 262144
+max_output_tokens = 32768
+modalities = ["text"]
+locality = "remote"
+concurrency = 1
+deadline_ms = 600000
+api_key_ref = "env:AELIA_INFERENCE_API_KEY"
+
+[engine.routes."embedding"]
+enabled = false
+model = "BAAI/bge-small-en-v1.5"
+context_tokens = 512
+modalities = ["text"]
+locality = "local"
+concurrency = 8
+deadline_ms = 10000
+api_key_ref = "env:AELIA_EMBEDDING_API_KEY"
+
+[engine.routes."reranker"]
+enabled = false
+model = "hindsight-ai/hs-rerank-1"
+modalities = ["text"]
+locality = "local"
+concurrency = 8
+deadline_ms = 10000
+api_key_ref = "env:AELIA_RERANKER_API_KEY"
+
+[engine.routes."affect.evaluate"]
+enabled = false
+base_url = "http://100.96.0.2:20128/v1"
+model = "openrouter/meta/muse-ember-1.1:free"
+context_tokens = 16384
+max_output_tokens = 4096
+modalities = ["text"]
+structured_output = true
+locality = "remote"
+concurrency = 1
+deadline_ms = 120000
+api_key_ref = "env:AELIA_INFERENCE_API_KEY"
+
+[engine.routes."perception.vision"]
+enabled = false
+model = "vision-model"
+context_tokens = 16000
+modalities = ["image", "video"]
+locality = "local"
+concurrency = 1
+deadline_ms = 30000
+api_key_ref = "env:AELIA_VISION_API_KEY"
+
+[engine.routes."perception.stt"]
+enabled = false
+model = "stt-model"
+modalities = ["audio"]
+locality = "local"
+concurrency = 2
+deadline_ms = 30000
+api_key_ref = "env:AELIA_STT_API_KEY"
+
+[engine.routes."output.tts"]
+enabled = false
+model = "tts-model"
+modalities = ["audio"]
+locality = "local"
+concurrency = 2
+deadline_ms = 30000
+api_key_ref = "env:AELIA_TTS_API_KEY"

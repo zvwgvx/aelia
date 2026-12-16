@@ -16,6 +16,11 @@ serde_json = "1"
 name = "concurrency"
 harness = false
 
+[[bench]]
+name = "perception"
+harness = false
+
 [dev-dependencies]
 rusqlite = { version = "0.38", features = ["bundled", "functions"] }
 tempfile = "3.27"
+tungstenite = { version = "=0.26.2", default-features = false, features = ["handshake"] }

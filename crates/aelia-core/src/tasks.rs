@@ -14,6 +14,9 @@ pub enum TransitionError {
     StaleAttempt,
     WrongDelivery,
     CounterExhausted,
+    Capacity,
+    InvalidBudget,
+    InvalidTransition,
 }
 
 /// Pure state machine; caller owns persistence and may not dispatch a queued
@@ -28,7 +31,17 @@ pub struct Executive {
 
 impl Executive {
     pub fn restore(rows: impl IntoIterator<Item = TaskRecord>) -> Result<Self, TransitionError> {
-        let mut executive = Self::default();
+        Self::restore_with_counter(rows, 0)
+    }
+
+    pub fn restore_with_counter(
+        rows: impl IntoIterator<Item = TaskRecord>,
+        next_id: u64,
+    ) -> Result<Self, TransitionError> {
+        let mut executive = Self {
+            next_id,
+            ..Self::default()
+        };
         for row in rows {
             if row.id.0 == 0
                 || executive.records.contains_key(&row.id)
@@ -66,6 +79,18 @@ impl Executive {
             } => self
                 .admit(&decision, deadline, now)
                 .map(TaskOutcome::Admitted),
+            TaskCommand::AdmitBounded {
+                decision,
+                deadline,
+                now,
+                budget,
+            } => {
+                if !budget.allows(deadline.saturating_sub(now)) {
+                    return Err(TransitionError::InvalidBudget);
+                }
+                self.admit(&decision, deadline, now)
+                    .map(TaskOutcome::Admitted)
+            }
             TaskCommand::Claim { task, now } => self.claim(task, now).map(TaskOutcome::Claimed),
             TaskCommand::Complete {
                 attempt,
@@ -75,6 +100,27 @@ impl Executive {
                 .complete(attempt, result, now)
                 .map(TaskOutcome::Transition),
             TaskCommand::Cancel { task } => self.cancel_task(task).map(TaskOutcome::Transition),
+            TaskCommand::BeginCancel { task } => {
+                self.begin_cancel(task).map(TaskOutcome::Transition)
+            }
+            TaskCommand::FinishCancel { task } => {
+                self.finish_cancel(task).map(TaskOutcome::Transition)
+            }
+            TaskCommand::InterruptCancellation { task } => {
+                let record = self
+                    .records
+                    .get_mut(&task)
+                    .ok_or(TransitionError::UnknownTask)?;
+                if record.state != TaskState::Cancelling {
+                    return Err(TransitionError::InvalidTransition);
+                }
+                record.state = TaskState::Interrupted;
+                Ok(TaskOutcome::Transition(TaskState::Interrupted))
+            }
+            TaskCommand::Expire { now } => {
+                self.expire(now);
+                Ok(TaskOutcome::Expired)
+            }
             TaskCommand::Acknowledge {
                 task,
                 delivery,
@@ -82,6 +128,28 @@ impl Executive {
             } => self
                 .acknowledge_delivery_at(task, delivery, now)
                 .map(TaskOutcome::Transition),
+            TaskCommand::FailDelivery { task, delivery } => {
+                let record = self
+                    .records
+                    .get_mut(&task)
+                    .ok_or(TransitionError::UnknownTask)?;
+                if record.state != TaskState::WaitingDelivery(delivery) {
+                    return Err(TransitionError::WrongDelivery);
+                }
+                record.state = TaskState::Failed;
+                Ok(TaskOutcome::Transition(record.state))
+            }
+            TaskCommand::InterruptDelivery { task, delivery } => {
+                let record = self
+                    .records
+                    .get_mut(&task)
+                    .ok_or(TransitionError::UnknownTask)?;
+                if record.state != TaskState::WaitingDelivery(delivery) {
+                    return Err(TransitionError::WrongDelivery);
+                }
+                record.state = TaskState::Interrupted;
+                Ok(TaskOutcome::Transition(record.state))
+            }
             TaskCommand::Recover { now } => {
                 self.recover(now);
                 Ok(TaskOutcome::Recovered)
@@ -124,6 +192,7 @@ impl Executive {
                 attempt: 0,
                 fence: 0,
                 acknowledged: None,
+                context: None,
             },
         );
         Ok(id)
@@ -179,13 +248,24 @@ impl Executive {
             .ok_or(TransitionError::UnknownTask)?;
         self.foreground = None;
         if now >= record.deadline {
-            record.state = TaskState::Expired;
+            if result == AttemptResult::Uncertain {
+                record.state = TaskState::Interrupted;
+            } else {
+                record.state = TaskState::Expired;
+            }
             return Err(TransitionError::DeadlineExpired);
         }
         record.state = match result {
             AttemptResult::LocalComplete => TaskState::Succeeded,
             AttemptResult::WaitingDelivery(id) => TaskState::WaitingDelivery(id),
             AttemptResult::Failed => TaskState::Failed,
+            AttemptResult::Uncertain => {
+                record.fence = record
+                    .fence
+                    .checked_add(1)
+                    .ok_or(TransitionError::CounterExhausted)?;
+                TaskState::Interrupted
+            }
         };
         Ok(record.state)
     }
@@ -212,6 +292,62 @@ impl Executive {
             }
         }
         Ok(record.state)
+    }
+
+    fn begin_cancel(&mut self, task: TaskId) -> Result<TaskState, TransitionError> {
+        let state = self.state(task).ok_or(TransitionError::UnknownTask)?;
+        if state != TaskState::Running {
+            return self.cancel_task(task);
+        }
+        let record = self
+            .records
+            .get_mut(&task)
+            .ok_or(TransitionError::UnknownTask)?;
+        record.fence = record
+            .fence
+            .checked_add(1)
+            .ok_or(TransitionError::CounterExhausted)?;
+        record.state = TaskState::Cancelling;
+        self.foreground = None;
+        Ok(record.state)
+    }
+
+    fn finish_cancel(&mut self, task: TaskId) -> Result<TaskState, TransitionError> {
+        let record = self
+            .records
+            .get_mut(&task)
+            .ok_or(TransitionError::UnknownTask)?;
+        if record.state == TaskState::Cancelling {
+            record.state = TaskState::Cancelled;
+        }
+        if record.state != TaskState::Cancelled {
+            return Err(TransitionError::InvalidTransition);
+        }
+        Ok(record.state)
+    }
+
+    fn expire(&mut self, now: u64) {
+        for record in self
+            .records
+            .values_mut()
+            .filter(|record| now >= record.deadline)
+        {
+            record.state = match record.state {
+                TaskState::Queued => TaskState::Expired,
+                TaskState::Running | TaskState::Cancelling => {
+                    if self
+                        .foreground
+                        .is_some_and(|attempt| attempt.task_id == record.id)
+                    {
+                        self.foreground = None;
+                    }
+                    record.fence = record.fence.saturating_add(1);
+                    TaskState::Expired
+                }
+                TaskState::WaitingDelivery(id) => TaskState::ExpiredDelivery(id),
+                state => state,
+            };
+        }
     }
 
     pub fn acknowledge_delivery_at(
@@ -252,7 +388,11 @@ impl Executive {
                 TaskState::WaitingDelivery(id) if now >= record.deadline => {
                     record.state = TaskState::ExpiredDelivery(id)
                 }
-                TaskState::Running => record.state = TaskState::Queued,
+                TaskState::Running if record.context.is_none() => record.state = TaskState::Queued,
+                TaskState::Running | TaskState::Cancelling => {
+                    record.fence = record.fence.saturating_add(1);
+                    record.state = TaskState::Interrupted;
+                }
                 _ => {}
             }
         }

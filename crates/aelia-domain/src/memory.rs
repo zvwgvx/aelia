@@ -28,7 +28,7 @@ impl MemoryOperationStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Provenance {
     pub source_id: String,
     pub source_revision: u64,
@@ -66,4 +66,121 @@ pub struct MemoryOperationOutcome {
     pub operation_id: String,
     pub document_id: String,
     pub status: MemoryOperationStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryBinding {
+    pub bank: String,
+    pub conversation: Option<crate::ConversationScope>,
+    pub revision: u64,
+}
+
+impl MemoryBinding {
+    pub fn is_valid(&self) -> bool {
+        crate::valid_perception_id(&self.bank)
+            && self.revision > 0
+            && self
+                .conversation
+                .as_ref()
+                .is_none_or(crate::ConversationScope::is_valid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryReadBudget {
+    pub max_items: usize,
+    pub max_bytes: usize,
+    pub max_recall_tokens: u32,
+}
+
+impl MemoryReadBudget {
+    pub const MAX_ITEMS: usize = 64;
+    pub const MAX_BYTES: usize = 256 * 1024;
+    pub const RECALL: Self = Self {
+        max_items: Self::MAX_ITEMS,
+        max_bytes: 128 * 1024,
+        max_recall_tokens: 8_192,
+    };
+    pub const EXTENDED: Self = Self {
+        max_items: Self::MAX_ITEMS,
+        max_bytes: Self::MAX_BYTES,
+        max_recall_tokens: 16_384,
+    };
+
+    pub const fn is_valid(self) -> bool {
+        self.max_items > 0
+            && self.max_items <= Self::MAX_ITEMS
+            && self.max_bytes > 0
+            && self.max_bytes <= Self::MAX_BYTES
+            && self.max_recall_tokens > 0
+            && self.max_recall_tokens <= Self::EXTENDED.max_recall_tokens
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReflectionProposal {
+    pub bank_revision: u64,
+    pub text: String,
+    pub evidence: Vec<Provenance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefStatus {
+    Adopted,
+    Contested,
+    Retracted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefReason {
+    Legacy,
+    Reflection,
+    Reviewed,
+    ContradictoryReports,
+    Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BeliefValidity {
+    pub valid_from_ms: Option<u64>,
+    pub valid_to_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BeliefReview {
+    pub reason: BeliefReason,
+    pub reviewed_at_ms: Option<u64>,
+    #[serde(flatten)]
+    pub validity: BeliefValidity,
+    pub confidence: BeliefConfidence,
+    pub confidence_method: Option<BeliefConfidenceMethod>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeliefConfidence {
+    Unknown,
+    Provisional,
+    Disputed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BeliefConfidenceMethod {
+    #[serde(rename = "evidence-review-v1")]
+    EvidenceReviewV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeliefUpdate {
+    Adopt {
+        proposition: String,
+        supporting: Vec<Provenance>,
+        validity: BeliefValidity,
+    },
+    Contest {
+        contradicting: Vec<Provenance>,
+    },
+    Retract,
 }

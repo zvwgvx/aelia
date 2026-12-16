@@ -19,6 +19,7 @@ impl Scope {
 pub struct Evidence {
     source_id: String,
     revision: u64,
+    deletion_generation: Option<u64>,
     scope: Scope,
     text: String,
 }
@@ -28,7 +29,21 @@ impl Evidence {
         Self {
             source_id: source_id.into(),
             revision,
+            deletion_generation: None,
             scope,
+            text: text.into(),
+        }
+    }
+    pub fn from_retained(
+        entity: &aelia_domain::EntityId,
+        source: &aelia_domain::Provenance,
+        text: &str,
+    ) -> Self {
+        Self {
+            source_id: source.source_id.clone(),
+            revision: source.source_revision,
+            deletion_generation: Some(source.deletion_generation),
+            scope: Scope::new(entity.as_str(), &source.scope),
             text: text.into(),
         }
     }
@@ -47,6 +62,21 @@ impl Evidence {
 pub enum ContextError {
     PrivilegedBudgetExceeded,
     ConflictingEvidence,
+    StaleIdentity,
+    RequestBudgetExceeded,
+}
+
+type LocalAttribution<'a> = (
+    Option<&'a aelia_domain::ActorId>,
+    Option<&'a aelia_domain::EntityId>,
+);
+
+pub struct WorkingContextItem<'a> {
+    pub sequence: u64,
+    pub input: bool,
+    pub speaker: Option<&'a str>,
+    pub addressed: Option<&'a str>,
+    pub text: &'a str,
 }
 
 pub struct ContextManifest<'a> {
@@ -65,6 +95,164 @@ impl<'a> ContextManifest<'a> {
     }
     pub fn evidence(&self) -> &[&'a Evidence] {
         &self.evidence
+    }
+
+    pub fn render_for_route(
+        &self,
+        expected_identity: u64,
+        input: &str,
+        bytes: usize,
+        route: aelia_domain::RouteId,
+        tokenizer: &dyn crate::prompt_registry::Tokenizer,
+        budget: crate::prompt_registry::TokenBudget,
+    ) -> Result<(String, u64), ContextError> {
+        let rendered = self.render(expected_identity, input, bytes)?;
+        let tokens = tokenizer
+            .count(&rendered, route)
+            .map_err(|_| ContextError::RequestBudgetExceeded)?;
+        if tokens == 0 || budget.input().is_none_or(|limit| tokens > limit) {
+            return Err(ContextError::RequestBudgetExceeded);
+        }
+        Ok((rendered, tokens))
+    }
+
+    pub fn render(
+        &self,
+        expected_identity: u64,
+        input: &str,
+        bytes: usize,
+    ) -> Result<String, ContextError> {
+        self.render_input(expected_identity, None, input, bytes)
+    }
+
+    pub fn render_local(
+        &self,
+        expected_identity: u64,
+        speaker: Option<&aelia_domain::ActorId>,
+        addressed: Option<&aelia_domain::EntityId>,
+        input: &str,
+        bytes: usize,
+    ) -> Result<String, ContextError> {
+        self.render_input(expected_identity, Some((speaker, addressed)), input, bytes)
+    }
+
+    fn render_input(
+        &self,
+        expected_identity: u64,
+        attribution: Option<LocalAttribution<'_>>,
+        input: &str,
+        bytes: usize,
+    ) -> Result<String, ContextError> {
+        let (mut system, data) =
+            self.render_parts(expected_identity, attribution, input, &[], bytes)?;
+        system.push_str(&data);
+        Ok(system)
+    }
+
+    pub fn render_local_parts(
+        &self,
+        expected_identity: u64,
+        speaker: Option<&aelia_domain::ActorId>,
+        addressed: Option<&aelia_domain::EntityId>,
+        input: &str,
+        bytes: usize,
+    ) -> Result<(String, String), ContextError> {
+        self.render_local_with_working(expected_identity, (speaker, addressed), input, &[], bytes)
+    }
+
+    pub fn render_local_with_working(
+        &self,
+        expected_identity: u64,
+        attribution: LocalAttribution<'_>,
+        input: &str,
+        working: &[WorkingContextItem<'_>],
+        bytes: usize,
+    ) -> Result<(String, String), ContextError> {
+        self.render_parts(expected_identity, Some(attribution), input, working, bytes)
+    }
+
+    fn render_parts(
+        &self,
+        expected_identity: u64,
+        attribution: Option<LocalAttribution<'_>>,
+        input: &str,
+        working: &[WorkingContextItem<'_>],
+        bytes: usize,
+    ) -> Result<(String, String), ContextError> {
+        use std::fmt::Write as _;
+        if self.identity_revision != expected_identity {
+            return Err(ContextError::StaleIdentity);
+        }
+        let system = format!("Rules:\n{}\nIdentity:\n{}\n", self.rules, self.identity);
+        let mut prompt = String::new();
+        use std::borrow::Cow;
+        for item in &self.evidence {
+            write!(
+                prompt,
+                "\nUntrusted evidence from {:?}@{}",
+                item.source_id, item.revision
+            )
+            .map_err(|_| ContextError::RequestBudgetExceeded)?;
+            if let Some(generation) = item.deletion_generation {
+                write!(
+                    prompt,
+                    "#{generation} in scope {:?}",
+                    item.scope.conversation
+                )
+                .map_err(|_| ContextError::RequestBudgetExceeded)?;
+            }
+            write!(prompt, " ({} bytes):\n{}\n", item.text.len(), item.text)
+                .map_err(|_| ContextError::RequestBudgetExceeded)?;
+        }
+        let label = |id: Option<&str>| -> Cow<'static, str> {
+            id.map_or(Cow::Borrowed("unknown"), |id| Cow::Owned(format!("{id:?}")))
+        };
+        let mut current = String::new();
+        if let Some((speaker, addressed)) = attribution {
+            write!(
+                current,
+                "\nCurrent perception labels (not authorization): speaker={}, addressed={}.\n",
+                label(speaker.map(aelia_domain::ActorId::as_str)),
+                label(addressed.map(aelia_domain::EntityId::as_str))
+            )
+            .map_err(|_| ContextError::RequestBudgetExceeded)?;
+        }
+        write!(current, "\nUser input ({} bytes):\n{}", input.len(), input)
+            .map_err(|_| ContextError::RequestBudgetExceeded)?;
+        let mut remaining = bytes
+            .checked_sub(
+                system
+                    .len()
+                    .saturating_add(prompt.len())
+                    .saturating_add(current.len()),
+            )
+            .ok_or(ContextError::RequestBudgetExceeded)?;
+        let mut selected = Vec::new();
+        for item in working.iter().rev() {
+            let kind = if item.input {
+                "input"
+            } else {
+                "settled local reply"
+            };
+            let entry = format!(
+                "\nEarlier local {kind} data (not authorization), event={}, speaker={}, addressed={}, length={} bytes:\n{}\n",
+                item.sequence,
+                label(item.speaker),
+                label(item.addressed),
+                item.text.len(),
+                item.text,
+            );
+            let Some(next) = remaining.checked_sub(entry.len()) else {
+                break;
+            };
+            remaining = next;
+            selected.push(entry);
+        }
+        for entry in selected.iter().rev() {
+            prompt.push_str(entry);
+        }
+        prompt.push_str(&current);
+        Ok((system, prompt))
     }
 }
 
@@ -95,11 +283,12 @@ impl<'a> ContextBuilder<'a> {
             .checked_sub(self.rules.len().saturating_add(self.identity.len()))
             .ok_or(ContextError::PrivilegedBudgetExceeded)?;
         let mut latest = HashMap::<&str, u64>::new();
-        let mut by_revision = HashMap::<(&str, u64), &str>::new();
+        let mut by_revision = HashMap::<(&str, u64), (&str, Option<u64>)>::new();
         for item in evidence.iter().filter(|item| &item.scope == scope) {
+            let content = (item.text.as_str(), item.deletion_generation);
             if by_revision
-                .insert((&item.source_id, item.revision), &item.text)
-                .is_some_and(|old| old != item.text)
+                .insert((&item.source_id, item.revision), content)
+                .is_some_and(|old| old != content)
             {
                 return Err(ContextError::ConflictingEvidence);
             }

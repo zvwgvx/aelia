@@ -24,6 +24,9 @@ pub enum ProposalError {
     MissingEvidence,
     Cooldown,
     RevisionExhausted,
+    InvalidField,
+    ImmutableField,
+    BudgetExceeded,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +73,39 @@ impl IdentitySnapshot {
     }
     pub fn tone(&self) -> Tone {
         self.tone
+    }
+}
+
+pub fn field_class(field: aelia_domain::PersonaField) -> aelia_domain::FieldClass {
+    use aelia_domain::{FieldClass, PersonaField};
+    match field {
+        PersonaField::Entity => FieldClass::Immutable,
+        PersonaField::Anchor => FieldClass::Protected,
+        PersonaField::FocusInterest => FieldClass::Mutable {
+            max_bytes: 64,
+            window_ms: 86_400_000,
+            max_changes: 2,
+        },
+        PersonaField::ReplyStyle | PersonaField::QuietPreference => FieldClass::Mutable {
+            max_bytes: 16,
+            window_ms: 3_600_000,
+            max_changes: 2,
+        },
+    }
+}
+
+pub fn valid_field_value(field: aelia_domain::PersonaField, value: &str) -> bool {
+    use aelia_domain::PersonaField;
+    match field {
+        PersonaField::ReplyStyle => matches!(value, "brief" | "balanced" | "detailed"),
+        PersonaField::QuietPreference => matches!(value, "normal" | "quiet"),
+        PersonaField::FocusInterest => {
+            !value.trim().is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        }
+        _ => false,
     }
 }
 

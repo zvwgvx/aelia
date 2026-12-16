@@ -1,4 +1,6 @@
-use aelia_domain::{CanonicalCommand, CanonicalHead, CommitError, CommitOutcome, EntityId};
+use aelia_domain::{
+    CanonicalCommand, CanonicalHead, CommitError, CommitOutcome, EntityId, StorageConfig,
+};
 use std::{
     path::Path,
     sync::{
@@ -53,6 +55,15 @@ pub struct CanonicalWriter {
 
 impl CanonicalWriter {
     pub fn start(dir: &Path, entity: &EntityId, capacity: usize) -> Result<Self, CommitError> {
+        Self::start_with_storage(dir, entity, capacity, StorageConfig::default())
+    }
+
+    pub fn start_with_storage(
+        dir: &Path,
+        entity: &EntityId,
+        capacity: usize,
+        limits: StorageConfig,
+    ) -> Result<Self, CommitError> {
         if capacity < 2 {
             return Err(CommitError::InvalidInput);
         }
@@ -71,7 +82,7 @@ impl CanonicalWriter {
         let thread = thread::Builder::new()
             .name("aelia-sqlite-writer".into())
             .spawn(move || {
-                let mut store = match SqliteStore::open(&dir, &entity) {
+                let mut store = match SqliteStore::open_with_storage(&dir, &entity, limits) {
                     Ok(store) => store,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -113,7 +124,11 @@ impl CanonicalWriter {
                     };
                     match work {
                         Work::Commit(command, reply) => {
-                            let result = store.commit(&command);
+                            let result = if from_control {
+                                store.commit_control(&command)
+                            } else {
+                                store.commit(&command)
+                            };
                             // Release exactly the accepting lane's slot.
                             // `fetch_update` with `checked_sub` keeps a
                             // counter at 0 instead of underflowing if the

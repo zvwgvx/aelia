@@ -1,4 +1,56 @@
+# AELIA layered config example (Task 6).
+# Precedence: defaults -> selected file -> declared env -> explicit flags.
+# Secrets are references only (env:NAME / file:path); a literal secret is
+# rejected. A root .env file is never auto-loaded.
 # Used only when selected with: aelia init --config <path>
 # Choose a private, absolute local directory before running init.
+
+[core]
 # state_dir = "/absolute/path/to/aelia-state"
 entity_id = "aelia"
+# Remote locality routes are rejected unless explicitly allowed here.
+allow_remote_egress = false
+
+[storage]
+records_high = 1000000
+records_low = 800000
+bytes_high = 1073741824
+bytes_low = 805306368
+free_bytes_min = 67108864
+free_bytes_resume = 134217728
+
+[identity]
+persona_revision_policy = "protected_pending_review"
+
+[participation]
+quiet_window_ms = 0
+
+[cognition]
+interests = []
+attention_salience_threshold = 0
+
+[memory.hindsight]
+enabled = false
+# base_url = "http://127.0.0.1:8888"
+# bank_id = "local-aelia"
+# api_key_ref = "env:HINDSIGHT_API_KEY"
+
+[actions]
+require_grant_for_external_effects = true
+
+[embodiment]
+# endpoint = "http://127.0.0.1:9000"
+
+# Platform adapters are disabled by default. Only listed conversations are
+# authorized; a channel does not implicitly authorize any thread/topic.
+[[perception.adapters]]
+platform = "telegram_bot"
+account = "example_bot"
+enabled = false
+secret_ref = "env:AELIA_TELEGRAM_TOKEN"
+
+[[perception.adapters.allowed_scopes]]
+conversation_kind = "dm" # "dm" or "group"
+conversation_id = "123456789"
+observe = true
+reply = false

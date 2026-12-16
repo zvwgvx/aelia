@@ -1,10 +1,12 @@
-use super::transport::{ProviderTransport, resolve_secret};
+use super::transport::{DeleteTransportError, ProviderTransport, resolve_secret};
 use aelia_domain::{
-    Capabilities, MemoryOperationOutcome, MemoryOperationStatus, Provenance, ProviderError,
-    ProviderKind, RecalledEvidence, ReflectedEvidence, SecretRef,
+    Capabilities, MemoryOperationOutcome, MemoryOperationStatus, MemoryReadBudget, Provenance,
+    ProviderError, ProviderKind, RecalledEvidence, ReflectedEvidence, SecretRef,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+const MAX_REFLECT_TOKENS: u32 = 32_768;
 
 #[derive(Clone, Debug)]
 pub struct HindsightConfig {
@@ -12,6 +14,7 @@ pub struct HindsightConfig {
     base_url: Option<String>,
     bank_id: Option<String>,
     secret_ref: SecretRef,
+    reflect_tokens: u32,
     poll_deadline: Duration,
     poll_initial_backoff: Duration,
 }
@@ -29,6 +32,7 @@ impl HindsightConfig {
             base_url: None,
             bank_id: None,
             secret_ref: SecretRef::Unavailable,
+            reflect_tokens: MAX_REFLECT_TOKENS,
             poll_deadline: Duration::from_secs(30),
             poll_initial_backoff: Duration::from_millis(250),
         }
@@ -59,10 +63,32 @@ impl HindsightConfig {
             base_url: get("AELIA_HINDSIGHT_BASE_URL"),
             bank_id: get("AELIA_HINDSIGHT_BANK_ID"),
             secret_ref,
+            reflect_tokens: MAX_REFLECT_TOKENS,
             poll_deadline: Duration::from_secs(30),
             poll_initial_backoff: Duration::from_millis(250),
         }
     }
+    /// Build an enabled config from composition-root values (the layered
+    /// `AppConfig` route), keeping the env loader for tests/tools.
+    pub fn from_route(
+        base_url: &str,
+        bank_id: Option<String>,
+        secret_ref: SecretRef,
+    ) -> Result<Self, ProviderError> {
+        if base_url.trim().is_empty() || matches!(secret_ref, SecretRef::Unavailable) {
+            return Err(ProviderError::InvalidRequest);
+        }
+        Ok(Self {
+            enabled: true,
+            base_url: Some(base_url.to_owned()),
+            bank_id,
+            secret_ref,
+            reflect_tokens: MAX_REFLECT_TOKENS,
+            poll_deadline: Duration::from_secs(30),
+            poll_initial_backoff: Duration::from_millis(250),
+        })
+    }
+
     /// Test seam: shrink the poll deadline/backoff so exhaustion is
     /// observable without real waiting. Production defaults stay bounded.
     pub fn with_poll_budget(mut self, deadline: Duration, initial_backoff: Duration) -> Self {
@@ -70,6 +96,14 @@ impl HindsightConfig {
         self.poll_initial_backoff = initial_backoff;
         self
     }
+    pub fn with_reflect_output_limit(mut self, tokens: u32) -> Result<Self, ProviderError> {
+        if !(1..=MAX_REFLECT_TOKENS).contains(&tokens) {
+            return Err(ProviderError::InvalidRequest);
+        }
+        self.reflect_tokens = tokens;
+        Ok(self)
+    }
+
     pub fn base_url(&self) -> Option<&str> {
         self.base_url.as_deref()
     }
@@ -114,7 +148,7 @@ impl HindsightConfig {
     /// the same provenance returns the *same* operation upstream (no
     /// duplicate work); reusing the id for different content is a 409
     /// upstream and surfaces here as an error.
-    fn operation_id_for(bank: &str, provenance: &Provenance) -> String {
+    pub(crate) fn operation_id_for(bank: &str, provenance: &Provenance) -> String {
         let document_id = document_id_for(provenance);
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in format!("{bank}\0{document_id}").as_bytes() {
@@ -160,10 +194,37 @@ impl HindsightConfig {
         content: &str,
         provenance: &Provenance,
     ) -> Result<MemoryOperationOutcome, ProviderError> {
-        if !self.enabled || self.bank_id.as_deref() != Some(bank) || provenance.scope != bank {
+        let initial = self.submit_retain(transport, bank, content, provenance)?;
+        if initial.status.is_terminal() {
+            return Ok(initial);
+        }
+        self.poll_operation(
+            transport,
+            bank,
+            &initial.operation_id,
+            &initial.document_id,
+            initial.status,
+        )
+    }
+
+    pub fn submit_retain(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        content: &str,
+        provenance: &Provenance,
+    ) -> Result<MemoryOperationOutcome, ProviderError> {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || provenance.scope != bank
+            || !aelia_domain::valid_perception_id(bank)
+        {
             return Err(ProviderError::Disabled);
         }
-        if provenance.source_id.trim().is_empty() || content.trim().is_empty() {
+        if !aelia_domain::valid_perception_id(&provenance.source_id)
+            || content.trim().is_empty()
+            || content.len() > 64_000
+        {
             return Err(ProviderError::InvalidRequest);
         }
         let document_id = document_id_for(provenance);
@@ -196,28 +257,136 @@ impl HindsightConfig {
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let operation_id = server_operation_id.unwrap_or(operation_id);
-        // `RetainResponse` carries no `status` field upstream; tolerate a
-        // synchronous-completion hint when a fake/older server sends one,
-        // otherwise poll by GET.
-        let initial = value
+        if value.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+            || server_operation_id
+                .as_deref()
+                .is_some_and(|echo| !aelia_domain::valid_perception_id(echo))
+        {
+            return Err(ProviderError::Ambiguous);
+        }
+        let status = value
             .pointer("/status")
             .and_then(serde_json::Value::as_str)
-            .and_then(MemoryOperationStatus::parse);
-        if initial == Some(MemoryOperationStatus::Completed) {
-            return Ok(MemoryOperationOutcome {
-                operation_id,
-                document_id,
-                status: MemoryOperationStatus::Completed,
-            });
+            .and_then(MemoryOperationStatus::parse)
+            .unwrap_or(MemoryOperationStatus::Pending);
+        Ok(MemoryOperationOutcome {
+            operation_id: server_operation_id.unwrap_or(operation_id),
+            document_id,
+            status,
+        })
+    }
+
+    pub fn poll_once(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        operation_id: &str,
+    ) -> Result<MemoryOperationStatus, ProviderError> {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || !aelia_domain::valid_perception_id(bank)
+            || !aelia_domain::valid_perception_id(operation_id)
+        {
+            return Err(ProviderError::ScopeDenied);
         }
-        self.poll_operation(
-            transport,
-            bank,
-            &operation_id,
-            &document_id,
-            initial.unwrap_or(MemoryOperationStatus::Pending),
-        )
+        let response = match transport.get_json(&format!(
+            "/v1/default/banks/{bank}/operations/{operation_id}"
+        )) {
+            Ok(response) => response,
+            Err(error) if error == "provider resource not found" => {
+                return Ok(MemoryOperationStatus::NotFound);
+            }
+            Err(_) => return Err(ProviderError::Unavailable),
+        };
+        if response
+            .get("operation_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(operation_id)
+        {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        response
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .and_then(MemoryOperationStatus::parse)
+            .ok_or(ProviderError::ProvenanceMissing)
+    }
+
+    pub fn delete_document(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        source: &Provenance,
+    ) -> Result<(), ProviderError> {
+        self.delete_exact_document(transport, bank, source, false)
+    }
+
+    pub(super) fn delete_exact_document(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        source: &Provenance,
+        reconcile_first: bool,
+    ) -> Result<(), ProviderError> {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || source.scope != bank
+            || !aelia_domain::valid_perception_id(bank)
+            || !aelia_domain::valid_perception_id(&source.source_id)
+        {
+            return Err(ProviderError::ScopeDenied);
+        }
+        let document = document_id_for(source);
+        let encoded = document.replace('#', "%23");
+        let bank_path = format!("/v1/default/banks/{bank}");
+        let path = format!("{bank_path}/documents/{encoded}");
+        let classify = |error| match error {
+            DeleteTransportError::Retryable => ProviderError::Unavailable,
+            DeleteTransportError::DocumentNotFound | DeleteTransportError::Unverified => {
+                ProviderError::Ambiguous
+            }
+        };
+        if reconcile_first {
+            let target = match transport.get_delete_target_json(&path) {
+                Ok(target) => target,
+                Err(DeleteTransportError::DocumentNotFound) => {
+                    let stats = transport
+                        .get_delete_target_json(&format!("{bank_path}/stats"))
+                        .map_err(classify)?;
+                    if stats.get("bank_id").and_then(serde_json::Value::as_str) != Some(bank)
+                        || stats
+                            .get("total_documents")
+                            .and_then(serde_json::Value::as_u64)
+                            .is_none()
+                    {
+                        return Err(ProviderError::ProvenanceMissing);
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(classify(error)),
+            };
+            if target.get("id").and_then(serde_json::Value::as_str) != Some(document.as_str())
+                || target.get("bank_id").and_then(serde_json::Value::as_str) != Some(bank)
+                || !has_exact_bank_tag(&target, bank)
+                || target
+                    .get("document_metadata")
+                    .and_then(|metadata| parse_provenance(metadata, bank))
+                    .as_ref()
+                    != Some(source)
+            {
+                return Err(ProviderError::ProvenanceMissing);
+            }
+        }
+        let receipt = transport.delete_json(&path).map_err(classify)?;
+        if receipt.get("success").and_then(serde_json::Value::as_bool) != Some(true)
+            || receipt
+                .get("document_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(document.as_str())
+        {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        Ok(())
     }
 
     /// GET-poll one operation to a terminal state (pinned contract:
@@ -304,23 +473,59 @@ impl HindsightConfig {
         query: &str,
         max: usize,
     ) -> Result<Vec<RecalledEvidence>, ProviderError> {
-        if !self.enabled || self.bank_id.as_deref() != Some(bank) || max == 0 || max > 64 {
+        self.recall_with_budget(
+            transport,
+            bank,
+            query,
+            MemoryReadBudget {
+                max_items: max,
+                ..MemoryReadBudget::RECALL
+            },
+            None,
+        )
+    }
+
+    pub(super) fn recall_with_budget(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        query: &str,
+        budget: MemoryReadBudget,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<RecalledEvidence>, ProviderError> {
+        self.recall_request(bank, query, budget, |path, body| match timeout {
+            Some(timeout) => transport.post_json_bounded(path, body, timeout),
+            None => transport.post_json(path, body),
+        })
+    }
+
+    fn recall_request(
+        &self,
+        bank: &str,
+        query: &str,
+        budget: MemoryReadBudget,
+        post: impl FnOnce(&str, &serde_json::Value) -> Result<serde_json::Value, String>,
+    ) -> Result<Vec<RecalledEvidence>, ProviderError> {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || !aelia_domain::valid_perception_id(bank)
+        {
             return Err(ProviderError::ScopeDenied);
         }
-        if query.trim().is_empty() {
+        if !budget.is_valid() || query.trim().is_empty() || query.len() > 4_096 {
             return Err(ProviderError::InvalidRequest);
         }
-        let value = transport
-            .post_json(
-                &format!("/v1/default/banks/{bank}/memories/recall"),
-                &serde_json::json!({
-                    "query": query,
-                    "max_tokens": 512,
-                    "tags": [bank],
-                    "tags_match": "exact",
-                }),
-            )
-            .map_err(|_| ProviderError::Unavailable)?;
+        let value = post(
+            &format!("/v1/default/banks/{bank}/memories/recall"),
+            &serde_json::json!({
+                "query": query,
+                "max_tokens": budget.max_recall_tokens,
+                "types": ["world", "experience"],
+                "tags": [bank],
+                "tags_match": "exact",
+            }),
+        )
+        .map_err(|_| ProviderError::Unavailable)?;
         let results = value
             .get("results")
             .and_then(|v| v.as_array())
@@ -330,9 +535,7 @@ impl HindsightConfig {
             let evidence = parse_evidence(item, bank).ok_or(ProviderError::ProvenanceMissing)?;
             out.push(evidence);
         }
-        if out.len() > max {
-            out.truncate(max);
-        }
+        out.truncate(budget.max_items);
         Ok(out)
     }
 
@@ -346,10 +549,13 @@ impl HindsightConfig {
         bank: &str,
         query: &str,
     ) -> Result<(String, Vec<ReflectedEvidence>), ProviderError> {
-        if !self.enabled || self.bank_id.as_deref() != Some(bank) {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || !aelia_domain::valid_perception_id(bank)
+        {
             return Err(ProviderError::ScopeDenied);
         }
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || query.len() > 4_096 {
             return Err(ProviderError::InvalidRequest);
         }
         let value = transport
@@ -357,12 +563,206 @@ impl HindsightConfig {
                 &format!("/v1/default/banks/{bank}/reflect"),
                 &serde_json::json!({
                     "query": query,
+                    "max_tokens": self.reflect_tokens,
                     "include": {"facts": {}},
+                    "fact_types": ["world", "experience"],
+                    "exclude_mental_models": true,
                     "tags": [bank],
                     "tags_match": "exact",
                 }),
             )
             .map_err(|_| ProviderError::Unavailable)?;
+        Self::decode_reflection(&value, bank)
+    }
+
+    pub fn bank_policy_fingerprint(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+    ) -> Result<String, ProviderError> {
+        use sha2::{Digest, Sha256};
+        self.validate_model(bank, "bank-policy")?;
+        let reply = transport
+            .get_json(&format!("/v1/default/banks/{bank}/config"))
+            .map_err(|_| ProviderError::Unavailable)?;
+        if reply.get("bank_id").and_then(serde_json::Value::as_str) != Some(bank) {
+            return Err(ProviderError::ScopeDenied);
+        }
+        let config = reply
+            .get("config")
+            .and_then(serde_json::Value::as_object)
+            .ok_or(ProviderError::ProvenanceMissing)?;
+        let selected = config
+            .iter()
+            .filter(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "reflect_mission"
+                        | "retain_mission"
+                        | "retain_custom_instructions"
+                        | "observations_mission"
+                        | "disposition_skepticism"
+                        | "disposition_literalism"
+                        | "disposition_empathy"
+                        | "reflect_directives"
+                )
+            })
+            .map(|(key, value)| (key.as_str(), value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if selected.is_empty() {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        let bytes = serde_json::to_vec(&selected).map_err(|_| ProviderError::InvalidRequest)?;
+        if bytes.len() > 64_000 {
+            return Err(ProviderError::InvalidRequest);
+        }
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    pub fn refresh_mental_model(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        model: &str,
+    ) -> Result<String, ProviderError> {
+        self.validate_model(bank, model)?;
+        let response = transport
+            .post_json(
+                &format!("/v1/default/banks/{bank}/mental-models/{model}/refresh"),
+                &serde_json::json!({}),
+            )
+            .map_err(|_| ProviderError::Ambiguous)?;
+        response
+            .get("operation_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| aelia_domain::valid_perception_id(id))
+            .map(str::to_owned)
+            .ok_or(ProviderError::ProvenanceMissing)
+    }
+
+    pub(super) fn read_mental_model(
+        &self,
+        transport: &dyn ProviderTransport,
+        bank: &str,
+        model: &str,
+        budget: MemoryReadBudget,
+    ) -> Result<(String, Vec<ReflectedEvidence>), ProviderError> {
+        use serde_json::Value;
+        self.validate_model(bank, model)?;
+        let response = transport
+            .get_json(&format!("/v1/default/banks/{bank}/mental-models/{model}"))
+            .map_err(|_| ProviderError::Unavailable)?;
+        if response.get("id").and_then(Value::as_str) != Some(model)
+            || response.get("bank_id").and_then(Value::as_str) != Some(bank)
+            || response.get("is_stale").and_then(Value::as_bool) != Some(false)
+            || !has_exact_bank_tag(&response, bank)
+        {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        let text = response
+            .pointer("/reflect_response/text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && text.len() <= budget.max_bytes)
+            .ok_or(ProviderError::ProvenanceMissing)?;
+        let content = response
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|content| content.len() <= budget.max_bytes)
+            .ok_or(ProviderError::ProvenanceMissing)?;
+        if content != text && content.strip_suffix('\n') != Some(text) {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        let based_on = response
+            .pointer("/reflect_response/based_on")
+            .and_then(Value::as_object)
+            .ok_or(ProviderError::ProvenanceMissing)?;
+        let mut cited = std::collections::BTreeMap::new();
+        for (kind, facts) in based_on {
+            for fact in facts.as_array().ok_or(ProviderError::ProvenanceMissing)? {
+                if !matches!(kind.as_str(), "world" | "experience")
+                    || fact.get("type").and_then(Value::as_str) != Some(kind.as_str())
+                    || cited.len() >= budget.max_items
+                {
+                    return Err(ProviderError::ProvenanceMissing);
+                }
+                let id = fact
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| aelia_domain::valid_perception_id(id))
+                    .ok_or(ProviderError::ProvenanceMissing)?;
+                let excerpt = fact
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or(ProviderError::ProvenanceMissing)?;
+                if cited.insert(id, (kind.as_str(), excerpt)).is_some() {
+                    return Err(ProviderError::ProvenanceMissing);
+                }
+            }
+        }
+        if cited.is_empty() {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        let resolved = transport
+            .post_json(
+                &format!("/v1/default/banks/{bank}/memories/get"),
+                &serde_json::json!({"ids": cited.keys().collect::<Vec<_>>() }),
+            )
+            .map_err(|_| ProviderError::Unavailable)?;
+        let items = resolved
+            .get("items")
+            .and_then(Value::as_object)
+            .filter(|items| items.len() == cited.len())
+            .ok_or(ProviderError::ProvenanceMissing)?;
+        if !resolved
+            .get("missing")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(ProviderError::ProvenanceMissing);
+        }
+        let mut out = Vec::with_capacity(cited.len());
+        for (id, (kind, excerpt)) in cited {
+            let item = items.get(id).ok_or(ProviderError::ProvenanceMissing)?;
+            if item.get("id").and_then(Value::as_str) != Some(id)
+                || item.get("type").and_then(Value::as_str) != Some(kind)
+                || item.get("state").and_then(Value::as_str) != Some("valid")
+                || item.get("text").and_then(Value::as_str) != Some(excerpt)
+                || !has_exact_bank_tag(item, bank)
+            {
+                return Err(ProviderError::ProvenanceMissing);
+            }
+            let evidence = parse_evidence(item, bank).ok_or(ProviderError::ProvenanceMissing)?;
+            let document_id = document_id_for(&evidence.provenance);
+            if item.get("document_id").and_then(Value::as_str) != Some(document_id.as_str()) {
+                return Err(ProviderError::ProvenanceMissing);
+            }
+            out.push(ReflectedEvidence {
+                bank_id: evidence.bank_id,
+                text: evidence.text,
+                provenance: evidence.provenance,
+                provider_id: evidence.provider_id,
+                document_id: Some(document_id),
+            });
+        }
+        Ok((text.to_owned(), out))
+    }
+
+    fn validate_model(&self, bank: &str, model: &str) -> Result<(), ProviderError> {
+        if !self.enabled
+            || self.bank_id.as_deref() != Some(bank)
+            || !aelia_domain::valid_perception_id(bank)
+            || !aelia_domain::valid_perception_id(model)
+        {
+            return Err(ProviderError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    fn decode_reflection(
+        value: &serde_json::Value,
+        bank: &str,
+    ) -> Result<(String, Vec<ReflectedEvidence>), ProviderError> {
         let text = value
             .get("text")
             .and_then(serde_json::Value::as_str)
@@ -413,8 +813,13 @@ pub fn document_id_for(provenance: &Provenance) -> String {
     )
 }
 
-fn parse_evidence(item: &serde_json::Value, bank: &str) -> Option<RecalledEvidence> {
-    let metadata = item.get("metadata")?;
+fn has_exact_bank_tag(item: &serde_json::Value, bank: &str) -> bool {
+    item.get("tags")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tags| tags.len() == 1 && tags[0].as_str() == Some(bank))
+}
+
+fn parse_provenance(metadata: &serde_json::Value, bank: &str) -> Option<Provenance> {
     let source = metadata.pointer("/source_id")?.as_str()?;
     let revision = metadata.pointer("/source_revision").and_then(|v| {
         v.as_u64()
@@ -425,19 +830,27 @@ fn parse_evidence(item: &serde_json::Value, bank: &str) -> Option<RecalledEviden
             .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
     })?;
     let scope = metadata.pointer("/scope")?.as_str()?;
+    if source.is_empty() || scope != bank {
+        return None;
+    }
+    Some(Provenance {
+        source_id: source.to_owned(),
+        source_revision: revision,
+        deletion_generation: generation,
+        scope: scope.to_owned(),
+    })
+}
+
+fn parse_evidence(item: &serde_json::Value, bank: &str) -> Option<RecalledEvidence> {
+    let provenance = parse_provenance(item.get("metadata")?, bank)?;
     let text = item.get("text").or_else(|| item.get("content"))?.as_str()?;
-    if source.is_empty() || text.trim().is_empty() || scope != bank {
+    if text.trim().is_empty() {
         return None;
     }
     Some(RecalledEvidence {
         bank_id: bank.to_owned(),
         text: text.to_owned(),
-        provenance: Provenance {
-            source_id: source.to_owned(),
-            source_revision: revision,
-            deletion_generation: generation,
-            scope: scope.to_owned(),
-        },
+        provenance,
         provider_id: item.get("id").and_then(|v| v.as_str()).map(str::to_owned),
     })
 }
