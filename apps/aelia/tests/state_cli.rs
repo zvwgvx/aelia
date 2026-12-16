@@ -556,6 +556,129 @@ fn explicit_owner_belief_review_tracks_correction_and_retraction() {
     assert_eq!(store.memory_diagnostics(0).unwrap().queued_retains, 1);
 }
 
+#[test]
+fn owner_memory_transfer_preserves_review_history_and_reconciles_old_packages() {
+    use aelia_domain::{BeliefStatus, EntityId};
+    use aelia_infra::storage::{ExportPackage, SqliteStore};
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let authority_path = dir.path().join("authority");
+    let target_path = dir.path().join("target");
+    let authority = authority_path.to_str().unwrap();
+    let target = target_path.to_str().unwrap();
+    let run = |args: &[&str]| cli(dir.path(), args);
+    let send = |args: &[&str], bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
+            .env_clear()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for path in [authority, target] {
+        let init = run(&["init", path]);
+        assert!(init.status.success(), "{init:?}");
+        let bind = run(&["memory", "bind", "harbor", path]);
+        assert!(bind.status.success(), "{bind:?}");
+    }
+    let old = b"Inez reported the crate seal intact without independent verification.";
+    let retained = send(
+        &["memory", "retain", "seal", "--index-eligible", authority],
+        old,
+    );
+    assert!(retained.status.success(), "{retained:?}");
+    let adopted = run(&["belief", "adopt", "seal-report", "1", authority]);
+    assert!(adopted.status.success(), "{adopted:?}");
+    let export = ["memory", "export", "--retained-local", authority];
+    let import = ["memory", "import", "--ledger-from", authority, target];
+    let unauthorized = run(&["memory", "export", authority]);
+    assert!(!unauthorized.status.success() && unauthorized.stdout.is_empty());
+    let package = run(&export);
+    assert!(package.status.success(), "{package:?}");
+    let json: serde_json::Value = serde_json::from_slice(&package.stdout).unwrap();
+    assert_eq!(json["version"], 2);
+    assert_eq!(json["history"].as_array().unwrap().len(), 1);
+    let absent = dir.path().join("absent");
+    let missing = send(
+        &[
+            "memory",
+            "import",
+            "--ledger-from",
+            authority,
+            absent.to_str().unwrap(),
+        ],
+        &package.stdout,
+    );
+    assert!(!missing.status.success() && !absent.exists());
+    let mut oversized = package.stdout.clone();
+    oversized.resize(ExportPackage::MAX_ENCODED_BYTES + 1, b' ');
+    let refused = send(&import, &oversized);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let entity = EntityId::new("aelia");
+    let locked = SqliteStore::open(&authority_path, &entity).unwrap();
+    assert!(!run(&export).status.success());
+    assert!(!send(&import, &package.stdout).status.success());
+    drop(locked);
+    let imported = send(&import, &package.stdout);
+    assert!(imported.status.success(), "{imported:?}");
+    assert_eq!(
+        imported.stdout,
+        b"experiences=1\nbeliefs=1\nsuppressed=0\nduplicates=0\n"
+    );
+    let duplicate = send(&import, &package.stdout);
+    assert!(duplicate.status.success(), "{duplicate:?}");
+    assert_eq!(
+        duplicate.stdout,
+        b"experiences=0\nbeliefs=0\nsuppressed=0\nduplicates=2\n"
+    );
+
+    let corrected = send(
+        &["memory", "correct", "seal-correction", "1", authority],
+        b"Inez withdrew the seal report because the crate was covered.",
+    );
+    assert!(corrected.status.success(), "{corrected:?}");
+    let retracted = run(&["belief", "retract", "seal-report", "1", authority]);
+    assert!(retracted.status.success(), "{retracted:?}");
+    let stale = send(&import, &package.stdout);
+    assert!(
+        !stale.status.success(),
+        "stale history was accepted: {stale:?}"
+    );
+    let store = SqliteStore::open(&target_path, &entity).unwrap();
+    let binding = store.local_memory_binding().unwrap().unwrap();
+    assert!(
+        store
+            .adopted_belief(&binding, "seal-report")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .belief_revision(&binding, "seal-report", 1)
+            .unwrap()
+            .unwrap()
+            .redacted
+    );
+    drop(store);
+    let current = run(&export);
+    assert!(current.status.success(), "{current:?}");
+    let transfer = send(&import, &current.stdout);
+    assert!(transfer.status.success(), "{transfer:?}");
+    let store = SqliteStore::open(&target_path, &entity).unwrap();
+    let restored = store
+        .belief_revision(&binding, "seal-report", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.status, BeliefStatus::Retracted);
+    assert_eq!(store.identity_projection().unwrap().revision, 1);
+    assert_eq!(store.memory_diagnostics(0).unwrap().current_projections, 0);
+}
+
 fn cli(cwd: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()

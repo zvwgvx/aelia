@@ -19,6 +19,17 @@ The retained archive contains approved private content in plaintext. Keep it in 
 
 ## Local portable history
 
-The trusted storage API `export_memory_history` explicitly selects format 2. It carries eligible local experiences and the available canonical revisions for the current local bank binding, with original belief IDs, status, review time, optional validity, confidence method, source revisions and supporting/opposing provenance. Import assigns local audit sequences and records the origin sequences; it never re-infers propositions or transfers provider indexes. A deleted dependency removes its proposition before transfer or on authority-backed import. Historical status and minimal provenance remain. Format 1 remains readable through `export_memory`/`import_memory`; it contains only the current eligible adopted revision and is not a history package.
+The owner CLI exposes format 2 through the canonical storage API. Stop both runtimes, initialize the target with the same entity, and bind it to the same local bank ID and revision. Do not connect the target to the authority's running provider bank for a cutover; this is a local-only transfer. For example, from an owner-controlled directory on encrypted storage:
+
+```sh
+umask 077
+set -C
+aelia memory export --retained-local /absolute/current-authority entity-id > package.json
+aelia memory import --ledger-from /absolute/current-authority /absolute/target entity-id < package.json
+```
+
+Pass the current authority even for a previously exported package. The commands do not start inference or call Hindsight. Reject a partial file if export fails; do not pipe package contents to logs. `set -C` prevents overwriting an existing package. On a stale reimport, previously imported records can be reconciled against current deletions/retractions even when the old package is then refused; export a fresh package to transfer current revisions.
+
+The storage API `export_memory_history` explicitly selects format 2. It carries eligible local experiences and the available canonical revisions for the current local bank binding, with original belief IDs, status, review time, optional validity, confidence method, source revisions and supporting/opposing provenance. Import assigns local audit sequences and records the origin sequences; it never re-infers propositions or transfers provider indexes. A deleted dependency removes its proposition before transfer or on authority-backed import. Historical status and minimal provenance remain. Format 1 remains readable through `export_memory`/`import_memory`; it contains only the current eligible adopted revision and is not a history package.
 
 Import requires the same entity and current native authority for the package lineage. It compares each included history against that authority, rejects missing/replaced revisions and target conflicts, and deduplicates exact retries. On reimport, source deletion and invalidation of stale active imports commit before new admissions, even if new records are later refused by ordinary storage pressure. A contest or withdrawal does not delete the underlying reports. This is reconciliation **on import**, not continuous synchronization. To transfer the full supported history, use a clean target rather than upgrading a target that already holds a format-1 copy of the same belief. Both formats are bounded to 1,024 records per family and 8 MiB encoded JSON. Treat the packages like retained archives. No identity, scope expansion, curations, general event replay, chained exports or production provider cutover are provided by this API.

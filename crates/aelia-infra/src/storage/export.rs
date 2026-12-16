@@ -123,6 +123,8 @@ pub struct ImportReport {
 }
 
 impl ExportPackage {
+    pub const MAX_ENCODED_BYTES: usize = MAX_BYTES;
+
     pub fn to_json(&self) -> Result<Vec<u8>, CommitError> {
         let sources = self
             .sources

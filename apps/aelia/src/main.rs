@@ -16,7 +16,7 @@ use aelia_domain::{
 };
 use aelia_infra::provider::hindsight_worker::HindsightWorker;
 use aelia_infra::provider::{HindsightConfig, HttpTransport};
-use aelia_infra::storage::{BeliefChange, CanonicalWriter, SqliteStore};
+use aelia_infra::storage::{BeliefChange, CanonicalWriter, ExportPackage, SqliteStore};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -848,7 +848,15 @@ fn local_control(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode
 }
 
 fn owner_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
-    let (Some(operation), Some(key)) = (args.next(), args.next()) else {
+    let Some(operation) = args.next() else {
+        return usage_error();
+    };
+    match operation.to_str() {
+        Some("export") => return owner_export_memory(args),
+        Some("import") => return owner_import_memory(args),
+        _ => {}
+    }
+    let Some(key) = args.next() else {
         return usage_error();
     };
     let Some(key) = key
@@ -901,6 +909,83 @@ fn owner_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode 
     print_experience_receipt(
         open_owner_store(&settings).and_then(|mut store| store.commit(&command)),
     )
+}
+
+fn owner_export_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    if !args.next().is_some_and(|arg| arg == "--retained-local") {
+        return usage_error();
+    }
+    let settings = match existing_owner_state(args) {
+        Ok(settings) => settings,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let result = (|| {
+        let store = SqliteStore::open_with_storage(
+            &settings.state_dir,
+            &settings.entity,
+            settings.config.storage,
+        )?;
+        let binding = store
+            .local_memory_binding()?
+            .ok_or(CommitError::InvalidInput)?;
+        store.export_memory_history(&binding)?.to_json()
+    })();
+    match result {
+        Ok(bytes) => {
+            let mut output = std::io::stdout().lock();
+            if output
+                .write_all(&bytes)
+                .and_then(|()| output.flush())
+                .is_err()
+            {
+                return failure("Could not write the portable memory package.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(&error.to_string()),
+    }
+}
+
+fn owner_import_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let (Some(flag), Some(authority)) = (args.next(), args.next()) else {
+        return usage_error();
+    };
+    let authority = Path::new(&authority);
+    if flag != "--ledger-from" || !authority.is_absolute() {
+        return usage_error();
+    }
+    let settings = match existing_owner_state(args) {
+        Ok(settings) => settings,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let mut bytes = Vec::new();
+    if std::io::stdin()
+        .lock()
+        .take(ExportPackage::MAX_ENCODED_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return failure("Could not read the portable memory package.");
+    }
+    let result = (|| {
+        let package = ExportPackage::from_json(&bytes)?;
+        let (entity, _) = SqliteStore::inspect_existing(authority)?;
+        if entity != settings.entity {
+            return Err(CommitError::EntityMismatch);
+        }
+        let authority = SqliteStore::open(authority, &entity)?;
+        open_owner_store(&settings)?.import_memory(&package, &authority)
+    })();
+    match result {
+        Ok(report) => {
+            println!(
+                "experiences={}\nbeliefs={}\nsuppressed={}\nduplicates={}",
+                report.experiences, report.beliefs, report.suppressed, report.duplicates,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => failure(&error.to_string()),
+    }
 }
 
 fn owner_retain_presentation(
@@ -1202,6 +1287,9 @@ fn failure(message: &str) -> ExitCode {
 fn help() -> ExitCode {
     println!(
         "AELIA runtime\n\nUsage: aelia [--help | --version]\n       aelia init <absolute-state-dir> [entity-id]\n       aelia init --config <file> [--state-dir <absolute-state-dir>] [--entity-id <id>] [--config-key <dotted.path> <value>]\n       aelia status <absolute-state-dir>\n       aelia local-text <speaker> <addressed-entity> <text>\n       aelia local-text --state-dir <absolute-state-dir> <speaker> <addressed-entity> <text>\n       aelia local-text --config <file> [--state-dir <absolute-state-dir>] <speaker> <addressed-entity> <text>\n       aelia chat [--jsonl] <absolute-state-dir>\n       aelia chat [--jsonl] --config <file> [--state-dir <absolute-state-dir>]\n       aelia serve --config <file> [--state-dir <absolute-state-dir>]\n       aelia checkpoint [--retained-local] <absolute-state-dir> <new-absolute-dir>\n       aelia restore [--ledger-from <absolute-authority-state-dir>] <absolute-checkpoint-dir> <new-absolute-state-dir>"
+    );
+    println!(
+        "       aelia memory export --retained-local <absolute-state-dir> [entity-id] > package.json\n       aelia memory import --ledger-from <absolute-authority-state-dir> <absolute-target-state-dir> [entity-id] < package.json"
     );
     println!(
         "       aelia memory retain <key> --index-eligible <absolute-state-dir> [entity-id] < text"
