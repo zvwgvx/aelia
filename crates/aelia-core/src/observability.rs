@@ -1,6 +1,6 @@
 use crate::lifecycle::LifecycleState;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RuntimeStatus {
     pub lifecycle: LifecycleState,
     pub local_admission: bool,
@@ -9,6 +9,9 @@ pub struct RuntimeStatus {
     pub storage: Option<StorageMetrics>,
     pub engine_usage: Option<EngineUsageMetrics>,
     pub memory: Option<MemoryDiagnostics>,
+    pub cognition: Option<CognitionMetrics>,
+    pub last_decision: Option<DecisionMetrics>,
+    pub goal_review_due: Option<bool>,
     pub queued_platform_bytes: usize,
     pub platform_terminal: u64,
     pub platform_refused: u64,
@@ -21,6 +24,22 @@ pub struct RuntimeStatus {
     pub memory_inflight: bool,
     pub memory_settled: u64,
     pub memory_errors: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CognitionMetrics {
+    pub valence: f32,
+    pub arousal: f32,
+    pub focus_salience: Option<f32>,
+    pub tracked_topics: usize,
+    pub scheduler: aelia_domain::SchedulerState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecisionMetrics {
+    pub event_sequence: u64,
+    pub outcome: aelia_domain::DecisionOutcome,
+    pub reason: aelia_domain::DecisionReason,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

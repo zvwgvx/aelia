@@ -1,8 +1,40 @@
 use super::{SqliteStore, sqlite::nonnegative};
-use aelia_core::observability::{CanonicalMetrics, EngineUsageMetrics, MemoryDiagnostics};
+use aelia_core::observability::{
+    CanonicalMetrics, DecisionMetrics, EngineUsageMetrics, MemoryDiagnostics,
+};
 use aelia_domain::CommitError;
+use rusqlite::OptionalExtension;
 
 impl SqliteStore {
+    pub fn last_decision_metrics(&self) -> Result<Option<DecisionMetrics>, CommitError> {
+        self.conn
+            .query_row(
+                "SELECT event_sequence,json_extract(decision_json,'$.outcome'),
+                 json_extract(decision_json,'$.reason') FROM participation
+                 ORDER BY event_sequence DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        nonnegative(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| CommitError::Unavailable)?
+            .map(|(event_sequence, outcome, reason)| {
+                Ok(DecisionMetrics {
+                    event_sequence,
+                    outcome: serde_json::from_value(serde_json::Value::String(outcome))
+                        .map_err(|_| CommitError::Unavailable)?,
+                    reason: serde_json::from_value(serde_json::Value::String(reason))
+                        .map_err(|_| CommitError::Unavailable)?,
+                })
+            })
+            .transpose()
+    }
+
     pub fn canonical_metrics(&self) -> Result<CanonicalMetrics, CommitError> {
         self.conn.query_row("SELECT h.sequence, h.state_revision, h.identity_revision,
             coalesce(sum(o.status IN ('pending','retryable_failed')),0),

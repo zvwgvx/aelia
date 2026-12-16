@@ -2,7 +2,10 @@ use crate::cognition_memory::{CognitionMemory, RecallSender};
 use crate::controller::{
     Controller, ControllerError, IngestOutcome, LocalSubmission, execute_engine,
 };
-use aelia_core::{observability::RuntimeStatus, perception::PerceptionPolicy};
+use aelia_core::{
+    observability::{CognitionMetrics, RuntimeStatus},
+    perception::PerceptionPolicy,
+};
 use aelia_domain::EnginePort;
 use aelia_domain::{
     CheckpointTransition, ConversationScope, DecisionReason, DeliveryId, IngressError,
@@ -1327,6 +1330,26 @@ impl<E: EnginePort> PerceptionGateway<E> {
             storage: store.storage_metrics().ok().flatten(),
             engine_usage: store.engine_usage_metrics().ok(),
             memory: store.memory_diagnostics(now_ms).ok(),
+            cognition: self
+                .controller
+                .current_state()
+                .ok()
+                .map(|state| CognitionMetrics {
+                    valence: state.affect.valence,
+                    arousal: state.affect.arousal,
+                    focus_salience: state
+                        .attention
+                        .focus_topic
+                        .as_deref()
+                        .map(|topic| state.attention.salience_of(topic)),
+                    tracked_topics: state.attention.salience.len(),
+                    scheduler: state.scheduler,
+                }),
+            last_decision: store.last_decision_metrics().ok().flatten(),
+            goal_review_due: store
+                .next_goal_review(now_ms)
+                .ok()
+                .map(|goal| goal.is_some()),
             queued_platform_bytes: self.lanes.iter().map(|(_, lane)| lane.queued_bytes()).sum(),
             platform_terminal: report.completed,
             platform_refused: report.refused,

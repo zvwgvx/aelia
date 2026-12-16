@@ -219,6 +219,21 @@ mod unix {
                 "last_current_retain_settlement_lag_ms": memory.last_current_retain_settlement_lag_ms,
                 "projections_quarantined": memory.projections_quarantined,
             })),
+            "cognition": status.cognition.map(|cognition| serde_json::json!({
+                "valence": cognition.valence, "arousal": cognition.arousal,
+                "focus_salience": cognition.focus_salience, "tracked_topics": cognition.tracked_topics,
+                "scheduler": {
+                    "last_formed_at_ms": cognition.scheduler.last_formed_at,
+                    "quota_remaining": cognition.scheduler.quota_remaining,
+                    "depth": cognition.scheduler.depth,
+                    "window_started_at_ms": cognition.scheduler.window_started_at,
+                },
+            })),
+            "last_decision": status.last_decision.map(|decision| serde_json::json!({
+                "event_sequence": decision.event_sequence,
+                "outcome": decision.outcome.as_str(), "reason": decision.reason,
+            })),
+            "goal_review_due": status.goal_review_due,
             "queued_platform_bytes": status.queued_platform_bytes,
             "platform_terminal": status.platform_terminal, "platform_refused": status.platform_refused,
             "local_accepted": status.local_accepted, "local_refused": status.local_refused,

@@ -251,20 +251,19 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
             let invalid = run(&["review-goal", "bad/goal"]);
             let proposed = run(&["review-goal", "juniper"]);
             let duplicate = run(&["review-goal", "juniper"]);
-            let status = run(&["status"]);
             let until = Instant::now() + Duration::from_secs(3);
-            let advanced = loop {
-                if SqliteStore::inspect_existing(&state)
-                    .is_ok_and(|(_, head)| head.sequence >= before.sequence + 3)
-                {
-                    break true;
+            let metrics = loop {
+                let status = run(&["status"]);
+                let metrics: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+                if metrics["last_decision"]["reason"] == "PendingGoals" {
+                    break Some(metrics);
                 }
                 if Instant::now() >= until || child.try_wait().unwrap().is_some() {
-                    break false;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(4));
             };
-            break Some((input, invalid, proposed, duplicate, status, advanced));
+            break Some((input, invalid, proposed, duplicate, metrics));
         }
         if Instant::now() >= until || child.try_wait().unwrap().is_some() {
             break None;
@@ -284,7 +283,7 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
         }
         std::thread::sleep(Duration::from_millis(4));
     };
-    let (input, invalid, proposed, duplicate, status, advanced) =
+    let (input, invalid, proposed, duplicate, metrics) =
         outputs.expect("Chat did not bind a private control socket");
     input.unwrap();
     assert!(exited);
@@ -292,8 +291,12 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
     assert!(proposed.status.success(), "{proposed:?}");
     assert_eq!(proposed.stdout, b"proposed\n");
     assert!(!duplicate.status.success());
-    assert!(status.status.success(), "{status:?}");
-    assert!(advanced, "goal was not reviewed with stdin still open");
+    let metrics = metrics.expect("goal was not reviewed with stdin still open");
+    assert_eq!(metrics["last_decision"]["outcome"], "act");
+    assert!(metrics["last_decision"]["event_sequence"].as_u64().unwrap() >= before.sequence + 3);
+    assert_eq!(metrics["goal_review_due"], false);
+    assert_eq!(metrics["cognition"]["scheduler"]["depth"], 1);
+    assert!(!metrics.to_string().contains("forged"));
 
     let store = SqliteStore::open(&state, &entity).unwrap();
     assert!(store.goal("forged").unwrap().is_none());
