@@ -34,6 +34,8 @@
 
 ### Acceptance tiers
 
+> **Owner amendment (2026-12-16): mandatory live provider use.** The owner-approved Muse Ember route via 9Router and real Hindsight/PostgreSQL must be composed into the ordinary AELIA CLI now. The mandatory FIRST LIVING INSTANCE precedes completion of broad production release evidence. The tier labels below classify evidence; they are not a sequential permission system that prevents authorized synthetic live inference. Implement the live runtime and run `first-instance-v1` before expanding unrelated infrastructure. Follow the current `CLAUDE.md` directive for any conflicting sequencing. Preserve actual operation-specific canonical, scope, provenance, authentication and authorization invariants; distinguish observed technical failures from invented blanket blockers. Do not equate `ProductionEnabled` with the ability to run the owner-approved live test/runtime path.
+
 | Tier | Ý nghĩa | Không được dùng để tuyên bố |
 |---|---|---|
 | `ContractPass` | Hermetic tests với fake transport/runtime và SQLite tạm | Provider thật đã chạy, production đã bật |
