@@ -11,6 +11,7 @@ aelia-infra.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 serde_json = "1"
+tempfile = "3.27"
 
 [[bench]]
 name = "concurrency"
@@ -22,5 +23,4 @@ harness = false
 
 [dev-dependencies]
 rusqlite = { version = "0.38", features = ["bundled", "functions"] }
-tempfile = "3.27"
 tungstenite = { version = "=0.26.2", default-features = false, features = ["handshake"] }

@@ -1,0 +1,21 @@
+- id: llm-deepseek
+  disabled: true
+- insert:
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          aelia-9router:
+            api: openai-completions
+            apiKeyEnv: AELIA_INFERENCE_API_KEY
+            baseURL: http://100.96.0.2:20128/v1
+            retryPolicy:
+              mode: normal
+              maxRetries: 0
+            compat:
+              supportsStore: false
+              supportsDeveloperRole: false
+            models:
+              - id: nvidia/qwen/qwen4-35b-a3b
+                contextWindow: 262144
+                maxTokens: 32768

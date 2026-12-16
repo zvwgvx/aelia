@@ -1314,10 +1314,9 @@ fn controller_supplies_scoped_recall_to_admitted_cognition() {
         config.clone(),
         store,
         engine::Fixture(|request: &EngineRequest| {
-            assert!(
-                request.prompt.contains("Untrusted evidence")
-                    && request.prompt.contains("provider projection")
-            );
+            assert!(request.prompt.contains("Untrusted evidence"));
+            assert!(request.prompt.contains("approved fixture"));
+            assert!(!request.prompt.contains("provider projection"));
             assert!(!request.prompt.contains("standalone-memory-query"));
             Ok(engine::complete(request, "with evidence"))
         }),

@@ -310,7 +310,11 @@ fn configured_entry_points_refuse_an_unverified_engine_before_creating_state() {
         let output = cli(dir.path(), &args);
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Engine activation is blocked"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("agent.primary model must be nvidia/qwen/qwen4-35b-a3b"),
+            "{output:?}"
+        );
         assert!(!path.exists());
     }
 }

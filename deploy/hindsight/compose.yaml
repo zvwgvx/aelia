@@ -19,7 +19,7 @@
 #                             docs/architecture/hindsight-preflight.md §3)
 #   AELIA_INFERENCE_BASE_URL  OpenAI-compatible LLM base URL for retain/reflect
 #   AELIA_INFERENCE_API_KEY   LLM API key for that endpoint
-#   AELIA_INFERENCE_MODEL     LLM model name for that endpoint
+#   AELIA_INFERENCE_MODEL     optional; defaults to nvidia/qwen/qwen4-35b-a3b
 #
 # Run (isolated, synthetic):
 #   docker-compose -f deploy/hindsight/compose.yaml up -d
@@ -67,7 +67,7 @@ services:
       HINDSIGHT_API_LLM_PROVIDER: openai
       HINDSIGHT_API_LLM_BASE_URL: ${AELIA_INFERENCE_BASE_URL:?set AELIA_INFERENCE_BASE_URL}
       HINDSIGHT_API_LLM_API_KEY: ${AELIA_INFERENCE_API_KEY:?set AELIA_INFERENCE_API_KEY}
-      HINDSIGHT_API_LLM_MODEL: ${AELIA_INFERENCE_MODEL:?set AELIA_INFERENCE_MODEL}
+      HINDSIGHT_API_LLM_MODEL: ${AELIA_INFERENCE_MODEL:-nvidia/qwen/qwen4-35b-a3b}
       HINDSIGHT_API_LLM_MAX_CONCURRENT: "2"
       HINDSIGHT_API_LLM_MAX_RETRIES: "1"
       HINDSIGHT_API_LLM_CONNECT_TIMEOUT: "10"

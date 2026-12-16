@@ -559,10 +559,10 @@ fn pinned_bridge_fixture(
 
 #[test]
 #[ignore = "requires the pinned DSH SDK and env:AELIA_INFERENCE_API_KEY for the approved 9Router gateway"]
-fn pinned_dsh_ember_turn_settles_under_target_output_budget_without_capture() {
+fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
     use aelia_domain::SecretRef;
     use aelia_infra::provider::session_client::{
-        EMBER_MODEL, EMBER_OUTPUT_TOKENS, EMBER_TURN_TIMEOUT_MS,
+        LIVE_MODEL, LIVE_OUTPUT_TOKENS, LIVE_TURN_TIMEOUT_MS,
     };
     use std::time::Instant;
 
@@ -572,7 +572,7 @@ fn pinned_dsh_ember_turn_settles_under_target_output_budget_without_capture() {
         PathBuf::from(std::env::var_os("AELIA_DSH_PROBE_JS").expect("set AELIA_DSH_PROBE_JS"));
     assert!(cli.is_absolute() && cli.is_file());
     let started = Instant::now();
-    let result = DshSessionClient::probe_pinned_ember(
+    let result = DshSessionClient::probe_pinned_live(
         DshSessionConfig {
             command: "node".into(),
             args: vec![cli.to_str().unwrap().into()],
@@ -585,10 +585,10 @@ fn pinned_dsh_ember_turn_settles_under_target_output_budget_without_capture() {
             ),
             home: home.path().to_path_buf(),
             cwd: work.path().to_path_buf(),
-            provider: "deepseek-official".into(),
-            model: EMBER_MODEL.into(),
-            max_tokens: EMBER_OUTPUT_TOKENS,
-            request_timeout_ms: EMBER_TURN_TIMEOUT_MS,
+            provider: aelia_infra::provider::session_client::LIVE_PROVIDER.into(),
+            model: LIVE_MODEL.into(),
+            max_tokens: LIVE_OUTPUT_TOKENS,
+            request_timeout_ms: LIVE_TURN_TIMEOUT_MS,
         },
         &SecretRef::Env("AELIA_INFERENCE_API_KEY".into()),
     )
@@ -600,7 +600,7 @@ fn pinned_dsh_ember_turn_settles_under_target_output_budget_without_capture() {
         ..
     } = result
     else {
-        panic!("pinned Ember turn did not settle: {result:?}");
+        panic!("pinned Qwen4 turn did not settle: {result:?}");
     };
     assert!(
         text.trim() == "paper crane nine",
@@ -612,7 +612,7 @@ fn pinned_dsh_ember_turn_settles_under_target_output_budget_without_capture() {
         assert_no_capture(path);
     }
     eprintln!(
-        "pinned Ember turn: settled_usage_tokens={} elapsed_ms={:.3} configured_max_output={EMBER_OUTPUT_TOKENS}",
+        "pinned Qwen4 turn: settled_usage_tokens={} elapsed_ms={:.3} configured_max_output={LIVE_OUTPUT_TOKENS}",
         usage_tokens.unwrap(),
         started.elapsed().as_secs_f64() * 1000.0,
     );
@@ -641,7 +641,7 @@ fn assert_no_capture(path: &std::path::Path) {
             let bytes = std::fs::read(entry.path()).unwrap();
             for sentinel in [
                 b"AELIA-PINNED-LOOPBACK-SENTINEL".as_slice(),
-                b"AELIA-PINNED-EMBER-SENTINEL".as_slice(),
+                b"AELIA-PINNED-LIVE-SENTINEL".as_slice(),
             ] {
                 assert!(
                     !bytes

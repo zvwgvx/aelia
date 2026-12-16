@@ -14,8 +14,8 @@ use aelia_domain::{
     BeliefUpdate, CanonicalCommand, CommitError, CommitOutcome, CommitStatus, DeliveryId, EntityId,
     IngressError, LocalTerminal, MemoryBinding, MemoryReadBudget, Retention, RouteId,
 };
-use aelia_infra::provider::{HindsightConfig, HttpTransport};
 use aelia_infra::provider::hindsight_worker::HindsightWorker;
+use aelia_infra::provider::{HindsightConfig, HttpTransport};
 use aelia_infra::storage::{BeliefChange, CanonicalWriter, SqliteStore};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -633,17 +633,18 @@ fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::erro
     let agent_route = config.engine.route(RouteId::AgentPrimary);
     let reasoning = agent_route.is_enabled();
     let engine = if reasoning {
-        let (command, args) = resolve_command().map_err(|error| -> Box<dyn std::error::Error> {
-            error.into()
-        })?;
+        let (command, args) =
+            resolve_command().map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
         let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dsh");
         let profile_patch = deploy.join("isolation-probe.patch.yml");
         let bridge_patch = deploy.join("mediation-probe.patch.yml");
-        let live_config = live_engine_config(agent_route, command, args, profile_patch, bridge_patch)?;
+        let live_config =
+            live_engine_config(agent_route, command, args, profile_patch, bridge_patch)?;
         LiveEngine::new(live_config)
     } else {
         disabled_live_engine()
     };
+    let hindsight = prepare_hindsight(settings)?;
     let controller_config = ControllerConfig::from_app(config)?;
     let store =
         SqliteStore::open_with_storage(&settings.state_dir, &settings.entity, config.storage)?;
@@ -655,7 +656,10 @@ fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::erro
             .set_quiet_until(anchor.saturating_add(settings.config.participation.quiet_window_ms));
     }
     let mut gateway = PerceptionGateway::new(controller);
-    let memory = compose_hindsight_memory(settings, &mut gateway)?;
+    let memory = hindsight.is_some();
+    if let Some(hindsight) = hindsight {
+        register_hindsight(hindsight, &mut gateway)?;
+    }
     Ok((
         gateway,
         RuntimeClock {
@@ -674,18 +678,23 @@ fn disabled_live_engine() -> LiveEngine {
         profile_patch: deploy.join("isolation-probe.patch.yml"),
         bridge_patch: deploy.join("mediation-probe.patch.yml"),
         secret: aelia_domain::SecretRef::Unavailable,
-        max_tokens: aelia_infra::provider::session_client::EMBER_OUTPUT_TOKENS,
+        max_tokens: aelia_infra::provider::session_client::LIVE_OUTPUT_TOKENS,
     };
     LiveEngine::new(inert)
 }
 
-fn compose_hindsight_memory(
+struct LiveHindsight {
+    bank: String,
+    worker: HindsightWorker<HttpTransport>,
+    kernel: HindsightWorker<HttpTransport>,
+}
+
+fn prepare_hindsight(
     settings: &InitSettings,
-    gateway: &mut PerceptionGateway<LiveEngine>,
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<Option<LiveHindsight>, Box<dyn std::error::Error>> {
     let route = &settings.config.memory.hindsight;
     if !route.is_enabled() {
-        return Ok(false);
+        return Ok(None);
     }
     let base_url = route
         .base_url
@@ -701,57 +710,56 @@ fn compose_hindsight_memory(
     let reflect_route = settings.config.engine.route(RouteId::MemoryReflect);
     let reflect_tokens = u32::try_from(reflect_route.max_output_tokens.unwrap_or(32_768))
         .map_err(|_| "memory.reflect max_output_tokens does not fit u32")?;
-    let mut hindsight_config = HindsightConfig::from_route(
-        &base_url,
-        Some(bank_id.clone()),
-        route.secret_ref.clone(),
-    )
-    .map_err(|error| -> Box<dyn std::error::Error> { format!("invalid Hindsight config: {error:?}").into() })?;
+    let mut hindsight_config =
+        HindsightConfig::from_route(&base_url, Some(bank_id.clone()), route.secret_ref.clone())
+            .map_err(|error| -> Box<dyn std::error::Error> {
+                format!("invalid Hindsight config: {error:?}").into()
+            })?;
     hindsight_config = hindsight_config
         .with_reflect_output_limit(reflect_tokens.min(32_768))
-        .map_err(|error| -> Box<dyn std::error::Error> { format!("invalid reflect limit: {error:?}").into() })?;
-    let transport = HttpTransport::with_deadline(base_url, api_key, Duration::from_secs(600))
-        .map_err(|error| -> Box<dyn std::error::Error> { format!("Hindsight transport unavailable: {error:?}").into() })?;
-    let worker = HindsightWorker::new(hindsight_config, transport);
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            format!("invalid reflect limit: {error:?}").into()
+        })?;
+    let transport = || {
+        HttpTransport::with_deadline(base_url.clone(), api_key.clone(), Duration::from_secs(600))
+            .map_err(|error| -> Box<dyn std::error::Error> {
+                format!("Hindsight transport unavailable: {error:?}").into()
+            })
+    };
+    Ok(Some(LiveHindsight {
+        bank: bank_id,
+        worker: HindsightWorker::new(hindsight_config.clone(), transport()?),
+        kernel: HindsightWorker::new(hindsight_config, transport()?),
+    }))
+}
+
+fn register_hindsight(
+    hindsight: LiveHindsight,
+    gateway: &mut PerceptionGateway<LiveEngine>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let binding = gateway
         .controller()
         .store()
         .local_memory_binding()?
         .ok_or("canonical state has no local memory binding; run `aelia memory bind` first")?;
-    if binding.bank != bank_id {
+    if binding.bank != hindsight.bank {
         return Err(format!(
-            "canonical memory binding bank {:?} does not match configured bank {bank_id:?}",
-            binding.bank
+            "canonical memory binding bank {:?} does not match configured bank {:?}",
+            binding.bank, hindsight.bank
         )
         .into());
     }
     gateway
-        .register_memory_worker(binding.clone(), worker)
+        .register_memory_worker(binding.clone(), hindsight.worker)
         .map_err(|error| -> Box<dyn std::error::Error> {
             format!("could not register Hindsight memory worker: {error:?}").into()
         })?;
-    let kernel_transport = HttpTransport::with_deadline(
-        route.base_url.clone().unwrap_or_default(),
-        aelia_infra::provider::transport::resolve_secret(&route.secret_ref)
-            .ok_or("memory.hindsight credential could not be resolved by secret reference")?,
-        Duration::from_secs(600),
-    )
-    .map_err(|error| -> Box<dyn std::error::Error> { format!("Hindsight transport unavailable: {error:?}").into() })?;
-    let kernel_config = HindsightConfig::from_route(
-        route.base_url.as_deref().unwrap_or_default(),
-        Some(bank_id),
-        route.secret_ref.clone(),
-    )
-    .map_err(|error| -> Box<dyn std::error::Error> { format!("invalid Hindsight config: {error:?}").into() })?
-    .with_reflect_output_limit(reflect_tokens.min(32_768))
-    .map_err(|error| -> Box<dyn std::error::Error> { format!("invalid reflect limit: {error:?}").into() })?;
-    let kernel = HindsightWorker::new(kernel_config, kernel_transport);
     gateway
-        .register_local_memory_reads(binding, MemoryReadBudget::EXTENDED, kernel)
+        .register_local_memory_reads(binding, MemoryReadBudget::EXTENDED, hindsight.kernel)
         .map_err(|error| -> Box<dyn std::error::Error> {
             format!("could not register Hindsight memory reads: {error:?}").into()
         })?;
-    Ok(true)
+    Ok(())
 }
 
 fn serve(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {

@@ -145,7 +145,7 @@ export function apply(ctx) {
   wire.onRequest(async (method, params) => {
     if (method === 'initialize') {
       if (initialized || !Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0 ||
-          params.provider !== 'deepseek-official' || typeof params.model !== 'string' ||
+          !['deepseek-official', 'aelia-9router'].includes(params.provider) || typeof params.model !== 'string' ||
           !params.model || params.reasoningEffort !== undefined) throw new Error('invalid isolated initialization')
       initialized = true
       provider = params.provider

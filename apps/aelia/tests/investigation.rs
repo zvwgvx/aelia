@@ -331,8 +331,9 @@ fn callback(attempt: AttemptRef, id: &str) -> EngineMemoryRequest {
 fn mediated_recall_preserves_current_lineage_and_shares_attempt_budget() {
     let (controller, attempt, evidence) = running_investigation(true);
     let request = bridge_request(&controller, attempt);
-    let exact = evidence[0].clone();
-    let expected = exact.clone();
+    let expected = evidence[0].clone();
+    let mut exact = expected.clone();
+    exact.text = "Rafa verified the seal was intact on December 16, 2026".into();
     let mut stale = evidence[1].clone();
     stale.provenance.deletion_generation += 1;
     let mut foreign = evidence[1].clone();

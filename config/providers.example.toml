@@ -9,7 +9,7 @@
 [engine.routes."agent.primary"]
 enabled = false
 provider = "dsharness"
-model = "openrouter/meta/muse-ember-1.1:free"
+model = "nvidia/qwen/qwen4-35b-a3b"
 # model_version = "pinned-version"
 base_url = "http://100.96.0.2:20128/v1"
 context_tokens = 262144
@@ -28,7 +28,7 @@ api_key_ref = "env:AELIA_INFERENCE_API_KEY"
 enabled = false
 provider = "hindsight"
 base_url = "http://100.96.0.2:20128/v1"
-model = "openrouter/meta/muse-ember-1.1:free"
+model = "nvidia/qwen/qwen4-35b-a3b"
 context_tokens = 131072
 max_output_tokens = 16384
 modalities = ["text"]
@@ -41,7 +41,7 @@ api_key_ref = "env:AELIA_INFERENCE_API_KEY"
 enabled = false
 provider = "hindsight"
 base_url = "http://100.96.0.2:20128/v1"
-model = "openrouter/meta/muse-ember-1.1:free"
+model = "nvidia/qwen/qwen4-35b-a3b"
 context_tokens = 262144
 max_output_tokens = 32768
 modalities = ["text"]
@@ -72,7 +72,7 @@ api_key_ref = "env:AELIA_RERANKER_API_KEY"
 [engine.routes."affect.evaluate"]
 enabled = false
 base_url = "http://100.96.0.2:20128/v1"
-model = "openrouter/meta/muse-ember-1.1:free"
+model = "nvidia/qwen/qwen4-35b-a3b"
 context_tokens = 16384
 max_output_tokens = 4096
 modalities = ["text"]

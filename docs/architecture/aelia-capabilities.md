@@ -1,6 +1,6 @@
 # Provider integration evidence and remaining limitations
 
-**Owner directive (2026-12-16):** Real Muse Ember through the approved 9Router route and real Hindsight/PostgreSQL are mandatory for FIRST LIVING INSTANCE on the ordinary configured CLI. This matrix records evidence and unresolved operation-specific limitations; it is not a blanket prohibition on authorized live inference or memory evaluation. The current disabled composition is a pending implementation defect, not the desired runtime. Complete it now under `CLAUDE.md`. Do not put private data, credentials or existing operating state in a synthetic evaluation.
+**Owner directive (2026-12-16):** Real `nvidia/qwen/qwen4-35b-a3b` through the approved 9Router route and real Hindsight/PostgreSQL are mandatory for FIRST LIVING INSTANCE on the ordinary configured CLI. Qwen4 supersedes Muse Ember for all new inference; the Ember entries below are historical measurements. The [live evaluation](aelia-evaluation.md#qwen4-live-runs-2026-12-16) records Qwen4 Chat, extraction, scoped recall and reflection separately from release limitations. Do not put private data, credentials or existing operating state in a synthetic evaluation.
 
 | Provider | Evaluation pin | Public evidence | Remaining limitations (affected operation or release scope) |
 |---|---|---|---|
@@ -12,4 +12,4 @@ The DSHarness pin is `dsh-v0.3.0-rc.1`. Its documented SDK stdio protocol is new
 
 The isolated deployment used `ghcr.io/vectorize-io/hindsight-api@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a`, not the mutable tag. The resolved digest and OCI version/revision labels matched the pin; no independent signature or source attestation was checked. The default OSS tenant is unauthenticated, and an optional API key is not a per-bank policy. Access control must isolate underlying storage during both retrieval and reflection, not only filter results afterward.
 
-B0 recorded public artifacts only. The owner has authorized the exact 9Router Muse Ember route and real Hindsight for the live implementation and synthetic evaluation. Complete B3/B4 composition directly, verify the contracts in the actual runtime, and identify remaining limitations by operation. Do not fall back to a different provider, expose unapproved data, or activate unrelated external effects.
+B0 recorded public artifacts only. Configured ordinary CLI entry points now compose real reasoning and memory; their individual results are recorded in the live evaluation. Identify remaining limitations by operation. Do not fall back to another model, expose unapproved data, or activate unrelated external effects.

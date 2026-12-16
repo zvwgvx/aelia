@@ -41,5 +41,5 @@ mod writer;
 
 pub use sqlite::SqliteStore;
 pub use state::StateSnapshot;
-pub use tasks::TaskCommitError;
+pub use tasks::{EngineAttemptDiagnostic, TaskCommitError};
 pub use writer::CanonicalWriter;

@@ -27,6 +27,29 @@ impl From<TransitionError> for TaskCommitError {
 const SELECT: &str = "SELECT task_id, decision, deadline, state, attempt, fence, waiting_delivery, acknowledged_delivery, execution_context FROM tasks";
 const ACTIVE: &str = "state IN ('queued','running','waiting_delivery','cancelling')";
 
+#[derive(Clone, Copy, Debug)]
+pub enum EngineAttemptDiagnostic {
+    Terminal(aelia_domain::EngineFailure),
+    Rejected,
+    InvalidRequest,
+    Disabled,
+    Uncertain,
+    PresentationRefused,
+}
+
+impl EngineAttemptDiagnostic {
+    fn fields(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Terminal(failure) => ("engine", failure.as_str()),
+            Self::Rejected => ("engine", "engine_rejected"),
+            Self::InvalidRequest => ("engine", "invalid_request"),
+            Self::Disabled => ("engine", "engine_disabled"),
+            Self::Uncertain => ("engine", "uncertain_completion"),
+            Self::PresentationRefused => ("presentation", "presentation_refused"),
+        }
+    }
+}
+
 impl SqliteStore {
     pub fn task_command(&mut self, command: TaskCommand) -> Result<TaskOutcome, TaskCommitError> {
         let new_work = matches!(
@@ -55,12 +78,35 @@ impl SqliteStore {
         result: aelia_domain::AttemptResult,
         now: u64,
         total_tokens: Option<u64>,
+        diagnostic: Option<EngineAttemptDiagnostic>,
     ) -> Result<TaskOutcome, TaskCommitError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome =
             settle_engine_in_transaction(&tx, &self.entity, attempt, result, now, total_tokens)?;
+        if outcome.is_ok()
+            && let Some(diagnostic) = diagnostic
+        {
+            let (stage, code) = diagnostic.fields();
+            let changed = tx.execute(
+                "UPDATE events SET source_kind=?1,verification=?2,correlation_id=?3
+                 WHERE sequence=(SELECT sequence FROM canonical_head WHERE singleton=1)
+                   AND kind IN ('task.failed','task.interrupted') AND task_ref=?4",
+                params![
+                    stage,
+                    code,
+                    format!(
+                        "{}:{}:{}",
+                        attempt.task_id.0, attempt.attempt_id, attempt.fence
+                    ),
+                    format!("task:{}", attempt.task_id.0),
+                ],
+            )?;
+            if changed != 1 {
+                return Err(TaskCommitError::Store(CommitError::Unavailable));
+            }
+        }
         tx.commit()?;
         outcome.map_err(Into::into)
     }

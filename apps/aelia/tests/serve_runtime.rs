@@ -10,11 +10,11 @@ fn chat_and_serve_refuse_the_same_unverified_provider_configuration() {
     for (provider, expected) in [
         (
             "[engine.routes.\"agent.primary\"]\nenabled=true\napi_key_ref='env:TEST_ENGINE_KEY'\n",
-            "Engine activation is blocked",
+            "agent.primary model must be nvidia/qwen/qwen4-35b-a3b",
         ),
         (
             "[memory.hindsight]\nenabled=true\napi_key_ref='env:TEST_MEMORY_KEY'\n",
-            "Hindsight activation is blocked",
+            "memory.hindsight.base_url is required",
         ),
     ] {
         let dir = support::private_temp();

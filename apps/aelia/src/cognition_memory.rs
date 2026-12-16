@@ -389,7 +389,9 @@ impl CognitionMemory {
             .check_read(controller, pending, now)
             .and(result)
             .and_then(|items| {
-                controller.filter_attempt_evidence(&self.binding, pending.budget, items)
+                controller
+                    .filter_attempt_evidence(&self.binding, pending.budget, items)
+                    .map_err(InvestigationError::from)
             })
             .and_then(|evidence| {
                 self.check_read(controller, pending, now)?;

@@ -35,11 +35,12 @@ pub struct DshSessionConfig {
     pub request_timeout_ms: u64,
 }
 
-pub const EMBER_GATEWAY: &str = "http://100.96.0.2:20128/v1";
-pub const EMBER_MODEL: &str = "openrouter/meta/muse-ember-1.1:free";
-pub const EMBER_CONTEXT_TOKENS: u32 = 262_144;
-pub const EMBER_OUTPUT_TOKENS: u32 = 32_768;
-pub const EMBER_TURN_TIMEOUT_MS: u64 = 300_000;
+pub const LIVE_GATEWAY: &str = "http://100.96.0.2:20128/v1";
+pub const LIVE_MODEL: &str = "nvidia/qwen/qwen4-35b-a3b";
+pub const LIVE_PROVIDER: &str = "aelia-9router";
+pub const LIVE_CONTEXT_TOKENS: u32 = 262_144;
+pub const LIVE_OUTPUT_TOKENS: u32 = 32_768;
+pub const LIVE_TURN_TIMEOUT_MS: u64 = 300_000;
 const MAX_DSH_TIMEOUT_MS: u64 = 900_000;
 
 struct DshRouteEnvironment<'a> {
@@ -441,7 +442,7 @@ impl DshSessionClient {
             Some(DshRouteEnvironment {
                 base_url: &base_url,
                 api_key: "local-synthetic-dsh-probe-not-a-credential",
-                context_tokens: EMBER_CONTEXT_TOKENS,
+                context_tokens: LIVE_CONTEXT_TOKENS,
             }),
         )?;
         client.run_probe(
@@ -467,7 +468,7 @@ impl DshSessionClient {
             Some(DshRouteEnvironment {
                 base_url: &base_url,
                 api_key: "local-synthetic-dsh-probe-not-a-credential",
-                context_tokens: EMBER_CONTEXT_TOKENS,
+                context_tokens: LIVE_CONTEXT_TOKENS,
             }),
             Some(bridge_patch),
         )?;
@@ -479,39 +480,40 @@ impl DshSessionClient {
         )
     }
 
-    pub fn probe_pinned_ember(
+    pub fn probe_pinned_live(
         config: DshSessionConfig,
         secret: &SecretRef,
     ) -> Result<EngineResult, ProviderError> {
-        let mut client = Self::spawn_pinned_ember(config, None, secret)?;
+        let mut client = Self::spawn_pinned_live(config, None, secret)?;
         client.run_probe(
             None,
-            "AELIA-PINNED-EMBER-SENTINEL. This is a synthetic instruction-following test. Reply with exactly: paper crane nine. Do not include any other words or formatting.",
-            EMBER_TURN_TIMEOUT_MS,
+            "AELIA-PINNED-LIVE-SENTINEL. This is a synthetic instruction-following test. Reply with exactly: paper crane nine. Do not include any other words or formatting.",
+            LIVE_TURN_TIMEOUT_MS,
         )
     }
 
-    pub fn probe_pinned_ember_memory_bridge(
+    pub fn probe_pinned_live_memory_bridge(
         config: DshSessionConfig,
         bridge_patch: &std::path::Path,
         secret: &SecretRef,
         request: &EngineRequest,
         sink: Box<dyn CapabilitySink>,
     ) -> Result<EngineResult, ProviderError> {
-        let mut client = Self::spawn_pinned_ember(config, Some(bridge_patch), secret)?;
+        let mut client = Self::spawn_pinned_live(config, Some(bridge_patch), secret)?;
         let mut sink = sink;
         client.execute_with_capabilities(request, sink.as_mut())
     }
 
-    fn spawn_pinned_ember(
+    fn spawn_pinned_live(
         config: DshSessionConfig,
         bridge_patch: Option<&std::path::Path>,
         secret: &SecretRef,
     ) -> Result<Self, ProviderError> {
         Self::validate_probe(&config)?;
-        if config.model != EMBER_MODEL
-            || config.max_tokens != EMBER_OUTPUT_TOKENS
-            || config.request_timeout_ms != EMBER_TURN_TIMEOUT_MS
+        if config.model != LIVE_MODEL
+            || config.provider != LIVE_PROVIDER
+            || config.max_tokens != LIVE_OUTPUT_TOKENS
+            || config.request_timeout_ms != LIVE_TURN_TIMEOUT_MS
         {
             return Err(ProviderError::InvalidRequest);
         }
@@ -522,9 +524,9 @@ impl DshSessionClient {
         let mut client = Self::spawn_configured(
             config,
             Some(DshRouteEnvironment {
-                base_url: EMBER_GATEWAY,
+                base_url: LIVE_GATEWAY,
                 api_key: &api_key,
-                context_tokens: EMBER_CONTEXT_TOKENS,
+                context_tokens: LIVE_CONTEXT_TOKENS,
             }),
             bridge_patch,
         )?;
@@ -565,7 +567,10 @@ impl DshSessionClient {
 
     fn validate_probe(config: &DshSessionConfig) -> Result<(), ProviderError> {
         if config.profile != "sdk-minimal"
-            || config.provider != "deepseek-official"
+            || !matches!(
+                config.provider.as_str(),
+                "deepseek-official" | LIVE_PROVIDER
+            )
             || config
                 .profile_patch
                 .as_ref()
@@ -654,6 +659,17 @@ impl DshSessionClient {
                 argv.push(patch.to_string_lossy().into_owned());
             }
         }
+        if config.provider == LIVE_PROVIDER {
+            let patch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/dsh/qwen4.patch.yml");
+            if std::fs::read(&patch).ok().as_deref()
+                != Some(include_bytes!("../../../../deploy/dsh/qwen4.patch.yml"))
+            {
+                return Err(ProviderError::InvalidRequest);
+            }
+            argv.push("--patch".into());
+            argv.push(patch.to_str().ok_or(ProviderError::InvalidRequest)?.into());
+        }
         if let Some(patch) = bridge_patch {
             argv.push("--patch".into());
             argv.push(patch.to_str().ok_or(ProviderError::InvalidRequest)?.into());
@@ -668,11 +684,15 @@ impl DshSessionClient {
             .env("DSH_HOME", &config.home)
             .env("DSH_TELEMETRY_DISABLED", "1");
         if let Some(route) = route {
-            command
-                .env("DEEPSEEK_BASE_URL", route.base_url)
-                .env("DEEPSEEK_API_KEY", route.api_key)
-                .env("DSH_CONTEXT_WINDOW", route.context_tokens.to_string())
-                .env("DSH_SYSTEM_PROMPT", "");
+            if config.provider == LIVE_PROVIDER {
+                command.env("AELIA_INFERENCE_API_KEY", route.api_key);
+            } else {
+                command
+                    .env("DEEPSEEK_BASE_URL", route.base_url)
+                    .env("DEEPSEEK_API_KEY", route.api_key)
+                    .env("DSH_CONTEXT_WINDOW", route.context_tokens.to_string());
+            }
+            command.env("DSH_SYSTEM_PROMPT", "");
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -758,20 +778,20 @@ impl DshSessionClient {
         ProviderError::UnmediatedRequest
     }
 
-    /// Spawn the owner-approved live Ember composition: pinned
+    /// Spawn the owner-approved live Qwen4 composition: pinned
     /// `sdk-minimal` profile under `isolation-probe.patch.yml`, plus the
     /// owner-approved `mediation-probe.patch.yml` memory bridge (single
     /// mediated tool, fail-closed correlation — see `deploy/dsh/`).
     /// Session/home/cwd preparation (empty private directories),
     /// bridge-patch pinning, route/model/token pinning and the
     /// initialize+bridge-ready handshake all stay inside
-    /// `spawn_pinned_ember`; only the outcome becomes public.
+    /// `spawn_pinned_live`; only the outcome becomes public.
     pub fn spawn_live(
         config: DshSessionConfig,
         bridge_patch: &std::path::Path,
         secret: &SecretRef,
     ) -> Result<Self, ProviderError> {
-        Self::spawn_pinned_ember(config, Some(bridge_patch), secret)
+        Self::spawn_pinned_live(config, Some(bridge_patch), secret)
     }
 
     /// Whether native tools are provably disabled for the active profile.
@@ -783,7 +803,7 @@ impl DshSessionClient {
     /// the visible set differs) and correlated fail-closed by this
     /// client (`observe_tool`/`accept_request` refuse any other event
     /// or frame), so either mode reports mediated. Fixture/fake clients
-    /// (not pinned-Ember spawns) stay `false`: their advertised tool set
+    /// (not pinned-Qwen4 spawns) stay `false`: their advertised tool set
     /// is never verified, and tests keep asserting that honesty.
     pub fn native_tools_mediated(&self) -> bool {
         self.live_bridge

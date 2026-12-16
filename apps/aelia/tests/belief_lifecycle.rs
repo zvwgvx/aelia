@@ -603,7 +603,8 @@ fn schema_28_upgrade_preserves_only_the_surviving_belief_without_inventing_revie
     drop(store);
     let raw = Connection::open(dir.path().join("canonical.sqlite3")).unwrap();
     raw.execute_batch(
-        "DROP TRIGGER memory_retain_enqueued;
+        "DROP TABLE local_presentations;
+        DROP TRIGGER memory_retain_enqueued;
         ALTER TABLE outbox DROP COLUMN enqueued_at_ms;
         ALTER TABLE outbox DROP COLUMN observed_indexed_at_ms;
         DROP TABLE belief_revisions;
@@ -667,7 +668,7 @@ fn schema_28_upgrade_preserves_only_the_surviving_belief_without_inventing_revie
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        30
+        31
     );
 }
 

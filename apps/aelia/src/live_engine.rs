@@ -3,9 +3,11 @@ use aelia_domain::{
     EngineRequest, EngineResult, ProviderError, SecretRef,
 };
 use aelia_infra::provider::session_client::{
-    EMBER_MODEL, EMBER_OUTPUT_TOKENS, EMBER_TURN_TIMEOUT_MS, DshSessionClient, DshSessionConfig,
+    DshSessionClient, DshSessionConfig, LIVE_MODEL, LIVE_OUTPUT_TOKENS, LIVE_PROVIDER,
+    LIVE_TURN_TIMEOUT_MS,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use tempfile::TempDir;
 
 pub struct LiveEngineConfig {
     pub command: String,
@@ -22,7 +24,6 @@ thread_local! {
 
 pub struct LiveEngine {
     config: LiveEngineConfig,
-    client: Option<DshSessionClient>,
     healthy: bool,
 }
 
@@ -30,15 +31,11 @@ impl LiveEngine {
     pub fn new(config: LiveEngineConfig) -> Self {
         Self {
             config,
-            client: None,
             healthy: false,
         }
     }
 
-    fn spawn(&mut self) -> Result<&mut DshSessionClient, ProviderError> {
-        self.client.take();
-        let home = fresh_private_dir("home")?;
-        let cwd = fresh_private_dir("cwd")?;
+    fn spawn(&mut self, home: PathBuf, cwd: PathBuf) -> Result<DshSessionClient, ProviderError> {
         let client = DshSessionClient::spawn_live(
             DshSessionConfig {
                 command: self.config.command.clone(),
@@ -47,45 +44,28 @@ impl LiveEngine {
                 profile_patch: Some(self.config.profile_patch.clone()),
                 home,
                 cwd,
-                provider: "deepseek-official".into(),
-                model: EMBER_MODEL.into(),
+                provider: LIVE_PROVIDER.into(),
+                model: LIVE_MODEL.into(),
                 max_tokens: self.config.max_tokens,
-                request_timeout_ms: EMBER_TURN_TIMEOUT_MS,
+                request_timeout_ms: LIVE_TURN_TIMEOUT_MS,
             },
             &self.config.bridge_patch,
             &self.config.secret,
         )?;
         self.healthy = true;
-        self.client = Some(client);
-        Ok(self.client.as_mut().expect("client just stored"))
-    }
-
-    fn shutdown(&mut self) {
-        self.client = None;
+        Ok(client)
     }
 }
 
-fn fresh_private_dir(kind: &str) -> Result<PathBuf, ProviderError> {
-    let base = std::env::temp_dir();
-    for nonce in 0..64u32 {
-        let name = format!(
-            "aelia-live-dsh-{kind}-{}-{nonce}",
-            std::process::id()
-        );
-        let path = base.join(name);
-        if path.exists() {
-            let _ = std::fs::remove_dir_all(&path);
-        }
-        std::fs::create_dir(&path).map_err(|_| ProviderError::Unavailable)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| ProviderError::Unavailable)?;
-        }
-        return Ok(path);
+fn fresh_private_dir() -> Result<TempDir, ProviderError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("aelia-live-dsh-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    Err(ProviderError::Unavailable)
+    builder.tempdir().map_err(|_| ProviderError::Unavailable)
 }
 
 impl EnginePort for LiveEngine {
@@ -111,7 +91,7 @@ impl EnginePort for LiveEngine {
         let session = format!(
             "aelia-live-{}{:x}-{:x}",
             std::process::id(),
-            nonce.as_nanos() as u128,
+            nonce.as_nanos(),
             SESSION_COUNTER.with(|c| {
                 let v = c.get();
                 c.set(v.wrapping_add(1));
@@ -130,10 +110,10 @@ impl EnginePort for LiveEngine {
         request: &EngineRequest,
         sink: &mut dyn CapabilitySink,
     ) -> Result<EngineResult, ProviderError> {
-        let client = self.spawn()?;
-        let result = client.execute_with_capabilities(request, sink);
-        self.shutdown();
-        result
+        let home = fresh_private_dir()?;
+        let cwd = fresh_private_dir()?;
+        let mut client = self.spawn(home.path().into(), cwd.path().into())?;
+        client.execute_with_capabilities(request, sink)
     }
 
     fn cancel(&mut self, _attempt: AttemptRef) -> Result<EngineCancelStatus, ProviderError> {
@@ -175,24 +155,24 @@ pub fn live_engine_config(
     profile_patch: PathBuf,
     bridge_patch: PathBuf,
 ) -> Result<LiveEngineConfig, String> {
-    if route.model.as_deref() != Some(EMBER_MODEL) {
+    if route.model.as_deref() != Some(LIVE_MODEL) {
         return Err(format!(
-            "agent.primary model must be {EMBER_MODEL} for the approved live route, got {:?}",
+            "agent.primary model must be {LIVE_MODEL} for the approved live route, got {:?}",
             route.model
         ));
     }
-    if route.base_url.as_deref() != Some(aelia_infra::provider::session_client::EMBER_GATEWAY) {
+    if route.base_url.as_deref() != Some(aelia_infra::provider::session_client::LIVE_GATEWAY) {
         return Err(format!(
             "agent.primary base_url must be {} for the approved live route, got {:?}",
-            aelia_infra::provider::session_client::EMBER_GATEWAY,
+            aelia_infra::provider::session_client::LIVE_GATEWAY,
             route.base_url
         ));
     }
     let max_tokens = u32::try_from(route.max_output_tokens.unwrap_or(0))
         .map_err(|_| "agent.primary max_output_tokens does not fit u32".to_owned())?;
-    if max_tokens != EMBER_OUTPUT_TOKENS {
+    if max_tokens != LIVE_OUTPUT_TOKENS {
         return Err(format!(
-            "agent.primary max_output_tokens must be {EMBER_OUTPUT_TOKENS} for the approved live route, got {max_tokens}"
+            "agent.primary max_output_tokens must be {LIVE_OUTPUT_TOKENS} for the approved live route, got {max_tokens}"
         ));
     }
     if matches!(route.secret_ref, SecretRef::Unavailable) {
@@ -209,7 +189,6 @@ pub fn live_engine_config(
 }
 
 pub fn resolve_command() -> Result<(String, Vec<String>), String> {
-    let _ = Path::new("");
     if let Ok(cli) = std::env::var("AELIA_DSH_PROBE_JS") {
         let cli = PathBuf::from(cli);
         if cli.is_absolute() && cli.is_file() {
@@ -227,5 +206,8 @@ pub fn resolve_command() -> Result<(String, Vec<String>), String> {
         }
         return Ok((command, Vec::new()));
     }
-    Ok(("node".into(), vec!["/tmp/aelia-upstreams/dsh/apps/cli/lib/bin.js".into()]))
+    Ok((
+        "node".into(),
+        vec!["/tmp/aelia-upstreams/dsh/apps/cli/lib/bin.js".into()],
+    ))
 }

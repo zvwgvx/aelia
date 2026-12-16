@@ -28,9 +28,10 @@ use aelia_domain::{
     SocialContext, StateProposal, TaskCommand, TaskId, TaskOutcome, TaskState, valid_perception_id,
 };
 use aelia_infra::storage::{
-    ActionGateway, DeliveryError, DispatchClaim, GoalSpec, LocalDispatchClaim,
-    LocalPresentationDraft, LocalRenderCompletion, ParticipationCommit, ParticipationError,
-    ParticipationRecord, SqliteStore, TaskCommitError, message_source_key, target_for,
+    ActionGateway, DeliveryError, DispatchClaim, EngineAttemptDiagnostic, GoalSpec,
+    LocalDispatchClaim, LocalPresentationDraft, LocalRenderCompletion, ParticipationCommit,
+    ParticipationError, ParticipationRecord, SqliteStore, TaskCommitError, message_source_key,
+    target_for,
 };
 use std::{
     collections::VecDeque,
@@ -743,32 +744,17 @@ impl<E: EnginePort> Controller<E> {
         if self.memory_eligibility(attempt, binding, now())? != context {
             return Err(ProviderError::StaleAttempt);
         }
-        let mut remaining = budget.max_bytes;
-        let mut evidence = Vec::new();
-        for item in results.into_iter().take(budget.max_items) {
-            if item.bank_id != binding.bank
-                || !self
-                    .store
-                    .memory_evidence_current(binding, &item.provenance)
-                    .map_err(|_| ProviderError::Unavailable)?
-            {
-                continue;
-            }
-            let Some(next) = remaining.checked_sub(
-                item.text
-                    .len()
-                    .saturating_add(item.provenance.source_id.len()),
-            ) else {
-                break;
-            };
-            remaining = next;
-            evidence.push(aelia_core::context::Evidence::from_retained(
-                &self.config.entity,
-                &item.provenance,
-                &item.text,
-            ));
-        }
-        Ok(evidence)
+        Ok(self
+            .filter_attempt_evidence(binding, budget, results)?
+            .into_iter()
+            .map(|item| {
+                aelia_core::context::Evidence::from_retained(
+                    &self.config.entity,
+                    &item.provenance,
+                    &item.text,
+                )
+            })
+            .collect())
     }
 
     pub fn recall_attempt_memory(
@@ -800,22 +786,23 @@ impl<E: EnginePort> Controller<E> {
         binding: &aelia_domain::MemoryBinding,
         budget: aelia_domain::MemoryReadBudget,
         items: Vec<aelia_domain::RecalledEvidence>,
-    ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, InvestigationError> {
+    ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, ProviderError> {
         let mut evidence = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut available = budget.max_bytes;
         for item in items.into_iter().take(budget.max_items) {
             let source = item.provenance;
-            if item.bank_id != binding.bank
-                || item.text.trim().is_empty()
-                || !self
-                    .store
-                    .memory_evidence_current(binding, &source)
-                    .map_err(|_| ProviderError::Unavailable)?
-            {
+            if item.bank_id != binding.bank || item.text.trim().is_empty() {
                 continue;
             }
-            let size = item.text.len().saturating_add(source.source_id.len());
+            let Some(text) = self
+                .store
+                .current_memory_source_text(binding, &source)
+                .map_err(|_| ProviderError::Unavailable)?
+            else {
+                continue;
+            };
+            let size = text.len().saturating_add(source.source_id.len());
             if size > available
                 || !seen.insert((
                     source.source_id.clone(),
@@ -827,7 +814,7 @@ impl<E: EnginePort> Controller<E> {
             }
             available -= size;
             evidence.push(aelia_domain::EngineMemoryEvidence {
-                text: item.text,
+                text,
                 provenance: source,
             });
         }
@@ -1908,7 +1895,14 @@ impl<E: EnginePort> Controller<E> {
         };
         if let Some(query) = memory_query {
             let Some((binding, mut memory)) = self.memory.take() else {
-                self.settle_cognition(outcome, attempt, AttemptResult::Failed, now, None, None)?;
+                self.settle_cognition(
+                    outcome,
+                    attempt,
+                    (AttemptResult::Failed, None),
+                    now,
+                    None,
+                    None,
+                )?;
                 return Err(ControllerError::InvalidInput);
             };
             scope = Scope::new(self.config.entity.as_str(), &binding.bank);
@@ -1929,7 +1923,7 @@ impl<E: EnginePort> Controller<E> {
                     self.settle_cognition(
                         outcome,
                         attempt,
-                        AttemptResult::Failed,
+                        (AttemptResult::Failed, None),
                         clock().max(now),
                         None,
                         None,
@@ -1976,7 +1970,14 @@ impl<E: EnginePort> Controller<E> {
         let (system_prompt, prompt) = match prompt {
             Ok(prompt) => prompt,
             Err(_) => {
-                self.settle_cognition(outcome, attempt, AttemptResult::Failed, now, None, None)?;
+                self.settle_cognition(
+                    outcome,
+                    attempt,
+                    (AttemptResult::Failed, None),
+                    now,
+                    None,
+                    None,
+                )?;
                 return Err(ControllerError::Task(TransitionError::InvalidBudget));
             }
         };
@@ -1986,7 +1987,14 @@ impl<E: EnginePort> Controller<E> {
             now
         };
         if send_at >= record.deadline {
-            self.settle_cognition(outcome, attempt, AttemptResult::Failed, send_at, None, None)?;
+            self.settle_cognition(
+                outcome,
+                attempt,
+                (AttemptResult::Failed, None),
+                send_at,
+                None,
+                None,
+            )?;
             return Err(ControllerError::Task(TransitionError::DeadlineExpired));
         }
         let mut request = EngineRequest {
@@ -2006,7 +2014,7 @@ impl<E: EnginePort> Controller<E> {
                 self.settle_cognition(
                     outcome,
                     attempt,
-                    AttemptResult::Failed,
+                    (AttemptResult::Failed, None),
                     send_at,
                     None,
                     None,
@@ -2055,6 +2063,8 @@ impl<E: EnginePort> Controller<E> {
             self.cancel_cognition(attempt.task_id)?;
             return Err(ControllerError::Task(TransitionError::StaleAttempt));
         }
+        use EngineAttemptDiagnostic as Diagnostic;
+        let mut diagnostic = None;
         let mut failure_code = None;
         let (result, status, text, usage) = match output {
             Ok(EngineResult::Completed {
@@ -2073,13 +2083,17 @@ impl<E: EnginePort> Controller<E> {
             }
             Ok(EngineResult::Rejected {
                 attempt: current, ..
-            }) if current == attempt => (AttemptResult::Failed, Failed, None, None),
+            }) if current == attempt => {
+                diagnostic = Some(Diagnostic::Rejected);
+                (AttemptResult::Failed, Failed, None, None)
+            }
             Ok(EngineResult::TerminalFailure {
                 attempt: current,
                 failure,
                 usage_tokens,
             }) if current == attempt => {
                 failure_code = Some(failure.as_str());
+                diagnostic = Some(Diagnostic::Terminal(failure));
                 match failure {
                     EngineFailure::Cancelled => (
                         AttemptResult::Uncertain,
@@ -2096,9 +2110,18 @@ impl<E: EnginePort> Controller<E> {
                     _ => (AttemptResult::Failed, Failed, None, usage_tokens),
                 }
             }
-            Err(ProviderError::InvalidRequest) => (AttemptResult::Failed, Failed, None, None),
-            Err(ProviderError::Disabled) => (AttemptResult::Failed, Degraded, None, None),
-            _ => (AttemptResult::Uncertain, Uncertain, None, None),
+            Err(ProviderError::InvalidRequest) => {
+                diagnostic = Some(Diagnostic::InvalidRequest);
+                (AttemptResult::Failed, Failed, None, None)
+            }
+            Err(ProviderError::Disabled) => {
+                diagnostic = Some(Diagnostic::Disabled);
+                (AttemptResult::Failed, Degraded, None, None)
+            }
+            _ => {
+                diagnostic = Some(Diagnostic::Uncertain);
+                (AttemptResult::Uncertain, Uncertain, None, None)
+            }
         };
         if let (Some(terminal), Some(text)) = (terminal, &text) {
             let intent = self.prepare_local_presentation(
@@ -2116,7 +2139,7 @@ impl<E: EnginePort> Controller<E> {
                     self.settle_cognition(
                         outcome,
                         attempt,
-                        AttemptResult::Failed,
+                        (AttemptResult::Failed, Some(Diagnostic::PresentationRefused)),
                         finished,
                         usage,
                         call_latency_us,
@@ -2132,7 +2155,14 @@ impl<E: EnginePort> Controller<E> {
                 call_latency_us,
             });
         } else {
-            self.settle_cognition(outcome, attempt, result, finished, usage, call_latency_us)?;
+            self.settle_cognition(
+                outcome,
+                attempt,
+                (result, diagnostic),
+                finished,
+                usage,
+                call_latency_us,
+            )?;
         }
         outcome.status = status;
         outcome.local_output = text;
@@ -2159,14 +2189,14 @@ impl<E: EnginePort> Controller<E> {
         &mut self,
         outcome: &mut IngestOutcome,
         attempt: AttemptRef,
-        result: AttemptResult,
+        (result, diagnostic): (AttemptResult, Option<EngineAttemptDiagnostic>),
         finished: u64,
         usage_tokens: Option<u64>,
         call_latency_us: Option<u64>,
     ) -> Result<(), ControllerError> {
         let settlement = self
             .store
-            .settle_engine_attempt(attempt, result, finished, usage_tokens)
+            .settle_engine_attempt(attempt, result, finished, usage_tokens, diagnostic)
             .map_err(ControllerError::from);
         self.note_failure(&settlement);
         settlement?;

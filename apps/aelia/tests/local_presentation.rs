@@ -10,7 +10,7 @@ use aelia::{
     },
     perception_gateway::{GatewayControl, PerceptionGateway},
 };
-use aelia_core::{state_kernel::StateStore, tasks::TransitionError};
+use aelia_core::tasks::TransitionError;
 use aelia_domain::{
     ActorId, Audience, DecisionOutcome, DecisionReason, EnginePort, EngineRequest, EngineResult,
     EntityId, LocalTerminal, ParticipationDecision, PerceptionConfig, TaskState,
@@ -88,12 +88,11 @@ fn engine_reply_waits_for_dispatch_and_actual_flush_without_blocking_control() {
     let (seen, prompts) = mpsc::channel();
     let engine = engine::Fixture(move |request: &EngineRequest| {
         seen.send(request.prompt.clone()).unwrap();
-        Ok(EngineResult::Completed {
-            attempt: request.attempt,
-            text: "Drill completed".into(),
-            finish_reason: Some("stop".into()),
-            usage_tokens: Some(179),
-        })
+        let mut result = engine::complete(request, "Drill completed");
+        if let EngineResult::Completed { usage_tokens, .. } = &mut result {
+            *usage_tokens = Some(179);
+        }
+        Ok(result)
     });
     let (control, runner) = PerceptionGateway::new(boot(dir.path(), engine, 0))
         .start(|| 1, |_, _| {})

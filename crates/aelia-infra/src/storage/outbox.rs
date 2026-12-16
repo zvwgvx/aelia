@@ -8,6 +8,16 @@ use sha2::{Digest, Sha256};
 
 const MAX_RECONCILIATION_ATTEMPTS: i64 = 8;
 
+macro_rules! current_evidence_scope {
+    () => {
+        "FROM memory_projection_links l JOIN events e ON e.sequence=l.source_sequence
+         WHERE l.bank=?1 AND l.state='current' AND l.bank_revision=?2
+         AND coalesce(e.portable_source_id,e.event_id)=?3 AND l.source_revision=?4
+         AND l.deletion_generation=?5 AND e.approved_text IS NOT NULL AND e.memory_eligible=1
+         AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.source_sequence=e.sequence)"
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryWorkKind {
     Submit,
@@ -443,6 +453,31 @@ impl SqliteStore {
         }
         evidence_current(&self.conn, binding, provenance)
     }
+
+    pub fn current_memory_source_text(
+        &self,
+        binding: &MemoryBinding,
+        provenance: &Provenance,
+    ) -> Result<Option<String>, CommitError> {
+        validate_binding(&self.conn, binding)?;
+        if provenance.scope != binding.bank || provider_blocked(&self.conn)? {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                concat!("SELECT e.approved_text ", current_evidence_scope!()),
+                params![
+                    binding.bank,
+                    signed(binding.revision)?,
+                    provenance.source_id,
+                    signed(provenance.source_revision)?,
+                    signed(provenance.deletion_generation)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
 }
 
 fn provider_blocked(conn: &Connection) -> Result<bool, CommitError> {
@@ -473,12 +508,18 @@ pub(super) fn evidence_current(
     if provenance.scope != binding.bank {
         return Ok(false);
     }
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM memory_projection_links l JOIN events e ON e.sequence=l.source_sequence
-           WHERE l.bank=?1 AND l.state='current' AND l.bank_revision=?2 AND coalesce(e.portable_source_id,e.event_id)=?3
-           AND l.source_revision=?4 AND l.deletion_generation=?5 AND e.approved_text IS NOT NULL AND e.memory_eligible=1
-           AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.source_sequence=e.sequence))",
-           params![binding.bank,signed(binding.revision)?,provenance.source_id,signed(provenance.source_revision)?,signed(provenance.deletion_generation)?],
-           |row| row.get(0)).map_err(db_error)
+    conn.query_row(
+        concat!("SELECT EXISTS(SELECT 1 ", current_evidence_scope!(), ")"),
+        params![
+            binding.bank,
+            signed(binding.revision)?,
+            provenance.source_id,
+            signed(provenance.source_revision)?,
+            signed(provenance.deletion_generation)?
+        ],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
 }
 
 fn scope_key(binding: &MemoryBinding) -> Result<String, CommitError> {

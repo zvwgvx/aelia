@@ -618,7 +618,18 @@ fn coordinator_distinguishes_settled_reply_empty_completion_failure_and_uncertai
         .unwrap();
     assert!(!runner.join().unwrap().engine_inflight);
     let store = SqliteStore::open(dir.path(), &entity).unwrap();
-    for (attempt, status, task_state, tokens) in settlements {
+    let db = rusqlite::Connection::open(dir.path().join("canonical.sqlite3")).unwrap();
+    let codes = [
+        None,
+        None,
+        Some("engine_rejected"),
+        Some("uncertain_completion"),
+        Some("generation_exhausted"),
+        Some("provider_timeout"),
+        Some("engine_cancelled"),
+        Some("uncertain_completion"),
+    ];
+    for ((attempt, status, task_state, tokens), code) in settlements.into_iter().zip(codes) {
         assert_eq!(
             store.task_state(attempt.task_id).unwrap(),
             Some(task_state),
@@ -629,6 +640,14 @@ fn coordinator_distinguishes_settled_reply_empty_completion_failure_and_uncertai
             Some(tokens),
             "{status:?}"
         );
+        let diagnostic: (Option<String>, Option<String>, Option<String>) = db.query_row(
+            "SELECT source_kind,verification,approved_text FROM events WHERE correlation_id=?1 OR task_attempt_ref=?1 ORDER BY sequence DESC LIMIT 1",
+            [format!("{}:{}:{}", attempt.task_id.0, attempt.attempt_id, attempt.fence)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(diagnostic.0.as_deref(), code.map(|_| "engine"));
+        assert_eq!(diagnostic.1.as_deref(), code);
+        assert!(diagnostic.2.is_none());
     }
 }
 

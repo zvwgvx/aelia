@@ -152,7 +152,7 @@ fn chat_flush_records_one_canonical_local_receipt_without_retaining_the_reply() 
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let (intent, dispatch, receipt, decision, state, task, outbox): (
+    let (intent, dispatch, receipt, decision, presentation_state, task, outbox): (
         i64,
         i64,
         i64,
@@ -173,7 +173,7 @@ fn chat_flush_records_one_canonical_local_receipt_without_retaining_the_reply() 
     assert!(intent < dispatch && dispatch < receipt);
     assert_eq!(results[1]["decision"]["decision_id"], decision);
     assert_eq!(
-        (state.as_str(), task.as_str(), outbox.as_str()),
+        (presentation_state.as_str(), task.as_str(), outbox.as_str()),
         ("acknowledged", "succeeded", "succeeded")
     );
     let events: Vec<(String, Option<String>, bool)> = conn
