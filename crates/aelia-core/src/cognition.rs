@@ -131,6 +131,12 @@ impl CognitiveDynamics {
         {
             state.attention.focus_topic = None;
         }
+        if self.config.salience_half_life_ms > 0 && now > from_salience {
+            state
+                .attention
+                .salience
+                .retain(|_, value| *value > 0.0 && *value >= self.config.focus_release_salience);
+        }
     }
 
     /// Compute the attention transition for one observation. Returns the

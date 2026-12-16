@@ -272,6 +272,42 @@ fn tick_applies_decay_and_reports_if_state_changed() {
 }
 
 #[test]
+fn insignificant_attention_finishes_decaying_and_stays_idle_after_restart() {
+    let dir = support::private_temp();
+    let engine = CountingEngine::default();
+    let mut controller = controller_with(&dir, engine.clone());
+    controller
+        .ingest_text("eva", Some("aelia"), "rust please", 10, "attention")
+        .unwrap();
+    assert!(
+        controller
+            .current_state()
+            .unwrap()
+            .attention
+            .salience_of("rust")
+            > 0.0
+    );
+    assert_eq!(controller.tick(600_010), TickOutcome::Observed);
+    assert!(
+        controller
+            .current_state()
+            .unwrap()
+            .attention
+            .salience
+            .is_empty()
+    );
+    let head = controller.store().head().unwrap();
+    assert_eq!(controller.tick(601_010), TickOutcome::Idle);
+    assert_eq!(controller.store().head().unwrap(), head);
+    let calls = engine.call_count();
+    drop(controller);
+    let mut restarted = controller_with(&dir, engine.clone());
+    assert_eq!(restarted.tick(602_010), TickOutcome::Idle);
+    assert_eq!(restarted.store().head().unwrap(), head);
+    assert_eq!(engine.call_count(), calls);
+}
+
+#[test]
 fn tick_at_same_instant_is_idle_and_does_not_call_engine() {
     let dir = support::private_temp();
     let engine = CountingEngine::default();
