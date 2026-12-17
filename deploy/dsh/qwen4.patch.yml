@@ -7,15 +7,18 @@
         providers:
           aelia-9router:
             api: openai-completions
-            apiKeyEnv: AELIA_INFERENCE_API_KEY
-            baseURL: http://100.96.0.2:20128/v1
+            apiKeyEnv: AELIA_LLM_GATEWAY_KEY
+            baseURL: http://127.0.0.1:0/dsharness/v1
             retryPolicy:
               mode: normal
               maxRetries: 0
             compat:
               supportsStore: false
               supportsDeveloperRole: false
+              supportsReasoningEffort: true
             models:
               - id: nvidia/qwen/qwen4-35b-a3b
+                reasoningEfforts:
+                  high: high
                 contextWindow: 262144
                 maxTokens: 32768

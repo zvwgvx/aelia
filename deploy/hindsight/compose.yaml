@@ -17,9 +17,12 @@
 #   HINDSIGHT_DB_PASSWORD     Postgres password for the preflight DB user
 #   HINDSIGHT_API_KEY         Tenant API key (ApiKeyTenantExtension, see
 #                             docs/architecture/hindsight-preflight.md §3)
-#   AELIA_INFERENCE_BASE_URL  OpenAI-compatible LLM base URL for retain/reflect
-#   AELIA_INFERENCE_API_KEY   LLM API key for that endpoint
-#   AELIA_INFERENCE_MODEL     optional; defaults to nvidia/qwen/qwen4-35b-a3b
+#   AELIA_LLM_GATEWAY_PORT         loopback port configured in `aelia serve`
+#   AELIA_LLM_GATEWAY_DEFAULT_KEY  local gateway key for other Hindsight LLM calls
+#   AELIA_LLM_GATEWAY_RETAIN_KEY   local gateway key for extraction
+#   AELIA_LLM_GATEWAY_REFLECT_KEY  local gateway key for reflection
+# The three caller keys correspond to AELIA_LLM_GATEWAY_*_KEY_REF in the host
+# service. Do not supply any upstream provider credential to this container.
 #
 # Run (isolated, synthetic):
 #   docker-compose -f deploy/hindsight/compose.yaml up -d
@@ -65,12 +68,21 @@ services:
     environment:
       HINDSIGHT_API_DATABASE_URL: postgresql://hindsight_user:${HINDSIGHT_DB_PASSWORD:?set HINDSIGHT_DB_PASSWORD}@db:5432/hindsight_db
       HINDSIGHT_API_LLM_PROVIDER: openai
-      HINDSIGHT_API_LLM_BASE_URL: ${AELIA_INFERENCE_BASE_URL:?set AELIA_INFERENCE_BASE_URL}
-      HINDSIGHT_API_LLM_API_KEY: ${AELIA_INFERENCE_API_KEY:?set AELIA_INFERENCE_API_KEY}
-      HINDSIGHT_API_LLM_MODEL: ${AELIA_INFERENCE_MODEL:-nvidia/qwen/qwen4-35b-a3b}
+      HINDSIGHT_API_LLM_BASE_URL: http://host.docker.internal:${AELIA_LLM_GATEWAY_PORT:?set AELIA_LLM_GATEWAY_PORT}/hindsight.default/v1
+      HINDSIGHT_API_LLM_API_KEY: ${AELIA_LLM_GATEWAY_DEFAULT_KEY:?set AELIA_LLM_GATEWAY_DEFAULT_KEY}
+      HINDSIGHT_API_RETAIN_LLM_BASE_URL: http://host.docker.internal:${AELIA_LLM_GATEWAY_PORT:?set AELIA_LLM_GATEWAY_PORT}/hindsight.retain/v1
+      HINDSIGHT_API_RETAIN_LLM_API_KEY: ${AELIA_LLM_GATEWAY_RETAIN_KEY:?set AELIA_LLM_GATEWAY_RETAIN_KEY}
+      HINDSIGHT_API_REFLECT_LLM_BASE_URL: http://host.docker.internal:${AELIA_LLM_GATEWAY_PORT:?set AELIA_LLM_GATEWAY_PORT}/hindsight.reflect/v1
+      HINDSIGHT_API_REFLECT_LLM_API_KEY: ${AELIA_LLM_GATEWAY_REFLECT_KEY:?set AELIA_LLM_GATEWAY_REFLECT_KEY}
+      HINDSIGHT_API_LLM_MODEL: nvidia/qwen/qwen4-35b-a3b
+      HINDSIGHT_API_LLM_REASONING_EFFORT: high
+      HINDSIGHT_API_RETAIN_LLM_REASONING_EFFORT: high
+      HINDSIGHT_API_REFLECT_LLM_REASONING_EFFORT: high
       HINDSIGHT_API_LLM_MAX_CONCURRENT: "2"
-      HINDSIGHT_API_LLM_MAX_RETRIES: "1"
+      HINDSIGHT_API_LLM_MAX_RETRIES: "0"
       HINDSIGHT_API_LLM_CONNECT_TIMEOUT: "10"
+      HINDSIGHT_API_RETAIN_LLM_MAX_RETRIES: "0"
+      HINDSIGHT_API_REFLECT_LLM_MAX_RETRIES: "0"
       HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT: "1"
       HINDSIGHT_API_RETAIN_LLM_TIMEOUT: "240"
       HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS: "16384"

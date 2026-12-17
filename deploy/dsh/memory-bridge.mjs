@@ -35,6 +35,7 @@ export function apply(ctx) {
   let provider
   let model
   let remainingOutput
+  let reasoningEffort
   let reservedOutput = 0
   let modelCalls = 0
   const maxModelCalls = 5
@@ -50,7 +51,7 @@ export function apply(ctx) {
   ctx.on('llm/stream', async function* (options, next) {
     if (!initialized || sessionId === undefined || options.sessionId !== sessionId ||
         options.purpose !== undefined || options.provider !== provider || options.model !== model ||
-        reservedOutput !== 0 || modelCalls >= maxModelCalls || remainingOutput <= 0 ||
+        (provider === 'aelia-9router' && options.reasoningEffort !== reasoningEffort) || reservedOutput !== 0 || modelCalls >= maxModelCalls || remainingOutput <= 0 ||
         options.maxTokens !== remainingOutput) throw budgetFailure()
     const limit = remainingOutput
     reservedOutput = limit
@@ -146,10 +147,13 @@ export function apply(ctx) {
     if (method === 'initialize') {
       if (initialized || !Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0 ||
           !['deepseek-official', 'aelia-9router'].includes(params.provider) || typeof params.model !== 'string' ||
-          !params.model || params.reasoningEffort !== undefined) throw new Error('invalid isolated initialization')
+          !params.model || (params.provider === 'aelia-9router' ? params.reasoningEffort !== 'high' : params.reasoningEffort !== undefined)) {
+        throw new Error('invalid isolated initialization')
+      }
       initialized = true
       provider = params.provider
       model = params.model
+      reasoningEffort = params.reasoningEffort
       remainingOutput = params.maxTokens
       await ctx.get('loader').await()
       checkTools()
