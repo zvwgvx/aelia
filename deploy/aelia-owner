@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+root=${AELIA_OWNER_HOME:-"$HOME/.local/share/aelia"}
+state=$root/state
+case ${1:-chat} in
+    chat|chat-jsonl|serve|status|stop)
+        [ "$#" -le 1 ] || exit 64
+        case ${1:-chat} in
+            chat-jsonl) exec "$root/bin/aelia" chat --jsonl "$state" ;;
+            serve) AELIA_OWNER_HOME="$root" exec "$root/bin/aelia" serve --config "$root/config.toml" ;;
+            *) exec "$root/bin/aelia" "${1:-chat}" "$state" ;;
+        esac
+        ;;
+    review-goal)
+        [ "$#" -eq 2 ] || exit 64
+        exec "$root/bin/aelia" control review-goal "$state" "$2"
+        ;;
+    *)
+        printf '%s\n' 'Usage: aelia-owner [chat|chat-jsonl|serve|status|stop|review-goal <id>]' >&2
+        exit 64
+        ;;
+esac

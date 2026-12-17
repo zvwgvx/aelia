@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.local.aelia</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__AELIA_HOME__/bin/aelia</string>
+        <string>serve</string>
+        <string>--config</string>
+        <string>__AELIA_HOME__/config.toml</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ExitTimeOut</key>
+    <integer>8</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>__AELIA_HOME__/service.log</string>
+    <key>StandardErrorPath</key>
+    <string>__AELIA_HOME__/service.log</string>
+</dict>
+</plist>
