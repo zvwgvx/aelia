@@ -404,3 +404,18 @@ The cached `bb6cdc3…` fixture matched the sdk-minimal bundle hash in §1. `dep
 Link only (freeze at Task 21): DSHarness row moves from "public evidence
 only" to "G-D0 probed — Callback, R1/R2 refusals open". Hindsight row
 unchanged by this task.
+
+## 13. Official profile and build provenance (2026-12-17)
+
+The official upstream repository resolves the selected commit `bb6cdc38265d7e445b9ae6e18ff025cc918a9b87`. Git blob IDs matched that commit in both the cached source archive and the installed source import for `package.json`, `pnpm-lock.yaml`, `packages/bundle/sdk-minimal/cordis.patch.yml`, `packages/sdk/server/src/index.ts`, `packages/llm/llm-pi-ai/src/index.ts`, and `apps/cli/src/bin.ts`. The import's Git commit is `76ae40949200d69942d7de6db84ee66b346afcb0`, not the upstream commit object. The selected file comparison does not certify the whole installed tree or prove how its JavaScript was built.
+
+Installed JavaScript SHA-256 inventory:
+
+| File | SHA-256 |
+| --- | --- |
+| `apps/cli/lib/bin.js` | `d35e3bd512c438ff509e4b0d0a39fc63d07076d340ea9d6a2a848c3a7c7e74ce` |
+| `packages/sdk/server/lib/index.js` | `e6054d45aee17d816e13b0e793e93f798b2eafb58e3adcd70d4ed28c29c2fa74` |
+
+A clean rebuild should start from the exact upstream commit and lockfile, use its declared pnpm `11.28.5`, record the Node version, and run the upstream build task (`tsx scripts/build.ts --stage-dsh-docs`). The inspected host has Node `26.3.0` and pnpm `10.20.0`; no clean rebuild or output comparison was performed. No SDK update or fork was made.
+
+The official AELIA profile layers its isolation, mediation bridge and Qwen4 route overlays onto `sdk-minimal`. The existing bridge uses the pinned `agent/request`, `llm/stream`, tool registration/guard, and system prompt section extension points; AELIA verifies the configured overlays and supplies the private LLM endpoint per attempt. The bridge exposes the bounded Memory Port tool only. Tool registration and guards do not sandbox arbitrary plugin code. Additional plugins are not enabled by this checkpoint: validate their exact versions and their wire, network, tool/action, scope and persistence behavior before enabling them. Use this section and the implementation status for current activation evidence; the earlier refusal records above describe their historical probes.
