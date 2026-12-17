@@ -8,8 +8,10 @@
 //! engine or a sender.
 
 use crate::cognition_memory::{AttemptMemoryBudget, RecallSender, RecallSink, memory_error};
-use aelia_core::cognition::{CognitiveDynamics, ObservationInput};
-use aelia_core::executive::{CognitiveView, Executive, Observation};
+use aelia_core::cognition::{
+    CognitiveDynamics, ObservationInput, TopicPriority, valid_semantic_topic,
+};
+use aelia_core::executive::{CognitiveView, Executive, Observation, SocialMeaning};
 use aelia_core::investigation::{InvestigationError, InvestigationPlan, InvestigationReport};
 use aelia_core::lifecycle::{Availability, Capability, Lifecycle, LifecycleState};
 use aelia_core::perception::{IngressDecision, PerceptionPolicy};
@@ -43,8 +45,7 @@ const MAX_MESSAGE_BYTES: usize = 16_384;
 const MAX_MENTIONS: usize = 128;
 const MAX_DEFERRED_TEXTS: usize = 32;
 const DEFERRED_TEXT_TTL_MS: u64 = 300_000;
-const MAX_WORKING_ITEMS: usize = 12;
-const MAX_WORKING_BYTES: usize = 8_192;
+const MAX_WORKING_BYTES: usize = 4 * 1024 * 1024;
 const WORKING_CONTEXT_TTL_MS: u64 = 900_000;
 
 pub struct DisabledEngine;
@@ -70,6 +71,9 @@ pub struct ControllerConfig {
     pub context_bytes: usize,
     pub cognition: CognitionConfig,
     pub perception: PerceptionConfig,
+    pub semantic_dialogue: bool,
+    decision_public_topics: Vec<String>,
+    decision_policy: aelia_domain::DecisionPolicy,
 }
 
 impl ControllerConfig {
@@ -81,12 +85,16 @@ impl ControllerConfig {
             context_bytes: 32_768,
             cognition: default_cognition_config(),
             perception: PerceptionConfig::default(),
+            semantic_dialogue: false,
+            decision_public_topics: Vec::new(),
+            decision_policy: aelia_domain::DecisionPolicy::default(),
         }
     }
 
     pub fn from_app(config: &AppConfig) -> Result<Self, ControllerError> {
         let mut cognition = default_cognition_config();
-        if !config.cognition.interests.is_empty() {
+        let live_dialogue = config.engine.route(RouteId::AgentPrimary).is_enabled();
+        if live_dialogue || !config.cognition.interests.is_empty() {
             cognition.interests = config
                 .cognition
                 .interests
@@ -105,6 +113,17 @@ impl ControllerConfig {
         let mut controller = Self::new(config.core.entity_id.clone(), route.deadline_ms)
             .with_cognition(cognition)
             .with_perception(config.perception.clone());
+        controller.semantic_dialogue = live_dialogue;
+        if config
+            .cognition
+            .decision_public_topics
+            .iter()
+            .any(|topic| !valid_semantic_topic(topic))
+        {
+            return Err(ControllerError::InvalidInput);
+        }
+        controller.decision_public_topics = config.cognition.decision_public_topics.clone();
+        controller.decision_policy = config.cognition.decision_policy;
         if let Some(tokens) = route.max_output_tokens {
             controller.max_output_tokens =
                 u32::try_from(tokens).map_err(|_| ControllerError::InvalidInput)?;
@@ -296,6 +315,8 @@ struct LocalTurnOptions<'a> {
     memory_query: Option<&'a str>,
     chat_session: Option<u64>,
     terminal: Option<LocalTerminal>,
+    decision: Option<crate::cognitive_decision::DecisionResult>,
+    disclosure: Option<&'a crate::cognitive_decision::DecisionTurnMetadata>,
 }
 
 struct Turn<'a> {
@@ -311,18 +332,22 @@ struct Turn<'a> {
     memory_query: Option<&'a str>,
     chat_session: Option<u64>,
     terminal: Option<LocalTerminal>,
+    decision: Option<crate::cognitive_decision::DecisionResult>,
+    disclosure: Option<&'a crate::cognitive_decision::DecisionTurnMetadata>,
 }
 
 #[derive(Clone)]
-struct DeferredText {
+pub(crate) struct DeferredText {
     decision_id: String,
-    expires_at: u64,
+    pub(crate) expires_at: u64,
     social: SocialContext,
     text: String,
     authority: InputAuthority,
     memory_query: Option<String>,
     chat_session: Option<u64>,
-    terminal: Option<LocalTerminal>,
+    pub(crate) terminal: Option<LocalTerminal>,
+    disclosure: Option<crate::cognitive_decision::DecisionTurnMetadata>,
+    identity_revision: u64,
 }
 
 struct WorkingItem {
@@ -330,6 +355,7 @@ struct WorkingItem {
     observed_at: u64,
     sequence: u64,
     input: bool,
+    disclosure: Option<crate::cognitive_decision::DecisionTurnMetadata>,
     speaker: Option<ActorId>,
     addressed: Option<String>,
     text: String,
@@ -364,9 +390,10 @@ pub struct Controller<E: EnginePort> {
     engine: Option<E>,
     engine_available: bool,
     engine_busy: bool,
-    pending_engine: Option<(EngineRequest, IngestOutcome)>,
+    pending_engine: Option<(EngineRequest, IngestOutcome, Option<String>)>,
     working: VecDeque<WorkingItem>,
     pending_local_reply: Option<(AttemptRef, Option<u64>, Option<LocalTerminal>)>,
+    pending_attention: Option<(DeliveryId, LocalTerminal, StateProposal)>,
     memory_read_binding: Option<aelia_domain::MemoryBinding>,
     memory: Option<(
         aelia_domain::MemoryBinding,
@@ -375,7 +402,7 @@ pub struct Controller<E: EnginePort> {
     lifecycle: Lifecycle,
     quiet_until: Option<u64>,
     last_decision: Option<ParticipationDecision>,
-    last_tick_turn: Option<(IngestOutcome, bool)>,
+    last_tick_turn: Option<(IngestOutcome, Option<LocalTerminal>)>,
     deferred: VecDeque<DeferredText>,
 }
 
@@ -450,6 +477,7 @@ impl<E: EnginePort> Controller<E> {
             pending_engine: None,
             working: VecDeque::new(),
             pending_local_reply: None,
+            pending_attention: None,
             memory_read_binding: None,
             memory: None,
             lifecycle,
@@ -533,7 +561,9 @@ impl<E: EnginePort> Controller<E> {
         self.engine.take()
     }
 
-    pub(crate) fn take_engine_work(&mut self) -> Option<(EngineRequest, IngestOutcome)> {
+    pub(crate) fn take_engine_work(
+        &mut self,
+    ) -> Option<(EngineRequest, IngestOutcome, Option<String>)> {
         self.pending_engine.take()
     }
 
@@ -598,12 +628,161 @@ impl<E: EnginePort> Controller<E> {
         }
     }
 
+    pub(crate) fn prepare_decision(
+        &self,
+        turn: &LocalSubmission,
+        session: Option<u64>,
+        now: u64,
+        disclosure: &crate::cognitive_decision::DecisionTurnMetadata,
+    ) -> Result<Option<crate::cognitive_decision::DecisionWork>, ControllerError> {
+        use crate::cognitive_decision::{ConversationTurn, LocalAudience};
+        self.require_ready()?;
+        if !valid_perception_id(&turn.speaker)
+            || turn
+                .addressed
+                .as_deref()
+                .is_some_and(|id| !valid_perception_id(id))
+            || !valid_perception_id(&turn.request_id)
+            || turn.text.trim().is_empty()
+            || turn.text.len() > MAX_MESSAGE_BYTES
+        {
+            return Err(ControllerError::InvalidInput);
+        }
+        let source = format!("local:{}", turn.request_id);
+        if !valid_perception_id(&source) {
+            return Err(ControllerError::InvalidInput);
+        }
+        if turn.speaker == self.config.entity.as_str()
+            || self.store.participation_for_source(&source)?.is_some()
+        {
+            return Ok(None);
+        }
+        let current = self.store.current_state()?;
+        let identity_revision = self.store.identity_revision()?;
+        let topics = self.config.decision_public_topics.clone();
+        let audience = local_social_audience(Some(disclosure), Some(&turn.speaker));
+        let entity = self.config.entity.as_str();
+        let mut aliases = std::collections::BTreeMap::new();
+        let mut alias = |actual: &str| -> String {
+            if actual == entity {
+                return "entity".into();
+            }
+            let next = aliases.len();
+            aliases
+                .entry(actual.to_owned())
+                .or_insert_with(|| format!("participant-{next}"))
+                .clone()
+        };
+        let speaker = alias(&turn.speaker);
+        let recipient = turn.addressed.as_deref().map(&mut alias);
+        let mut history = Vec::new();
+        for item in &self.working {
+            let (Some(meta), Some(actor)) = (&item.disclosure, &item.speaker) else {
+                continue;
+            };
+            if Some(item.session) != session
+                || disclosure.line.is_some() && disclosure.line == meta.line
+                || now.saturating_sub(item.observed_at) >= WORKING_CONTEXT_TTL_MS
+                || meta.topology.audience != disclosure.topology.audience
+                || match audience {
+                    Audience::Participant(_) => {
+                        turn.addressed.is_none() || actor.as_str() != turn.speaker || item.addressed != turn.addressed
+                    }
+                    Audience::Unknown => true,
+                    Audience::Group => false,
+                }
+            {
+                continue;
+            }
+            let related = turn.addressed.as_deref() == Some(actor.as_str())
+                || item.addressed.as_deref() == Some(turn.speaker.as_str());
+            let number = meta.line.unwrap_or(item.sequence);
+            let directly_referenced =
+                disclosure.topology.reply_to.is_some() && disclosure.topology.reply_to == meta.line;
+            history.push(ConversationTurn {
+                turn: number,
+                speaker: alias(actor.as_str()),
+                recipient: item.addressed.as_deref().map(&mut alias),
+                audience: meta.topology.audience,
+                reply_to: meta.topology.reply_to,
+                observation: item.text.clone(),
+                importance: if directly_referenced {
+                    4
+                } else if related {
+                    3
+                } else if actor.as_str() == turn.speaker {
+                    2
+                } else {
+                    1
+                },
+            });
+        }
+        if disclosure.topology.reply_to.is_some()
+            && !history.iter().any(|item| item.importance == 4)
+        {
+            return Err(ControllerError::InvalidInput);
+        }
+        let connected_history = disclosure.topology.reply_to.is_some()
+            || (matches!(audience, Audience::Group)
+                && history.iter().any(|turn| turn.speaker != speaker));
+        let audience_name = match audience {
+            Audience::Group => LocalAudience::Group,
+            Audience::Participant(_) => LocalAudience::Direct,
+            Audience::Unknown => LocalAudience::Unknown,
+        };
+        let state = std::collections::BTreeMap::from([
+            ("observation".into(), turn.text.clone()),
+            (
+                "attribution".into(),
+                serde_json::json!({
+                    "speaker": speaker, "recipient": recipient, "audience": audience_name,
+                    "reply_to": disclosure.topology.reply_to,
+                })
+                .to_string(),
+            ),
+            (
+                "activity".into(),
+                format!(
+                    "busy={}; quiet={}",
+                    self.engine_busy,
+                    self.quiet_until.is_some_and(|until| now < until),
+                ),
+            ),
+            (
+                "public_focus".into(),
+                current
+                    .attention
+                    .focus_topic
+                    .as_ref()
+                    .filter(|topic| topics.contains(topic))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        ]);
+        Ok(Some(crate::cognitive_decision::DecisionWork {
+            request: aelia_domain::DecisionRequest {
+                route: RouteId::CognitiveDecision,
+                model: aelia_domain::SYSTEM_ONE_MODEL.into(),
+                state,
+                questions: aelia_core::cognitive_decision::questions(&topics),
+            },
+            topics,
+            history,
+            connected_history,
+            policy: self.config.decision_policy,
+            state_revision: current.revision,
+            identity_revision,
+        }))
+    }
+
     pub(crate) fn defer_cognition(
         &mut self,
-        turn: LocalSubmission,
+        turn: &LocalSubmission,
         chat_session: Option<u64>,
         terminal: Option<LocalTerminal>,
         now: u64,
+        decision: Option<crate::cognitive_decision::DecisionResult>,
+        disclosure: Option<&crate::cognitive_decision::DecisionTurnMetadata>,
     ) -> Result<IngestOutcome, ControllerError> {
         self.ingest_local_turn(
             Some(&turn.speaker),
@@ -613,10 +792,104 @@ impl<E: EnginePort> Controller<E> {
             LocalTurnOptions {
                 chat_session,
                 terminal,
+                decision,
+                disclosure,
                 ..LocalTurnOptions::default()
             },
             || now,
         )
+    }
+
+    pub(crate) fn prepare_reassessment(
+        &self,
+        now: u64,
+    ) -> Result<Option<(DeferredText, crate::cognitive_decision::DecisionWork)>, ControllerError>
+    {
+        if self.engine_busy
+            || self.pending_engine.is_some()
+            || self.semantic_dispatch_pending(now)
+            || self.quiet_until.is_some_and(|until| now < until)
+            || !self
+                .deferred
+                .iter()
+                .any(|entry| entry.disclosure.is_some() && entry.expires_at > now)
+        {
+            return Ok(None);
+        }
+        let Some(pending) = self
+            .store
+            .next_defer()?
+            .filter(|pending| pending.decision.revisit_at.is_some_and(|due| due <= now))
+        else {
+            return Ok(None);
+        };
+        let Some(entry) = self.deferred.iter().find(|entry| {
+            entry.decision_id == pending.decision.decision_id && entry.expires_at > now
+        }) else {
+            return Ok(None);
+        };
+        let (Some(disclosure), Some(speaker)) = (&entry.disclosure, &entry.social.speaker) else {
+            return Ok(None);
+        };
+        if self.store.identity_revision()? != entry.identity_revision {
+            return Ok(None);
+        }
+        let input = LocalSubmission {
+            speaker: speaker.as_str().into(),
+            addressed: entry
+                .social
+                .addressed_entity
+                .as_ref()
+                .map(|id| id.as_str().into()),
+            text: entry.text.clone(),
+            request_id: format!("revisit:{}", entry.decision_id),
+        };
+        let Some(mut work) = self.prepare_decision(&input, entry.chat_session, now, disclosure)?
+        else {
+            return Ok(None);
+        };
+        work.request.state.insert("reassessment".into(), "This observation was deferred and is being reconsidered now. Use the current activity and intervening eligible turns; do not repeat the previous disposition merely because it was deferred.".into());
+        Ok(Some((entry.clone(), work)))
+    }
+
+    pub(crate) fn cancel_reassessment(&mut self, entry: &DeferredText) {
+        self.deferred
+            .retain(|pending| pending.decision_id != entry.decision_id);
+    }
+
+    pub(crate) fn finish_reassessment(
+        &mut self,
+        entry: &DeferredText,
+        now: u64,
+        result: crate::cognitive_decision::DecisionResult,
+    ) -> Result<IngestOutcome, ControllerError> {
+        self.require_ready()?;
+        let result = if now >= entry.expires_at
+            || self.store.identity_revision()? != entry.identity_revision
+        {
+            Err(aelia_domain::InferenceFailureKind::Cancelled)
+        } else {
+            result
+        };
+        let turn = Turn {
+            social: entry.social.clone(),
+            text: result.as_ref().ok().map(|_| entry.text.as_str()),
+            origin: Origin::External,
+            authority: entry.authority,
+            evidence: &entry.decision_id,
+            source_key: None,
+            deadline: Some(entry.expires_at),
+            closes_defer: Some(&entry.decision_id),
+            checkpoint: None,
+            memory_query: entry.memory_query.as_deref(),
+            chat_session: entry.chat_session,
+            terminal: entry.terminal,
+            decision: Some(result),
+            disclosure: None,
+        };
+        let result = self.evaluate_turn(turn, || now);
+        self.note_failure(&result);
+        result
     }
 
     pub(crate) fn close_local_presentations(&mut self, now: u64) -> Result<(), ControllerError> {
@@ -745,7 +1018,7 @@ impl<E: EnginePort> Controller<E> {
             return Err(ProviderError::StaleAttempt);
         }
         Ok(self
-            .filter_attempt_evidence(binding, budget, results)?
+            .filter_attempt_evidence(binding, budget, results, &[])?
             .into_iter()
             .map(|item| {
                 aelia_core::context::Evidence::from_retained(
@@ -764,6 +1037,18 @@ impl<E: EnginePort> Controller<E> {
         binding: &aelia_domain::MemoryBinding,
         budget: aelia_domain::MemoryReadBudget,
         timeout: Duration,
+        now: impl FnMut() -> u64,
+    ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, InvestigationError> {
+        self.select_attempt_memory(request, memory, binding, (budget, &[]), timeout, now)
+    }
+
+    fn select_attempt_memory(
+        &self,
+        request: &aelia_domain::EngineMemoryRequest,
+        memory: &mut (impl aelia_core::ports::memory::MemoryKernel + ?Sized),
+        binding: &aelia_domain::MemoryBinding,
+        (budget, published): (aelia_domain::MemoryReadBudget, &[aelia_domain::Provenance]),
+        timeout: Duration,
         mut now: impl FnMut() -> u64,
     ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, InvestigationError> {
         let query = &request.query;
@@ -776,7 +1061,7 @@ impl<E: EnginePort> Controller<E> {
         let mut check = self.memory_window(request.attempt, binding, timeout, &mut now)?;
         let result = memory.recall_bounded(binding, query, budget, check()?);
         check()?;
-        let evidence = self.filter_attempt_evidence(binding, budget, result?)?;
+        let evidence = self.filter_attempt_evidence(binding, budget, result?, published)?;
         check()?;
         Ok(evidence)
     }
@@ -786,13 +1071,17 @@ impl<E: EnginePort> Controller<E> {
         binding: &aelia_domain::MemoryBinding,
         budget: aelia_domain::MemoryReadBudget,
         items: Vec<aelia_domain::RecalledEvidence>,
+        published: &[aelia_domain::Provenance],
     ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, ProviderError> {
         let mut evidence = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut available = budget.max_bytes;
         for item in items.into_iter().take(budget.max_items) {
             let source = item.provenance;
-            if item.bank_id != binding.bank || item.text.trim().is_empty() {
+            if item.bank_id != binding.bank
+                || item.text.trim().is_empty()
+                || published.contains(&source)
+            {
                 continue;
             }
             let Some(text) = self
@@ -819,6 +1108,21 @@ impl<E: EnginePort> Controller<E> {
             });
         }
         Ok(evidence)
+    }
+
+    pub(crate) fn attempt_recall_budget(
+        &self,
+        attempt: aelia_domain::AttemptRef,
+        mut configured: aelia_domain::MemoryReadBudget,
+    ) -> aelia_domain::MemoryReadBudget {
+        let extended = self.store.task(attempt.task_id).ok().flatten()
+            .filter(|record| record.attempt == attempt.attempt_id && record.fence == attempt.fence)
+            .and_then(|record| record.context)
+            .is_some_and(|context| !context.grant_refs.iter().any(|grant| grant == "memory-budget:default"));
+        if !extended {
+            configured.max_recall_tokens = configured.max_recall_tokens.min(aelia_domain::MemoryReadBudget::RECALL.max_recall_tokens);
+        }
+        configured
     }
 
     pub(crate) fn memory_read_deadline(
@@ -1005,9 +1309,29 @@ impl<E: EnginePort> Controller<E> {
         self.last_tick_turn.take().map(|(outcome, _)| outcome)
     }
 
-    pub(crate) fn take_presentable_tick_turn(&mut self) -> Option<IngestOutcome> {
-        let (outcome, local) = self.last_tick_turn.take()?;
-        (local && self.pending_engine.is_none()).then_some(outcome)
+    pub(crate) fn take_presentable_tick_turn(&mut self) -> Option<(LocalTerminal, IngestOutcome)> {
+        let (outcome, terminal) = self.last_tick_turn.take()?;
+        self.pending_engine
+            .is_none()
+            .then_some((terminal?, outcome))
+    }
+
+    pub(crate) fn pending_terminal(&self) -> Option<LocalTerminal> {
+        self.pending_local_reply
+            .and_then(|(_, _, terminal)| terminal)
+    }
+
+    pub(crate) fn disconnect_terminal(&mut self, terminal: LocalTerminal) {
+        self.deferred
+            .retain(|entry| entry.terminal != Some(terminal));
+        self.working.retain(|entry| entry.session != terminal.0);
+        if self
+            .pending_attention
+            .as_ref()
+            .is_some_and(|(_, owner, _)| *owner == terminal)
+        {
+            self.pending_attention = None;
+        }
     }
 
     /// Ingest one transient text observation.
@@ -1111,6 +1435,8 @@ impl<E: EnginePort> Controller<E> {
             memory_query,
             chat_session,
             terminal,
+            decision,
+            disclosure,
         } = options;
         self.require_ready()?;
         if speaker.is_some_and(|value| !valid_perception_id(value))
@@ -1136,7 +1462,7 @@ impl<E: EnginePort> Controller<E> {
             social: SocialContext {
                 speaker: speaker.map(ActorId::new),
                 addressed_entity: addressed_entity.map(EntityId::new),
-                audience: Audience::Group,
+                audience: local_social_audience(disclosure, speaker),
                 message: None,
             },
             text: Some(text),
@@ -1150,6 +1476,8 @@ impl<E: EnginePort> Controller<E> {
             memory_query,
             chat_session,
             terminal,
+            decision,
+            disclosure,
         };
         let result = self.evaluate_turn(turn, clock);
         self.note_failure(&result);
@@ -1329,6 +1657,8 @@ impl<E: EnginePort> Controller<E> {
             memory_query: None,
             chat_session: None,
             terminal: None,
+            decision: None,
+            disclosure: None,
         };
         let result = self.evaluate_turn(turn, || now_ms);
         self.note_failure(&result);
@@ -1439,10 +1769,42 @@ impl<E: EnginePort> Controller<E> {
         let addressed = !own
             && turn.social.speaker.is_some()
             && turn.social.addressed_entity.as_ref() == Some(&self.config.entity);
+        let assessment = turn
+            .decision
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
         let mut proposal = None;
-        if let Some(text) = turn
-            .text
-            .filter(|_| !own && turn.social.speaker.is_some() && turn.closes_defer.is_none())
+        if let Some(assessment) = assessment.filter(|_| !own && turn.closes_defer.is_none()) {
+            let topic = assessment
+                .topic
+                .as_ref()
+                .map(|(topic, priority)| (topic.as_str(), *priority));
+            proposal = assessment
+                .affect
+                .and_then(|signal| {
+                    self.dynamics.apply_semantic_affect(
+                        current,
+                        topic,
+                        signal,
+                        turn.evidence.into(),
+                        now,
+                    )
+                })
+                .or_else(|| {
+                    topic.and_then(|(topic, priority)| {
+                        self.dynamics.attend_to_topic(
+                            current,
+                            topic,
+                            priority,
+                            turn.evidence.into(),
+                            now,
+                        )
+                    })
+                });
+        } else if turn.decision.is_none()
+            && let Some(text) = turn
+                .text
+                .filter(|_| !own && turn.social.speaker.is_some() && turn.closes_defer.is_none())
         {
             let input = ObservationInput::new(text, addressed, false)
                 .with_evidence(vec![turn.evidence.to_owned()]);
@@ -1463,9 +1825,12 @@ impl<E: EnginePort> Controller<E> {
             .transpose()?;
         let adopted = adopted.as_ref().unwrap_or(current);
         let id = self.next_decision_id()?;
+        let social =
+            self.executive
+                .assessed_social_context(&turn.social, &self.config.entity, assessment);
         let mut decision = self.executive.evaluate(
             &Observation {
-                social: &turn.social,
+                social: &social,
                 text: turn.text.unwrap_or_default(),
                 decision_id: id,
                 trigger_refs: vec![turn.evidence.to_owned()],
@@ -1482,12 +1847,63 @@ impl<E: EnginePort> Controller<E> {
                 grant_refs: &[],
             },
         );
+        if let Some(assessment) = assessment.filter(|_| !own) {
+            self.executive.apply_assessment(
+                &mut decision,
+                &turn.social,
+                assessment,
+                self.engine_busy || self.semantic_dispatch_pending(now),
+                now,
+            );
+        } else if let Some(Err(error)) = &turn.decision
+            && turn.closes_defer.is_none()
+        {
+            hold(
+                &mut decision,
+                DecisionOutcome::Observe,
+                DecisionReason::ReasoningUnavailable,
+                &format!("cds-unavailable:{error:?}"),
+            );
+        }
+        if turn.decision.is_none()
+            && decision.outcome == DecisionOutcome::Respond
+            && (!self.config.semantic_dialogue
+                || matches!(turn.authority, InputAuthority::Platform(_)))
+            && turn
+                .text
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case("hello"))
+            && self.config.cognition.match_interest("hello").is_some()
+        {
+            decision.reason = DecisionReason::LocalGreeting;
+            decision.needs_reasoning = false;
+            decision
+                .rationale_factors
+                .push(DecisionFactor::new("local_greeting"));
+        }
         if own {
             hold(
                 &mut decision,
                 DecisionOutcome::Observe,
                 DecisionReason::OwnOutput,
                 "own_output",
+            );
+        } else if turn.closes_defer.is_some() && turn.decision.as_ref().is_some_and(Result::is_err)
+        {
+            hold(
+                &mut decision,
+                DecisionOutcome::Observe,
+                DecisionReason::SemanticReassessmentUnavailable,
+                "cds-defer-closed-without-fresh-assessment",
+            );
+        } else if turn.closes_defer.is_some()
+            && assessment.is_some()
+            && decision.outcome == DecisionOutcome::Defer
+        {
+            hold(
+                &mut decision,
+                DecisionOutcome::Observe,
+                DecisionReason::SemanticDefer,
+                "cds-defer-still-ineligible-after-reassessment",
             );
         } else if turn.text.is_none() {
             if turn.closes_defer.is_some() {
@@ -1560,7 +1976,7 @@ impl<E: EnginePort> Controller<E> {
 
         let local_reasoning =
             decision.needs_reasoning && matches!(turn.authority, InputAuthority::Local);
-        if local_reasoning && self.engine_busy {
+        if local_reasoning && (self.engine_busy || self.semantic_dispatch_pending(now)) {
             return Err(CommitError::Busy.into());
         }
         if matches!(turn.authority, InputAuthority::Platform(_)) {
@@ -1592,9 +2008,16 @@ impl<E: EnginePort> Controller<E> {
             {
                 self.store.validate_provider_binding(binding)?;
                 decision.grant_refs.push(memory_grant(binding));
-            } else if let Some(binding) = &self.memory_read_binding {
+            } else if assessment.is_none_or(|signal| signal.retrieval)
+                && let Some(binding) = &self.memory_read_binding
+            {
                 match self.store.validate_provider_binding(binding) {
-                    Ok(()) => decision.grant_refs.push(memory_grant(binding)),
+                    Ok(()) => {
+                        decision.grant_refs.push(memory_grant(binding));
+                        if assessment.is_some_and(|signal| !signal.deep_reasoning) {
+                            decision.grant_refs.push("memory-budget:default".into());
+                        }
+                    }
                     Err(CommitError::InvalidInput | CommitError::Unavailable) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -1607,10 +2030,20 @@ impl<E: EnginePort> Controller<E> {
             decision.expiry = Some(deadline);
             decision.grant_refs.push(terminal.grant_ref());
         }
-        if eligible_engine {
+        if turn.decision.is_some() {
+            decision.context_ref = Some(format!(
+                "cds-context:{}:{}",
+                aelia_core::cognitive_decision::POLICY_REVISION,
+                decision.decision_id
+            ));
+        } else if eligible_engine {
             decision.context_ref = Some(format!(
                 "context:{}:{}",
-                aelia_core::prompt_registry::LOCAL_REASONING.revision,
+                if self.config.semantic_dialogue {
+                    aelia_core::prompt_registry::SOCIAL_DIALOGUE.revision
+                } else {
+                    aelia_core::prompt_registry::LOCAL_REASONING.revision
+                },
                 decision.decision_id
             ));
         }
@@ -1651,6 +2084,8 @@ impl<E: EnginePort> Controller<E> {
             });
         }
         if decision.outcome == DecisionOutcome::Defer
+            && (turn.decision.is_none()
+                || (assessment.is_some() && turn.disclosure.is_some() && turn.terminal.is_some()))
             && let Some(text) = turn.text
         {
             if self.deferred.len() == MAX_DEFERRED_TEXTS {
@@ -1658,13 +2093,19 @@ impl<E: EnginePort> Controller<E> {
             }
             self.deferred.push_back(DeferredText {
                 decision_id: decision.decision_id.clone(),
-                expires_at: now.saturating_add(DEFERRED_TEXT_TTL_MS),
+                expires_at: if assessment.is_some() {
+                    deadline.min(now.saturating_add(DEFERRED_TEXT_TTL_MS))
+                } else {
+                    now.saturating_add(DEFERRED_TEXT_TTL_MS)
+                },
                 social: turn.social.clone(),
                 text: text.into(),
                 authority: turn.authority,
                 memory_query: turn.memory_query.map(str::to_owned),
                 chat_session: turn.chat_session,
                 terminal: turn.terminal,
+                disclosure: turn.disclosure.cloned(),
+                identity_revision,
             });
         }
         let greeting = matches!(turn.authority, InputAuthority::Local)
@@ -1690,6 +2131,11 @@ impl<E: EnginePort> Controller<E> {
             }
             outcome.status = LocalTurnStatus::LocalReply;
             outcome.local_output = Some("Hello.".to_owned());
+        } else if let Some(Err(error)) = &turn.decision {
+            outcome.status = LocalTurnStatus::Degraded;
+            outcome.engine_error = Some(format!(
+                "Cognitive decision unavailable ({error:?}); no semantic decision was adopted."
+            ));
         } else if local_reasoning && !eligible_engine {
             outcome.status = LocalTurnStatus::Degraded;
             outcome.engine_error =
@@ -1719,6 +2165,7 @@ impl<E: EnginePort> Controller<E> {
                     observed_at: commit_now,
                     sequence: outcome.sequence,
                     input: true,
+                    disclosure: turn.disclosure.cloned(),
                     speaker: turn.social.speaker,
                     addressed: turn
                         .social
@@ -1747,7 +2194,7 @@ impl<E: EnginePort> Controller<E> {
             return;
         }
         let mut bytes: usize = self.working.iter().map(WorkingItem::size).sum();
-        while self.working.len() >= MAX_WORKING_ITEMS || bytes + size > MAX_WORKING_BYTES {
+        while bytes + size > MAX_WORKING_BYTES {
             bytes -= self
                 .working
                 .pop_front()
@@ -1775,6 +2222,7 @@ impl<E: EnginePort> Controller<E> {
             observed_at: now,
             sequence,
             input: false,
+            disclosure: None,
             speaker: Some(ActorId::new(self.config.entity.as_str())),
             addressed: Some(recipient.as_str().to_owned()),
             text: text.into(),
@@ -1801,9 +2249,23 @@ impl<E: EnginePort> Controller<E> {
         now: u64,
     ) -> Result<LocalDispatchClaim, ControllerError> {
         self.require_ready()?;
+        let attention = self
+            .pending_attention
+            .as_ref()
+            .filter(|(delivery, owner, _)| *delivery == id && *owner == terminal)
+            .map(|(_, _, proposal)| proposal);
         let result = ActionGateway::new(&mut self.store, &self.config.perception)
-            .claim_local(id, terminal, text, now)
+            .claim_local_with_attention(
+                id,
+                terminal,
+                text,
+                now,
+                attention.map(|p| (p, &self.config.cognition)),
+            )
             .map_err(ControllerError::from);
+        if attention.is_some() && result.is_ok() {
+            self.pending_attention = None;
+        }
         self.note_failure(&result);
         result
     }
@@ -1814,6 +2276,13 @@ impl<E: EnginePort> Controller<E> {
         terminal: LocalTerminal,
         now: u64,
     ) -> Result<(), ControllerError> {
+        if self
+            .pending_attention
+            .as_ref()
+            .is_some_and(|(delivery, owner, _)| *delivery == id && *owner == terminal)
+        {
+            self.pending_attention = None;
+        }
         let result = ActionGateway::new(&mut self.store, &self.config.perception)
             .abandon_local(id, terminal, now)
             .map_err(ControllerError::from);
@@ -1935,11 +2404,59 @@ impl<E: EnginePort> Controller<E> {
             }
         }
         let identity_text = identity.render();
-        let builder = ContextBuilder::new(
-            aelia_core::prompt_registry::LOCAL_REASONING.rules,
-            &identity_text,
-            identity.revision,
-        );
+        let base_rules = aelia_core::prompt_registry::LOCAL_REASONING.rules;
+        let decision_backed = context
+            .context_ref
+            .as_deref()
+            .is_some_and(|id| id.starts_with("cds-context:"));
+        let rules = if decision_backed {
+            let guidance = if outcome
+                .decision
+                .rationale_factors
+                .iter()
+                .any(|factor| factor.as_str() == "cds-deep-reasoning:true")
+            {
+                "Analyze the substantive problem and check the answer before drafting."
+            } else {
+                "Use a direct conversational draft; do not re-evaluate participation."
+            };
+            format!(
+                "{base_rules}\nExecutive has already admitted this reply. Write the reply draft as plain text in the current speaker's language, without social classification or protocol fields. {guidance}"
+            )
+        } else if self.config.semantic_dialogue {
+            let state = self.store.current_state()?;
+            let goal_due = self.store.next_goal_review(now)?.is_some();
+            let focus_salience = state
+                .attention
+                .focus_topic
+                .as_deref()
+                .map(|topic| state.attention.salience_of(topic))
+                .unwrap_or(0.0);
+            let topics: Vec<_> = state
+                .attention
+                .salience
+                .iter()
+                .filter(|(name, _)| valid_semantic_topic(name))
+                .take(aelia_core::cognition::MAX_SEMANTIC_TOPICS)
+                .map(|(name, strength)| format!("{name}:{strength:.2}"))
+                .collect();
+            let focus = state
+                .attention
+                .focus_topic
+                .as_deref()
+                .filter(|name| valid_semantic_topic(name))
+                .unwrap_or("none");
+            format!(
+                "{base_rules}\n{}\nAdopted state: valence={:.2}; arousal={:.2}; focus={focus}; focus_salience={focus_salience:.2}; goal_review_due={goal_due}; tracked_topics={}.\nFor exact echo requests the JSON reply field must contain only the requested text. Attention is a hint for continuity, not a reason to ignore a new subject.",
+                aelia_core::prompt_registry::SOCIAL_DIALOGUE.rules,
+                state.affect.valence,
+                state.affect.arousal,
+                topics.join(", ")
+            )
+        } else {
+            base_rules.to_owned()
+        };
+        let builder = ContextBuilder::new(&rules, &identity_text, identity.revision);
         self.expire_working(now);
         let working: Vec<_> = self
             .working
@@ -2021,7 +2538,11 @@ impl<E: EnginePort> Controller<E> {
                 )?;
                 return Err(CommitError::Busy.into());
             }
-            self.pending_engine = Some((request, outcome.clone()));
+            let affect_input = (!decision_backed
+                && self.config.semantic_dialogue
+                && text.len() <= crate::affect::MAX_OBSERVATION_BYTES)
+                .then(|| text.to_owned());
+            self.pending_engine = Some((request, outcome.clone(), affect_input));
             self.pending_local_reply = Some((attempt, chat_session, options.terminal));
             return Ok(());
         };
@@ -2035,6 +2556,23 @@ impl<E: EnginePort> Controller<E> {
         attempt: AttemptRef,
         output: Result<EngineResult, ProviderError>,
         call_latency_us: Option<u64>,
+        finished: u64,
+        outcome: &mut IngestOutcome,
+    ) -> Result<(), ControllerError> {
+        self.finish_cognition_with_affect(
+            attempt,
+            output,
+            (call_latency_us, None),
+            finished,
+            outcome,
+        )
+    }
+
+    pub(crate) fn finish_cognition_with_affect(
+        &mut self,
+        attempt: AttemptRef,
+        output: Result<EngineResult, ProviderError>,
+        (call_latency_us, affect): (Option<u64>, Option<aelia_domain::AffectSignal>),
         finished: u64,
         outcome: &mut IngestOutcome,
     ) -> Result<(), ControllerError> {
@@ -2066,6 +2604,7 @@ impl<E: EnginePort> Controller<E> {
         use EngineAttemptDiagnostic as Diagnostic;
         let mut diagnostic = None;
         let mut failure_code = None;
+        let mut pending_attention = None;
         let (result, status, text, usage) = match output {
             Ok(EngineResult::Completed {
                 attempt: current,
@@ -2073,7 +2612,100 @@ impl<E: EnginePort> Controller<E> {
                 usage_tokens,
                 ..
             }) if current == attempt && text.len() <= self.config.context_bytes => {
-                let text = (!text.trim().is_empty()).then_some(text);
+                let text = if self.config.semantic_dialogue
+                    && !outcome
+                        .decision
+                        .context_ref
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("cds-context:"))
+                {
+                    let proposal = social_proposal(&text).and_then(|(meaning, reply, topic)| {
+                        self.executive
+                            .resolve_social(&outcome.decision, meaning)
+                            .map(|decision| (decision, reply, topic))
+                    });
+                    let Some((decision, reply, topic)) = proposal else {
+                        self.settle_cognition(
+                            outcome,
+                            attempt,
+                            (
+                                AttemptResult::Failed,
+                                Some(Diagnostic::InvalidSocialProposal),
+                            ),
+                            finished,
+                            usage_tokens,
+                            call_latency_us,
+                        )?;
+                        outcome.status = Failed;
+                        outcome.engine_error = Some("Reasoning returned an invalid social proposal; no reply was delivered.".into());
+                        return Ok(());
+                    };
+                    let attention = if (topic.is_some() || affect.is_some())
+                        && decision.outcome != DecisionOutcome::Decline
+                        && let Some(task) = self.store.task(attempt.task_id)?
+                        && task.state == TaskState::Running
+                        && task.attempt == attempt.attempt_id
+                        && task.fence == attempt.fence
+                        && finished < task.deadline
+                    {
+                        let current = self.store.current_state()?;
+                        let topic = topic
+                            .as_ref()
+                            .map(|topic| (topic.label.as_str(), topic.priority));
+                        affect
+                            .and_then(|signal| {
+                                self.dynamics.apply_semantic_affect(
+                                    &current,
+                                    topic,
+                                    signal,
+                                    decision.decision_id.clone(),
+                                    finished,
+                                )
+                            })
+                            .or_else(|| {
+                                topic.and_then(|(label, priority)| {
+                                    self.dynamics.attend_to_topic(
+                                        &current,
+                                        label,
+                                        priority,
+                                        decision.decision_id.clone(),
+                                        finished,
+                                    )
+                                })
+                            })
+                            .map(|mut proposal| {
+                                proposal.expires_at = Some(task.deadline);
+                                proposal
+                            })
+                    } else {
+                        None
+                    };
+                    if reply.is_none() {
+                        let record = self.store.settle_social_silence(
+                            attempt,
+                            finished,
+                            usage_tokens,
+                            &decision,
+                            attention.as_ref().map(|p| (p, &self.config.cognition)),
+                        )?;
+                        outcome.state_revision = self.store.current_state()?.revision;
+                        self.last_decision = Some(record.decision.clone());
+                        outcome.sequence = record.sequence;
+                        outcome.decision = record.decision;
+                        outcome.status = EngineNoOutput;
+                        outcome.engine_attempt = Some(SettledEngineAttempt {
+                            attempt_id: attempt.attempt_id,
+                            fence: attempt.fence,
+                            usage_tokens,
+                            call_latency_us,
+                        });
+                        return Ok(());
+                    }
+                    pending_attention = attention;
+                    reply
+                } else {
+                    (!text.trim().is_empty()).then_some(text)
+                };
                 let status = if text.is_some() {
                     EngineReply
                 } else {
@@ -2147,6 +2779,9 @@ impl<E: EnginePort> Controller<E> {
                     return Err(error);
                 }
             };
+            if let Some(proposal) = pending_attention {
+                self.pending_attention = Some((intent.delivery_id, terminal, proposal));
+            }
             outcome.presentation = Some(intent);
             outcome.engine_attempt = Some(SettledEngineAttempt {
                 attempt_id: attempt.attempt_id,
@@ -2220,6 +2855,10 @@ impl<E: EnginePort> Controller<E> {
     }
 
     pub fn tick(&mut self, now_ms: u64) -> TickOutcome {
+        self.tick_with_decision_pending(now_ms, false)
+    }
+
+    pub(crate) fn tick_with_decision_pending(&mut self, now_ms: u64, pending: bool) -> TickOutcome {
         self.last_tick_turn = None;
         if !self.admits_observation() && self.lifecycle.state() != LifecycleState::Paused {
             return TickOutcome::Degraded;
@@ -2246,13 +2885,31 @@ impl<E: EnginePort> Controller<E> {
             .store
             .maintain_storage()
             .map_err(ControllerError::from)
-            .and_then(|_| self.tick_inner(now_ms));
+            .and_then(|_| {
+                if pending {
+                    self.expire_working(now_ms);
+                    Ok(TickOutcome::Idle)
+                } else {
+                    self.tick_inner(now_ms)
+                }
+            });
         self.note_failure(&result);
         result.unwrap_or(TickOutcome::Degraded)
     }
 
+    fn semantic_dispatch_pending(&self, now: u64) -> bool {
+        self.pending_attention
+            .as_ref()
+            .is_some_and(|(_, _, proposal)| {
+                proposal.expires_at.is_some_and(|deadline| now < deadline)
+            })
+    }
+
     fn tick_inner(&mut self, now_ms: u64) -> Result<TickOutcome, ControllerError> {
-        if self.engine_busy || self.pending_engine.is_some() {
+        if self.engine_busy
+            || self.pending_engine.is_some()
+            || self.semantic_dispatch_pending(now_ms)
+        {
             return Ok(TickOutcome::Idle);
         }
         let current = self.store.current_state()?;
@@ -2311,6 +2968,13 @@ impl<E: EnginePort> Controller<E> {
                 memory_query: memory_query.as_deref(),
                 chat_session,
                 terminal,
+                decision: pending
+                    .decision
+                    .context_ref
+                    .as_deref()
+                    .filter(|context| context.starts_with("cds-context:"))
+                    .map(|_| Err(aelia_domain::InferenceFailureKind::Cancelled)),
+                disclosure: None,
             };
             let started = std::time::Instant::now();
             let outcome = self.evaluate_turn(turn, || {
@@ -2321,7 +2985,7 @@ impl<E: EnginePort> Controller<E> {
             } else {
                 TickOutcome::Deferred
             };
-            self.last_tick_turn = Some((outcome, matches!(authority, InputAuthority::Local)));
+            self.last_tick_turn = Some((outcome, terminal));
             return Ok(disposition);
         }
         let governor = aelia_core::resource_governor::ResourceGovernor::default();
@@ -2573,11 +3237,11 @@ where
             Ok(budget) => budget,
             Err(error) => return error,
         };
-        match self.controller.recall_attempt_memory(
+        match self.controller.select_attempt_memory(
             &request,
             &mut self.memory,
             &self.binding,
-            budget,
+            (budget, self.budget.published()),
             remaining,
             &self.clock,
         ) {
@@ -2698,6 +3362,20 @@ fn social_context(entity: &EntityId, event: &MessageEvent) -> Result<SocialConte
     })
 }
 
+fn local_social_audience(
+    metadata: Option<&crate::cognitive_decision::DecisionTurnMetadata>,
+    speaker: Option<&str>,
+) -> Audience {
+    use crate::cognitive_decision::LocalAudience;
+    match metadata.map_or(LocalAudience::Group, |meta| meta.topology.audience) {
+        LocalAudience::Direct => speaker
+            .map(|id| Audience::Participant(ActorId::new(id)))
+            .unwrap_or(Audience::Unknown),
+        LocalAudience::Group => Audience::Group,
+        LocalAudience::Unknown => Audience::Unknown,
+    }
+}
+
 fn hold(
     decision: &mut ParticipationDecision,
     outcome: DecisionOutcome,
@@ -2713,10 +3391,376 @@ fn hold(
     decision.revisit_at = None;
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticTopic {
+    label: String,
+    priority: TopicPriority,
+}
+
+pub(crate) fn affect_eligible(text: &str) -> bool {
+    text.len() <= 24 * 1024
+        && social_proposal(text).is_some_and(|(meaning, _, _)| {
+            matches!(
+                meaning,
+                SocialMeaning::Conversation | SocialMeaning::Observation
+            )
+        })
+}
+
+fn social_proposal(text: &str) -> Option<(SocialMeaning, Option<String>, Option<SemanticTopic>)> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proposal {
+        meaning: SocialMeaning,
+        reply: serde_json::Value,
+        topic: Option<SemanticTopic>,
+    }
+    let text = text.trim();
+    let text = text
+        .strip_prefix("```json")
+        .and_then(|body| body.strip_suffix("```"))
+        .map_or(text, str::trim);
+    let Proposal {
+        meaning,
+        reply,
+        topic,
+    } = serde_json::from_str(text).ok()?;
+    let topic = topic.filter(|topic| valid_semantic_topic(&topic.label));
+    match (meaning, reply) {
+        (SocialMeaning::Observation | SocialMeaning::Boundary, serde_json::Value::Null) => {
+            Some((meaning, None, topic))
+        }
+        (
+            SocialMeaning::Greeting | SocialMeaning::Conversation | SocialMeaning::Request,
+            serde_json::Value::String(reply),
+        ) if !reply.trim().is_empty() && reply.len() <= LocalPresentationDraft::MAX_TEXT_BYTES => {
+            Some((meaning, Some(reply), topic))
+        }
+        _ => None,
+    }
+}
+
 fn changed(current: &CognitiveState, proposal: &StateProposal) -> bool {
     proposal.after.attention != current.attention
         || proposal.after.affect != current.affect
         || proposal.after.scheduler != current.scheduler
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use aelia_core::cognitive_decision::Assessment;
+    use aelia_domain::{AffectActivation, AffectSignal, AffectValence};
+
+    fn local_turn(speaker: &str, id: &str, text: &str) -> LocalSubmission {
+        LocalSubmission {
+            speaker: speaker.into(),
+            addressed: Some("synthetic-entity".into()),
+            text: text.into(),
+            request_id: id.into(),
+        }
+    }
+
+    fn boot_for_decision() -> Controller<DisabledEngine> {
+        let entity = EntityId::new("synthetic-entity");
+        let mut config = ControllerConfig::new(entity.clone(), 1000);
+        config.decision_public_topics = vec!["public-gardening".into()];
+        Controller::boot_at(
+            config,
+            SqliteStore::in_memory(&entity).unwrap(),
+            DisabledEngine,
+            0,
+        )
+        .unwrap()
+    }
+
+    fn observe() -> Assessment {
+        Assessment {
+            participation: DecisionOutcome::Observe,
+            explicit_silence: true,
+            addressing: "none".into(),
+            relevance: 2.0,
+            deep_reasoning: false,
+            retrieval: false,
+            significance: 2.0,
+            affect: None,
+            topic: None,
+            evidence: vec!["cds-request:synthetic".into()],
+        }
+    }
+
+    #[test]
+    fn projection_reuses_eligible_group_input_without_crossing_disclosure_or_session() {
+        let mut controller = boot_for_decision();
+        use crate::cognitive_decision::{DecisionTurnMetadata, LocalAudience, LocalTopology};
+        let group = DecisionTurnMetadata {
+            topology: LocalTopology {
+                audience: LocalAudience::Group,
+                reply_to: None,
+            },
+            line: None,
+        };
+        for (speaker, id, text, session, result) in [
+            (
+                "one",
+                "private",
+                "private-marker",
+                1,
+                Err(aelia_domain::InferenceFailureKind::DisclosureNotAllowed),
+            ),
+            ("two", "foreign", "foreign-speaker-marker", 1, Ok(observe())),
+            (
+                "one",
+                "previous",
+                "previous-session-marker",
+                2,
+                Ok(observe()),
+            ),
+            (
+                "one",
+                "eligible",
+                "eligible-same-speaker-input",
+                1,
+                Ok(observe()),
+            ),
+        ] {
+            controller
+                .defer_cognition(
+                    &local_turn(speaker, id, text),
+                    Some(session),
+                    None,
+                    1,
+                    Some(result),
+                    (id != "private").then_some(&group),
+                )
+                .unwrap();
+        }
+        controller.remember_working_reply(1, 1, 100, &ActorId::new("one"), "derived-reply-marker");
+        let projected = controller
+            .prepare_decision(
+                &local_turn("one", "new", "Synthetic observation"),
+                Some(1),
+                2,
+                &group,
+            )
+            .unwrap()
+            .unwrap();
+        let observations: Vec<_> = projected
+            .history
+            .iter()
+            .map(|item| item.observation.as_str())
+            .collect();
+        assert_eq!(
+            observations,
+            ["foreign-speaker-marker", "eligible-same-speaker-input"]
+        );
+        assert_ne!(projected.history[0].speaker, projected.history[1].speaker);
+        assert!(projected.connected_history);
+        assert!(!projected.request.state["attribution"].contains("synthetic-entity"));
+        assert_eq!(projected.topics, vec!["public-gardening"]);
+        assert!(
+            controller
+                .prepare_decision(
+                    &local_turn("one", "eligible", "Any text"),
+                    Some(1),
+                    2,
+                    &group
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            controller
+                .prepare_decision(
+                    &local_turn("synthetic-entity", "own", "Own output"),
+                    Some(1),
+                    2,
+                    &group,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_reply_reference_requires_same_session_and_dyad() {
+        use crate::cognitive_decision::{DecisionTurnMetadata, LocalAudience, LocalTopology};
+        let mut controller = boot_for_decision();
+        let metadata = |line, audience, reply_to| DecisionTurnMetadata {
+            topology: LocalTopology { audience, reply_to },
+            line: Some(line),
+        };
+        for (line, speaker, recipient, session, audience) in [
+            (1, "one", "synthetic-entity", 1, LocalAudience::Direct),
+            (2, "two", "synthetic-entity", 1, LocalAudience::Direct),
+            (3, "one", "two", 1, LocalAudience::Direct),
+            (4, "one", "synthetic-entity", 2, LocalAudience::Direct),
+            (5, "one", "synthetic-entity", 1, LocalAudience::Group),
+        ] {
+            let mut input = local_turn(speaker, &format!("prior-{line}"), &"text ".repeat(900));
+            input.addressed = Some(recipient.into());
+            controller
+                .defer_cognition(
+                    &input,
+                    Some(session),
+                    None,
+                    line,
+                    Some(Ok(observe())),
+                    Some(&metadata(line, audience, None)),
+                )
+                .unwrap();
+        }
+        let input = local_turn("one", "next", "Continue the earlier direct conversation.");
+        let projection = controller
+            .prepare_decision(
+                &input,
+                Some(1),
+                6,
+                &metadata(6, LocalAudience::Direct, Some(1)),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(projection.connected_history);
+        assert_eq!(projection.history.len(), 1);
+        assert_eq!(projection.history[0].turn, 1);
+        assert_eq!(projection.history[0].importance, 4);
+        assert_eq!(projection.history[0].observation.len(), 4500);
+        for denied in 2..=5 {
+            assert!(matches!(
+                controller.prepare_decision(
+                    &input,
+                    Some(1),
+                    6,
+                    &metadata(6, LocalAudience::Direct, Some(denied))
+                ),
+                Err(ControllerError::InvalidInput)
+            ));
+        }
+        let unknown = controller
+            .prepare_decision(
+                &input,
+                Some(1),
+                6,
+                &metadata(6, LocalAudience::Unknown, None),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(unknown.history.is_empty());
+        assert!(!unknown.connected_history);
+    }
+
+    #[test]
+    fn attested_deferral_closes_once_with_fresh_semantic_decision() {
+        use crate::cognitive_decision::{DecisionTurnMetadata, LocalAudience, LocalTopology};
+        let mut controller = boot_for_decision();
+        controller.config.deadline_ms = 5000;
+        let terminal = LocalTerminal(1);
+        let metadata = DecisionTurnMetadata {
+            line: Some(1),
+            topology: LocalTopology {
+                audience: LocalAudience::Direct,
+                reply_to: None,
+            },
+        };
+        let mut first = observe();
+        first.participation = DecisionOutcome::Defer;
+        first.addressing = "entity".into();
+        let deferred = controller
+            .defer_cognition(
+                &local_turn("one", "deferred", "Can you check the tray when ready?"),
+                Some(1),
+                Some(terminal),
+                1,
+                Some(Ok(first)),
+                Some(&metadata),
+            )
+            .unwrap();
+        assert_eq!(deferred.decision.outcome, DecisionOutcome::Defer);
+        assert!(controller.prepare_reassessment(1000).unwrap().is_none());
+        let (entry, work) = controller.prepare_reassessment(1001).unwrap().unwrap();
+        assert_eq!(entry.terminal, Some(terminal));
+        assert_eq!(entry.expires_at, 5001);
+        assert!(work.history.is_empty());
+        assert!(work.request.state.contains_key("reassessment"));
+        let mut next = observe();
+        next.participation = DecisionOutcome::Respond;
+        next.addressing = "entity".into();
+        let resumed = controller
+            .finish_reassessment(&entry, 1002, Ok(next))
+            .unwrap();
+        assert_eq!(resumed.decision.outcome, DecisionOutcome::Respond);
+        assert!(
+            resumed
+                .decision
+                .trigger_refs
+                .contains(&deferred.decision.decision_id)
+        );
+        assert!(resumed.task_id.is_none());
+        assert!(controller.prepare_reassessment(1003).unwrap().is_none());
+        assert!(
+            controller
+                .finish_reassessment(&entry, 1003, Ok(observe()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn silent_adoption_is_canonical_and_semantic_defer_never_falls_back() {
+        let mut controller = boot_for_decision();
+        let mut assessment = observe();
+        assessment.affect = Some(AffectSignal {
+            valence: AffectValence::Positive,
+            activation: AffectActivation::Neutral,
+            strength_percent: 100,
+        });
+        assessment.topic = Some(("public-gardening".into(), TopicPriority::Substantive));
+        let observed = controller
+            .defer_cognition(
+                &local_turn("one", "observed", "An achievement"),
+                Some(1),
+                None,
+                1,
+                Some(Ok(assessment)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(observed.decision.reason, DecisionReason::ExplicitSilence);
+        assert!(observed.task_id.is_none());
+        assert!(observed.local_output.is_none());
+        let adopted = controller.current_state().unwrap();
+        assert_eq!(adopted.revision, observed.state_revision);
+        assert_eq!(adopted.affect.valence, 0.08);
+        assert!(adopted.attention.salience_of("public-gardening") > 0.0);
+        let mut assessment = observe();
+        assessment.participation = DecisionOutcome::Defer;
+        assessment.explicit_silence = false;
+        let deferred = controller
+            .defer_cognition(
+                &local_turn("one", "deferred", "A request"),
+                Some(1),
+                None,
+                2,
+                Some(Ok(assessment)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(deferred.decision.reason, DecisionReason::SemanticDefer);
+        assert_eq!(controller.tick(1002), TickOutcome::Deferred);
+        assert!(controller.store().next_defer().unwrap().is_none());
+        let settled = controller.store().last_participation().unwrap().unwrap();
+        assert_eq!(
+            settled.decision.reason,
+            DecisionReason::SemanticReassessmentUnavailable
+        );
+        assert!(
+            controller
+                .store()
+                .task_record_for_decision(&settled.decision.decision_id)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 fn turn_outcome(record: ParticipationRecord, task_id: Option<TaskId>) -> IngestOutcome {

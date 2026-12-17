@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn run_script(state: &Path, script: &[u8]) -> Vec<Value> {
+    let service = support::TestService::start(state, None);
     let dir = support::private_temp();
     let path = dir.path().join("input.jsonl");
     std::fs::write(&path, script).unwrap();
@@ -36,6 +37,7 @@ fn run_script(state: &Path, script: &[u8]) -> Vec<Value> {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    service.stop();
     String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -45,8 +47,8 @@ fn run_script(state: &Path, script: &[u8]) -> Vec<Value> {
 
 #[test]
 fn chat_jsonl_preserves_speaker_attribution_and_silence_across_restarts() {
-    use DecisionOutcome::{Decline, Observe, Respond};
-    use DecisionReason::{LocalGreeting, NotAddressed, OutsideInterests, OwnOutput};
+    use DecisionOutcome::{Observe, Respond};
+    use DecisionReason::{AddressedRequest, LocalGreeting, NotAddressed, OwnOutput};
 
     let dir = support::private_temp();
     let state = dir.path().join("state");
@@ -64,7 +66,7 @@ fn chat_jsonl_preserves_speaker_attribution_and_silence_across_restarts() {
             [
                 (Observe, NotAddressed, None, None),
                 (Respond, LocalGreeting, Some("kim"), Some("Hello.")),
-                (Decline, OutsideInterests, None, None),
+                (Respond, AddressedRequest, Some("eva"), None),
             ],
         ),
         (
@@ -101,16 +103,23 @@ fn chat_jsonl_preserves_speaker_attribution_and_silence_across_restarts() {
             assert_eq!(result["output"], json!(output));
             assert_eq!(
                 result["status"],
-                if output.is_some() {
-                    "local_reply"
-                } else {
-                    "decision_only"
+                match (output, reason) {
+                    (Some(_), _) => "local_reply",
+                    (None, AddressedRequest) => "degraded",
+                    _ => "decision_only",
                 }
             );
             assert!(result["result_latency_us"].is_u64());
             assert_eq!(result.get("engine_attempt"), Some(&Value::Null));
             assert!(result["task_id"].is_null());
-            assert!(result["engine_error"].is_null());
+            if reason == AddressedRequest {
+                assert_eq!(
+                    result["engine_error"],
+                    "Reasoning is unavailable: no verified engine is active."
+                );
+            } else {
+                assert!(result["engine_error"].is_null());
+            }
             let decision = result["decision"].clone();
             let record = store
                 .participation(decision["decision_id"].as_str().unwrap())

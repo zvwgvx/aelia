@@ -42,38 +42,58 @@ mod unix {
     }
 
     pub struct Endpoint {
-        path: PathBuf,
-        identity: (u64, u64),
+        _socket: PrivateSocket,
         worker: Option<thread::JoinHandle<()>>,
         stop: Arc<AtomicBool>,
     }
 
-    impl Endpoint {
-        pub fn start(state_dir: &Path, control: GatewayControl, serve: bool) -> io::Result<Self> {
-            let path = socket_path(state_dir)?;
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
-                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+    pub struct PrivateSocket {
+        path: PathBuf,
+        identity: (u64, u64),
+    }
+
+    pub fn bind_private(state_dir: &Path, name: &str) -> io::Result<(PrivateSocket, UnixListener)> {
+        let path = socket_path(state_dir, name)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() && meta.permissions().mode() & 0o077 == 0 => {
+                match UnixStream::connect(&path) {
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        fs::remove_file(&path)?
+                    }
+                    Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+                    Err(error) => return Err(error),
+                }
             }
-            let socket = UnixListener::bind(&path)?;
-            let meta = fs::symlink_metadata(&path)?;
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let socket = PrivateSocket {
+            path,
+            identity: (meta.dev(), meta.ino()),
+        };
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok((socket, listener))
+    }
+
+    impl Endpoint {
+        pub fn start(state_dir: &Path, control: GatewayControl) -> io::Result<Self> {
+            let (socket, listener) = bind_private(state_dir, "control.sock")?;
             let mut endpoint = Self {
-                path,
-                identity: (meta.dev(), meta.ino()),
+                _socket: socket,
                 worker: None,
                 stop: Arc::new(AtomicBool::new(false)),
             };
-            fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o600))?;
-            socket.set_nonblocking(true)?;
             let exit = Arc::clone(&endpoint.stop);
             endpoint.worker = Some(
                 thread::Builder::new()
                     .name("aelia-local-control".into())
                     .spawn(move || {
                         while !exit.load(Ordering::Acquire) {
-                            let (mut stream, _) = match socket.accept() {
+                            let (mut stream, _) = match listener.accept() {
                                 Ok(accepted) => accepted,
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                                     thread::sleep(Duration::from_millis(12));
@@ -81,7 +101,7 @@ mod unix {
                                 }
                                 Err(_) => break,
                             };
-                            let _ = respond(&mut stream, &control, serve);
+                            let _ = respond(&mut stream, &control);
                         }
                     })?,
             );
@@ -95,6 +115,11 @@ mod unix {
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
+        }
+    }
+
+    impl Drop for PrivateSocket {
+        fn drop(&mut self) {
             if fs::symlink_metadata(&self.path).is_ok_and(|meta| {
                 meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.identity
             }) {
@@ -103,15 +128,31 @@ mod unix {
         }
     }
 
-    fn socket_path(state_dir: &Path) -> io::Result<PathBuf> {
+    pub fn socket_path(state_dir: &Path, name: &str) -> io::Result<PathBuf> {
         let directory = fs::symlink_metadata(state_dir)?;
-        if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+        if !directory.is_dir()
+            || directory.permissions().mode() & 0o077 != 0
+            || directory.uid() != rustix::process::geteuid().as_raw()
+        {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(fs::canonicalize(state_dir)?.join("control.sock"))
+        Ok(fs::canonicalize(state_dir)?.join(name))
     }
 
-    fn respond(stream: &mut UnixStream, control: &GatewayControl, serve: bool) -> io::Result<()> {
+    pub fn connect_private(state_dir: &Path, name: &str) -> io::Result<UnixStream> {
+        let path = socket_path(state_dir, name)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let directory = fs::metadata(state_dir)?;
+        if !meta.file_type().is_socket()
+            || meta.permissions().mode() & 0o077 != 0
+            || meta.uid() != directory.uid()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        UnixStream::connect(path)
+    }
+
+    fn respond(stream: &mut UnixStream, control: &GatewayControl) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
         stream.set_write_timeout(Some(Duration::from_millis(200)))?;
         let mut command = [0u8; 1];
@@ -164,7 +205,7 @@ mod unix {
                     None => "refused\n",
                 }
             }
-            operation if serve => {
+            operation => {
                 let succeeded = match operation {
                     b'P' => control
                         .pause()
@@ -181,13 +222,13 @@ mod unix {
                 };
                 if succeeded { "ok\n" } else { "refused\n" }
             }
-            _ => "refused\n",
         };
         stream.write_all(response.as_bytes())
     }
 
     fn status_json(status: RuntimeStatus) -> String {
         serde_json::json!({
+            "pid": std::process::id(),
             "lifecycle": status.lifecycle.as_str(),
             "local_admission": status.local_admission,
             "reasoning_admission": status.reasoning_admission,
@@ -246,12 +287,7 @@ mod unix {
     }
 
     pub fn request(state_dir: &Path, operation: Operation<'_>) -> io::Result<Option<String>> {
-        let path = socket_path(state_dir)?;
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_socket() || meta.permissions().mode() & 0o077 != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut stream = UnixStream::connect(path)?;
+        let mut stream = connect_private(state_dir, "control.sock")?;
         stream.set_read_timeout(Some(Duration::from_secs(1)))?;
         stream.set_write_timeout(Some(Duration::from_millis(200)))?;
         let command = match operation {
@@ -318,4 +354,6 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{Endpoint, Operation, parse_task_id, request};
+pub use unix::{
+    Endpoint, Operation, PrivateSocket, bind_private, connect_private, parse_task_id, request,
+};

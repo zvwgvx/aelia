@@ -6,7 +6,7 @@ use aelia_infra::storage::{GoalSpec, SqliteStore};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
-fn chat_and_serve_refuse_the_same_unverified_provider_configuration() {
+fn serve_validates_provider_configuration_but_chat_only_connects() {
     for (provider, expected) in [
         (
             "[engine.routes.\"agent.primary\"]\nenabled=true\napi_key_ref='env:TEST_ENGINE_KEY'\n",
@@ -32,70 +32,194 @@ fn chat_and_serve_refuse_the_same_unverified_provider_configuration() {
                 .output()
                 .unwrap();
             assert!(!output.status.success(), "{cli} accepted {provider}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+            let expected = if cli == "serve" {
+                expected
+            } else {
+                "Cannot connect to AELIA Service"
+            };
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{output:?}"
+            );
             assert!(!state.exists(), "unverified boot opened state");
         }
     }
 }
 
 #[test]
-fn chat_keeps_running_the_coordinator_with_idle_stdin() {
+fn chat_disconnect_keeps_same_service_and_idle_scheduler() {
     use std::io::Write;
+    use std::process::Stdio;
     let dir = support::private_temp();
     let state = dir.path().join("state");
     let entity = EntityId::new("aelia");
-    let mut store = SqliteStore::open(&state, &entity).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    store
-        .propose_goal(
-            "chat-expired",
-            GoalSpec {
-                initiator: "owner".into(),
-                priority: 10,
-                deadline_ms: Some(now),
-                criterion_sequence: None,
-                review_budget: 1,
-            },
-            now - 1,
-        )
-        .unwrap();
-    let sequence = store.head().unwrap().sequence;
-    drop(store);
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
+    let service = support::TestService::start(&state, None);
+    let pid = service.id();
+    let run_chat = |input: &[u8], reply: &[u8], diagnostic: &[u8]| {
+        let mut child = service
+            .command("chat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_ne!(child.id(), pid);
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, reply);
+        assert_eq!(output.stderr, diagnostic);
+    };
+    let status = || {
+        let output = service.command("status").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let before = status();
+    assert_eq!(before["pid"], pid);
+    run_chat(
+        b"gardening\nquit\n",
+        b"",
+        b"AELIA diagnostic: Reasoning is unavailable: no verified engine is active.\n",
+    );
+    let second_writer = service.command("serve").output().unwrap();
+    assert!(!second_writer.status.success(), "{second_writer:?}");
+    assert!(matches!(
+        SqliteStore::open(&state, &entity),
+        Err(aelia_domain::CommitError::WriterAlreadyOpen)
+    ));
+    let proposed = std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
-        .arg("chat")
+        .args(["control", "review-goal"])
         .arg(&state)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
+        .arg("idle-without-chat")
+        .output()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let advanced = loop {
-        if SqliteStore::inspect_existing(&state).is_ok_and(|(_, head)| head.sequence > sequence) {
-            break true;
+    assert!(proposed.status.success(), "{proposed:?}");
+    let until = Instant::now() + Duration::from_secs(4);
+    let idle = loop {
+        let metrics = status();
+        if metrics["last_decision"]["reason"] == "PendingGoals" {
+            break metrics;
         }
-        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
-            break false;
-        }
+        assert!(
+            Instant::now() < until,
+            "service did not review goal without any Chat client"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "exit");
-    }
-    assert!(child.wait().unwrap().success());
-    assert!(advanced, "chat did not tick until it saw input");
     assert_eq!(
-        SqliteStore::open(&state, &entity)
-            .unwrap()
-            .goal("chat-expired")
-            .unwrap()
-            .unwrap()
-            .state,
-        GoalState::Failed
+        idle["canonical"]["identity_revision"],
+        before["canonical"]["identity_revision"]
     );
+    assert_eq!(idle["pid"], pid);
+    assert!(idle["canonical"]["sequence"].as_u64() > before["canonical"]["sequence"].as_u64());
+    run_chat(b"hello\nquit\n", b"Hello.\n", b"");
+    let after = status();
+    assert_eq!(after["pid"], pid);
+    assert_eq!(after["local_accepted"], 2);
+    service.stop();
+    let restarted = support::TestService::start(&state, None);
+    assert_ne!(restarted.id(), pid);
+    let metrics: serde_json::Value =
+        serde_json::from_slice(&restarted.command("status").output().unwrap().stdout).unwrap();
+    assert_eq!(
+        metrics["canonical"]["identity_revision"],
+        idle["canonical"]["identity_revision"]
+    );
+    assert!(metrics["canonical"]["sequence"].as_u64() > idle["canonical"]["sequence"].as_u64());
+    restarted.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_requires_stdout_ack_and_routes_deferred_output_to_the_origin_session() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = support::private_temp();
+    let state = dir.path().join("state");
+    let config = dir.path().join("runtime.toml");
+    std::fs::write(&config, "[participation]\nquiet_window_ms=1500\n").unwrap();
+    let service = support::TestService::start(&state, Some(&config));
+    let send = |wire: &mut BufReader<UnixStream>, frame: Value| {
+        writeln!(wire.get_mut(), "{frame}").unwrap();
+    };
+    let read = |wire: &mut BufReader<UnixStream>| {
+        let mut text = String::new();
+        wire.read_line(&mut text).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let open = || {
+        let stream = UnixStream::connect(state.join("chat.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut wire = BufReader::new(stream);
+        send(&mut wire, json!({"kind":"open", "mode":"jsonl"}));
+        assert_eq!(read(&mut wire)["kind"], "ready");
+        wire
+    };
+    let mut origin = open();
+    let mut unrelated = open();
+    send(
+        &mut origin,
+        json!({"kind":"text", "line":1, "text":"please help with rust"}),
+    );
+    let deferred = read(&mut origin);
+    let display: Value = serde_json::from_str(deferred["display"].as_str().unwrap()).unwrap();
+    assert_eq!(display["decision"]["reason"], "QuietWindow");
+    let revisited = read(&mut origin);
+    assert!(revisited["line"].is_null());
+    let display: Value = serde_json::from_str(revisited["display"].as_str().unwrap()).unwrap();
+    assert_eq!(display["status"], "degraded");
+    assert_eq!(display["decision"]["recipient"], "cli-user");
+    unrelated
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let mut buffer = String::new();
+    let error = unrelated.read_line(&mut buffer).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+    assert!(buffer.is_empty());
+
+    send(
+        &mut origin,
+        json!({"kind":"text", "line":2, "text":"hello"}),
+    );
+    let displayed = read(&mut origin);
+    let delivery = displayed["delivery"].as_i64().unwrap();
+    drop(origin);
+    let until = Instant::now() + Duration::from_secs(3);
+    let db = rusqlite::Connection::open_with_flags(
+        state.join("canonical.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    loop {
+        let observed: (String, Option<i64>) = db
+            .query_row(
+                "SELECT state,receipt_sequence FROM local_presentations WHERE delivery_id=?",
+                [delivery],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if observed.0 == "uncertain" {
+            assert!(observed.1.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "delivery settled without a client ack: {observed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(unrelated);
+    service.stop();
 }
 
 #[cfg(unix)]
@@ -128,6 +252,7 @@ fn chat_uses_private_status_and_task_cancellation_with_idle_stdin() {
     };
     drop(store);
 
+    let service = support::TestService::start(&state, None);
     let socket = state.join("control.sock");
     let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
@@ -161,11 +286,10 @@ fn chat_uses_private_status_and_task_cancellation_with_idle_stdin() {
     };
     let operations = socket_mode.map(|_| {
         let status = run("status", None);
-        let stop = run("stop", None);
         let bogus = run("cancel", Some("0"));
         let unknown = run("cancel", Some("9223372036854775807"));
         let cancelled = run("cancel", Some(&task.0.to_string()));
-        (status, stop, bogus, unknown, cancelled)
+        (status, bogus, unknown, cancelled)
     });
     if let Some(mut stdin) = child.stdin.take() {
         let _ = writeln!(stdin, "exit");
@@ -182,20 +306,21 @@ fn chat_uses_private_status_and_task_cancellation_with_idle_stdin() {
         }
         std::thread::sleep(Duration::from_millis(4));
     };
-    let (status, stop, bogus, unknown, cancelled) =
-        operations.expect("Chat did not bind a private control socket");
+    let (status, bogus, unknown, cancelled) =
+        operations.expect("Service did not bind a private control socket");
     assert!(exited);
-    assert!(!socket.exists());
+    assert!(socket.exists());
     assert!(status.status.success(), "{status:?}");
     assert!(!String::from_utf8_lossy(&status.stdout).contains("private-pending-work"));
     let metrics: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(metrics["local_admission"], true);
     assert_eq!(metrics["engine_active_task"], serde_json::Value::Null);
-    assert!(!stop.status.success());
     assert!(!bogus.status.success());
     assert!(!unknown.status.success());
     assert!(cancelled.status.success(), "{cancelled:?}");
     assert_eq!(cancelled.stdout, b"cancelled\n");
+    service.stop();
+    assert!(!socket.exists());
     assert_eq!(
         SqliteStore::open(&state, &entity)
             .unwrap()
@@ -221,6 +346,7 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
     let store = SqliteStore::open(&state, &entity).unwrap();
     let before = store.head().unwrap();
     drop(store);
+    let service = support::TestService::start(&state, None);
     let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
         .args(["chat", "--jsonl"])
@@ -284,7 +410,7 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
         std::thread::sleep(Duration::from_millis(4));
     };
     let (input, invalid, proposed, duplicate, metrics) =
-        outputs.expect("Chat did not bind a private control socket");
+        outputs.expect("Service did not bind a private control socket");
     input.unwrap();
     assert!(exited);
     assert!(!invalid.status.success());
@@ -297,6 +423,7 @@ fn private_owner_proposes_one_goal_review_to_running_chat() {
     assert_eq!(metrics["goal_review_due"], false);
     assert_eq!(metrics["cognition"]["scheduler"]["depth"], 1);
     assert!(!metrics.to_string().contains("forged"));
+    service.stop();
 
     let store = SqliteStore::open(&state, &entity).unwrap();
     assert!(store.goal("forged").unwrap().is_none());
@@ -346,12 +473,9 @@ fn chat_refuses_new_durable_work_under_disk_pressure_but_settles_deadlines() {
         .unwrap();
     let head = store.head().unwrap();
     drop(store);
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
-        .env_clear()
-        .args(["chat", "--config"])
-        .arg(&config)
-        .arg("--state-dir")
-        .arg(&state)
+    let service = support::TestService::start(&state, Some(&config));
+    let mut child = service
+        .command("chat")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -372,9 +496,10 @@ fn chat_refuses_new_durable_work_under_disk_pressure_but_settles_deadlines() {
     let output = child.wait_with_output().unwrap();
     assert!(status.is_some_and(|status| status.success()), "{output:?}");
     input.unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Retryable"), "{stdout:?}");
-    assert!(!stdout.contains("Hello."));
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Retryable"), "{stderr:?}");
+    service.stop();
     let store = SqliteStore::open(&state, &entity).unwrap();
     assert!(store.last_participation().unwrap().is_none());
     assert_eq!(store.head().unwrap().state_revision, head.state_revision);

@@ -1,12 +1,13 @@
 use aelia_domain::{
     AttemptRef, CapabilitySink, EngineCancelStatus, EngineCapabilities, EngineHealth, EnginePort,
-    EngineRequest, EngineResult, ProviderError, SecretRef,
+    EngineRequest, EngineResult, ProviderError,
 };
+use aelia_infra::provider::llm_gateway::GatewayEndpoint;
 use aelia_infra::provider::session_client::{
-    DshSessionClient, DshSessionConfig, LIVE_MODEL, LIVE_OUTPUT_TOKENS, LIVE_PROVIDER,
-    LIVE_TURN_TIMEOUT_MS,
+    DshSessionClient, DshSessionConfig, LIVE_MODEL, LIVE_PROVIDER, LIVE_TURN_TIMEOUT_MS,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 pub struct LiveEngineConfig {
@@ -14,7 +15,7 @@ pub struct LiveEngineConfig {
     pub args: Vec<String>,
     pub profile_patch: PathBuf,
     pub bridge_patch: PathBuf,
-    pub secret: SecretRef,
+    pub gateway: Option<(Arc<GatewayEndpoint>, String)>,
     pub max_tokens: u32,
 }
 
@@ -36,6 +37,11 @@ impl LiveEngine {
     }
 
     fn spawn(&mut self, home: PathBuf, cwd: PathBuf) -> Result<DshSessionClient, ProviderError> {
+        let (gateway, key) = self
+            .config
+            .gateway
+            .as_ref()
+            .ok_or(ProviderError::Unavailable)?;
         let client = DshSessionClient::spawn_live(
             DshSessionConfig {
                 command: self.config.command.clone(),
@@ -50,7 +56,8 @@ impl LiveEngine {
                 request_timeout_ms: LIVE_TURN_TIMEOUT_MS,
             },
             &self.config.bridge_patch,
-            &self.config.secret,
+            gateway,
+            key,
         )?;
         self.healthy = true;
         Ok(client)
@@ -123,7 +130,7 @@ impl EnginePort for LiveEngine {
     fn health(&self) -> Result<EngineHealth, ProviderError> {
         Ok(if self.healthy {
             EngineHealth::Ready
-        } else if self.config.secret == aelia_domain::SecretRef::Unavailable
+        } else if self.config.gateway.is_none()
             || self.config.command.trim().is_empty()
             || self.config.max_tokens == 0
         {
@@ -146,46 +153,6 @@ impl CapabilitySink for NoopSink {
     ) -> aelia_domain::EngineMemoryOutcome {
         aelia_domain::EngineMemoryOutcome::Denied
     }
-}
-
-pub fn live_engine_config(
-    route: &aelia_domain::RouteConfig,
-    command: String,
-    args: Vec<String>,
-    profile_patch: PathBuf,
-    bridge_patch: PathBuf,
-) -> Result<LiveEngineConfig, String> {
-    if route.model.as_deref() != Some(LIVE_MODEL) {
-        return Err(format!(
-            "agent.primary model must be {LIVE_MODEL} for the approved live route, got {:?}",
-            route.model
-        ));
-    }
-    if route.base_url.as_deref() != Some(aelia_infra::provider::session_client::LIVE_GATEWAY) {
-        return Err(format!(
-            "agent.primary base_url must be {} for the approved live route, got {:?}",
-            aelia_infra::provider::session_client::LIVE_GATEWAY,
-            route.base_url
-        ));
-    }
-    let max_tokens = u32::try_from(route.max_output_tokens.unwrap_or(0))
-        .map_err(|_| "agent.primary max_output_tokens does not fit u32".to_owned())?;
-    if max_tokens != LIVE_OUTPUT_TOKENS {
-        return Err(format!(
-            "agent.primary max_output_tokens must be {LIVE_OUTPUT_TOKENS} for the approved live route, got {max_tokens}"
-        ));
-    }
-    if matches!(route.secret_ref, SecretRef::Unavailable) {
-        return Err("agent.primary api_key_ref must name a secret reference".into());
-    }
-    Ok(LiveEngineConfig {
-        command,
-        args,
-        profile_patch,
-        bridge_patch,
-        secret: route.secret_ref.clone(),
-        max_tokens,
-    })
 }
 
 pub fn resolve_command() -> Result<(String, Vec<String>), String> {

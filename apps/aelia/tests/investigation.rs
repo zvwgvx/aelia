@@ -390,7 +390,7 @@ fn mediated_recall_preserves_current_lineage_and_shares_attempt_budget() {
     ));
     assert!(matches!(
         sink.investigate(callback(attempt, "call-2"), limit),
-        EngineMemoryOutcome::Evidence(_)
+        EngineMemoryOutcome::Empty
     ));
     assert!(matches!(
         sink.investigate(callback(attempt, "call-3"), limit),
@@ -488,24 +488,67 @@ fn coordinator_native_recall_requires_an_admitted_local_turn_and_filters_lineage
     let dir = support::private_temp();
     let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
     let evidence = seed_memory(&mut store);
+    let removed_text = "A third observer reported no seal.";
+    let removed_seq = store
+        .commit(&CanonicalCommand::Experience {
+            key: "retracted".into(),
+            source: "fixture".into(),
+            text: removed_text.into(),
+            retention: Retention::IndexEligible,
+        })
+        .unwrap()
+        .sequence
+        .unwrap();
+    let job = store.claim_memory_job(&binding(), 2, 100).unwrap().unwrap();
+    let removed = RecalledEvidence {
+        bank_id: binding().bank,
+        text: removed_text.into(),
+        provenance: job.provenance().clone(),
+        provider_id: None,
+    };
+    store
+        .finish_memory_job(
+            job,
+            MemoryJobResult::Retain {
+                operation_ref: "retracted-operation".into(),
+                status: MemoryOperationStatus::Completed,
+            },
+            3,
+        )
+        .unwrap();
+    assert!(
+        store
+            .memory_evidence_current(&binding(), &removed.provenance)
+            .unwrap()
+    );
+    store.suppress_source(removed_seq).unwrap();
+    assert!(
+        !store
+            .memory_evidence_current(&binding(), &removed.provenance)
+            .unwrap()
+    );
     let exact = evidence[0].clone();
-    let mut stale = evidence[1].clone();
+    let contradicting = evidence[1].clone();
+    let mut stale = contradicting.clone();
     stale.provenance.deletion_generation += 1;
     let mut foreign = exact.clone();
     foreign.bank_id = "foreign".into();
     let (seen, reads) = mpsc::channel();
     let expected = exact.provenance.clone();
+    let expected_contradiction = contradicting.provenance.clone();
     let provider = ReadFixture(
         move |query: &str, budget: MemoryReadBudget, timeout: Duration| {
-            assert_eq!(query, INITIAL);
             assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(2));
             seen.send(budget).unwrap();
-            Ok(vec![
-                stale.clone(),
-                foreign.clone(),
-                exact.clone(),
-                exact.clone(),
-            ])
+            Ok(match query {
+                INITIAL => vec![stale.clone(), foreign.clone(), exact.clone(), exact.clone()],
+                COUNTER => {
+                    let mut summary = contradicting.clone();
+                    summary.text = "All witnesses agreed.".into();
+                    vec![exact.clone(), removed.clone(), stale.clone(), summary]
+                }
+                _ => panic!("unexpected recall query"),
+            })
         },
     );
     let engine = MediatedEngine(
@@ -529,18 +572,29 @@ fn coordinator_native_recall_requires_an_admitted_local_turn_and_filters_lineage
                 sink.investigate(callback(request.attempt, "call-1"), remaining),
                 EngineMemoryOutcome::Denied
             ));
+            let counter = EngineMemoryRequest {
+                query: COUNTER.into(),
+                ..callback(request.attempt, "call-2")
+            };
+            let EngineMemoryOutcome::Evidence(counter) = sink.investigate(counter, remaining)
+            else {
+                panic!("distinct current contradiction was not selected");
+            };
+            assert_eq!(counter.len(), 1);
+            assert_eq!(counter[0].provenance, expected_contradiction);
+            assert_eq!(counter[0].text, "Lei reported broken");
             assert!(matches!(
-                sink.investigate(callback(request.attempt, "call-2"), remaining),
+                sink.investigate(callback(request.attempt, "call-3"), remaining),
                 EngineMemoryOutcome::BudgetExhausted
             ));
-            Ok(engine::complete(request, "Rafa reported intact."))
+            Ok(engine::complete(request, "Rafa and Lei disagreed."))
         },
     );
     let mut gateway = PerceptionGateway::new(
         Controller::boot(ControllerConfig::new(entity.clone(), 5_000), store, engine).unwrap(),
     );
     gateway
-        .register_local_memory_reads(binding(), MemoryReadBudget::RECALL, provider)
+        .register_local_memory_reads(binding(), MemoryReadBudget::EXTENDED, provider)
         .unwrap();
     let (control, runner) = gateway.start(|| 100, |_, _| {}).unwrap();
     let observed = control
@@ -565,9 +619,13 @@ fn coordinator_native_recall_requires_an_admitted_local_turn_and_filters_lineage
     assert_eq!(result.decision.grant_refs, vec!["memory:room:1"]);
     assert_eq!(
         result.local_output.as_deref(),
-        Some("Rafa reported intact.")
+        Some("Rafa and Lei disagreed.")
     );
-    assert_eq!(reads.try_recv().unwrap().max_recall_tokens, 8_192);
+    let first = reads.try_recv().unwrap();
+    let second = reads.try_recv().unwrap();
+    assert_eq!(first.max_recall_tokens, 8_192);
+    assert_eq!(second.max_recall_tokens, 8_192);
+    assert_eq!(second.max_items, first.max_items - 1);
     assert!(reads.try_recv().is_err());
     control
         .drain(Instant::now() + Duration::from_millis(500))

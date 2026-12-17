@@ -108,7 +108,7 @@ fn intentional_silence_persists_decision_without_engine_call() {
 }
 
 #[test]
-fn permitted_but_uninterested_declines_without_engine_call() {
+fn addressed_dialogue_calls_engine_without_an_interest_match() {
     let dir = support::private_temp();
     let engine = CountingEngine::default();
     let expected_calls = engine.clone();
@@ -118,8 +118,113 @@ fn permitted_but_uninterested_declines_without_engine_call() {
         .ingest_text("eva", Some("aelia"), "gardening tips please", 10, "turn-1")
         .unwrap();
 
-    assert_eq!(outcome.decision.outcome, DecisionOutcome::Decline);
-    assert_eq!(expected_calls.call_count(), 0);
+    assert_eq!(outcome.decision.outcome, DecisionOutcome::Respond);
+    assert!(outcome.decision.needs_reasoning);
+    assert_eq!(outcome.local_output.as_deref(), Some("fixture reply"));
+    assert_eq!(expected_calls.call_count(), 1);
+}
+
+#[test]
+fn semantic_dialogue_settles_only_typed_fenced_proposals() {
+    use aelia::controller::LocalTurnStatus;
+    use aelia_domain::{DecisionReason, EngineRequest, TaskState};
+
+    for (draft, status, decision, reason, reply, state) in [
+        (
+            r#"{"meaning":"observation","reply":null}"#,
+            LocalTurnStatus::EngineNoOutput,
+            DecisionOutcome::Observe,
+            DecisionReason::SemanticObservation,
+            None,
+            TaskState::Succeeded,
+        ),
+        (
+            r#"{"meaning":"boundary","reply":null}"#,
+            LocalTurnStatus::EngineNoOutput,
+            DecisionOutcome::Decline,
+            DecisionReason::SemanticDecline,
+            None,
+            TaskState::Succeeded,
+        ),
+        (
+            r#"{"meaning":"greeting","reply":"Chào bạn."}"#,
+            LocalTurnStatus::EngineReply,
+            DecisionOutcome::Respond,
+            DecisionReason::AddressedRequest,
+            Some("Chào bạn."),
+            TaskState::Succeeded,
+        ),
+        (
+            r#"{"meaning":"observation","reply":"not silent"}"#,
+            LocalTurnStatus::Failed,
+            DecisionOutcome::Respond,
+            DecisionReason::AddressedRequest,
+            None,
+            TaskState::Failed,
+        ),
+        (
+            r#"{"meaning":"conversation","reply":"not authorized","recipient":"elsewhere"}"#,
+            LocalTurnStatus::Failed,
+            DecisionOutcome::Respond,
+            DecisionReason::AddressedRequest,
+            None,
+            TaskState::Failed,
+        ),
+    ] {
+        let dir = support::private_temp();
+        let entity = EntityId::new("aelia");
+        let store = SqliteStore::open(dir.path(), &entity).unwrap();
+        let mut config = ControllerConfig::new(entity, 1_000);
+        config.semantic_dialogue = true;
+        let mut controller = Controller::boot(
+            config,
+            store,
+            engine::Fixture(|request: &EngineRequest| {
+                assert!(
+                    request
+                        .system_prompt
+                        .as_ref()
+                        .unwrap()
+                        .contains("keys meaning and reply")
+                );
+                Ok(engine::complete(request, draft))
+            }),
+        )
+        .unwrap();
+        let turn = controller
+            .ingest_text(
+                "eva",
+                Some("aelia"),
+                "Bạn có khỏe không?",
+                10,
+                "semantic-turn",
+            )
+            .unwrap();
+        assert_eq!(turn.status, status);
+        assert_eq!(turn.decision.outcome, decision);
+        assert_eq!(turn.decision.reason, reason);
+        assert_eq!(turn.local_output.as_deref(), reply);
+        assert_eq!(turn.engine_error.is_some(), state == TaskState::Failed);
+        assert!(turn.presentation.is_none());
+        let task = controller
+            .store()
+            .task(turn.task_id.unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.state, state);
+        let record = controller
+            .store()
+            .participation(&turn.decision.decision_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.decision, turn.decision);
+        assert_eq!(record.sequence, turn.sequence);
+        if decision != DecisionOutcome::Respond {
+            assert_eq!(turn.decision.trigger_refs, [task.decision]);
+            assert!(turn.decision.recipient.is_none());
+            assert!(turn.decision.grant_refs.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -380,7 +485,8 @@ fn pause_and_defer_survive_restart_without_replaying_volatile_text() {
 #[test]
 fn binary_local_text_with_state_dir_adopts_state_through_controller() {
     let dir = support::private_temp();
-    let state_dir = dir.path().to_string_lossy().into_owned();
+    let state_dir = dir.path().join("state").to_string_lossy().into_owned();
+    let _service = support::TestService::start(std::path::Path::new(&state_dir), None);
     let run = |address| {
         std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
             .env_clear()
@@ -410,13 +516,11 @@ fn binary_local_text_with_state_dir_adopts_state_through_controller() {
         .output()
         .expect("launch status")
         .stdout;
-    let status = String::from_utf8(status).unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
     // tick(now) at epoch-ms may adopt a real decay on the first turn plus
     // one adoption per ingest, so assert advancement, not an exact count.
-    let revision: u64 = status
-        .lines()
-        .find_map(|line| line.strip_prefix("state_revision="))
-        .and_then(|value| value.parse().ok())
+    let revision = status["canonical"]["state_revision"]
+        .as_u64()
         .expect("status reports state_revision");
     assert!(
         revision >= 2,
@@ -428,7 +532,8 @@ fn binary_local_text_with_state_dir_adopts_state_through_controller() {
 fn binary_chat_runs_transient_lines_through_controller_until_exit() {
     use std::io::Write;
     let dir = support::private_temp();
-    let state_dir = dir.path().to_string_lossy().into_owned();
+    let state_dir = dir.path().join("state").to_string_lossy().into_owned();
+    let _service = support::TestService::start(std::path::Path::new(&state_dir), None);
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
@@ -444,7 +549,7 @@ fn binary_chat_runs_transient_lines_through_controller_until_exit() {
     }
     let output = child.wait_with_output().expect("chat exits");
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"respond\nHello.\n");
+    assert_eq!(output.stdout, b"Hello.\n");
 }
 
 #[test]
@@ -457,14 +562,12 @@ fn binary_chat_reads_layered_entity_and_interests() {
         "[core]\nentity_id='custom-fixture'\n[cognition]\ninterests=['gardening']\n",
     )
     .unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aelia"))
-        .env_clear()
-        .args(["chat", "--config"])
-        .arg(&config)
-        .arg("--state-dir")
-        .arg(dir.path().join("state"))
+    let service = support::TestService::start(&dir.path().join("state"), Some(&config));
+    let mut child = service
+        .command("chat")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -473,7 +576,11 @@ fn binary_chat_reads_layered_entity_and_interests() {
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"decline\n");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        output.stderr,
+        b"AELIA diagnostic: Reasoning is unavailable: no verified engine is active.\n"
+    );
     assert_eq!(
         SqliteStore::inspect_existing(&dir.path().join("state"))
             .unwrap()

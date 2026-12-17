@@ -83,6 +83,312 @@ fn delivery(conn: &Connection, id: u64) -> (String, Option<i64>, Option<i64>, St
 }
 
 #[test]
+fn semantic_focus_is_adopted_only_by_the_fenced_terminal_claim() {
+    let dir = support::private_temp();
+    let entity = EntityId::new("aelia");
+    let mut config = ControllerConfig::new(entity.clone(), 1_000);
+    config.semantic_dialogue = true;
+    let engine = engine::Fixture(|request: &EngineRequest| {
+        Ok(engine::complete(
+            request,
+            r#"{"meaning":"request","reply":"Sketch the shape first.","topic":{"label":"mapmaking","priority":"substantive"}}"#,
+        ))
+    });
+    let controller = Controller::boot_at(
+        config,
+        SqliteStore::open(dir.path(), &entity).unwrap(),
+        engine,
+        0,
+    )
+    .unwrap();
+    let (control, runner) = PerceptionGateway::new(controller)
+        .start(|| 1, |_, _| {})
+        .unwrap();
+    let answer = submit(
+        &control,
+        "paper-map",
+        "aelia",
+        "What is the first step to draw a map?",
+    );
+    let intent = answer.presentation.unwrap();
+    let conn = reader(dir.path());
+    let adoption = || {
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE source_kind='semantic_attention'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(adoption(), 0);
+    let reply = answer.local_output.unwrap();
+    let wrong = control
+        .claim_presentation(intent.delivery_id, LocalTerminal(10), reply.clone())
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap();
+    assert!(wrong.is_err());
+    assert_eq!(adoption(), 0);
+    let claim = control
+        .claim_presentation(intent.delivery_id, TERMINAL, reply)
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(adoption(), 1);
+    let (base, revision, attempt, context, cause): (i64, i64, String, String, String) = conn.query_row(
+        "SELECT base_state_revision,state_revision,task_attempt_ref,context_ref,causation_id FROM events WHERE source_kind='semantic_attention'",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    ).unwrap();
+    assert_eq!((base, revision), (0, 1));
+    assert_eq!(
+        attempt,
+        format!(
+            "{}:{}:{}",
+            intent.attempt.task_id.0, intent.attempt.attempt_id, intent.attempt.fence
+        )
+    );
+    assert_eq!(Some(context), answer.decision.context_ref);
+    assert_eq!(cause, format!("aelia:{}", answer.sequence));
+    let mut bytes = Vec::new();
+    let (rendered, completion) = claim.render(&mut bytes, |out, text| writeln!(out, "{text}"));
+    rendered.unwrap();
+    assert_eq!(bytes, b"Sketch the shape first.\n");
+    assert!(
+        control
+            .record_presentation(completion, Some(TERMINAL.0))
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    let focus: String = conn
+        .query_row(
+            "SELECT json_extract(payload,'$.attention.focus_topic') FROM cognitive_state",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(focus, "mapmaking");
+    control.drain(Instant::now() + WAIT).unwrap();
+    runner.join().unwrap();
+}
+
+#[test]
+fn typed_affect_and_attention_commit_together_after_terminal_claim() {
+    use aelia_domain::{ReasoningEffort, RouteConfig, RouteId, SecretRef};
+    use aelia_infra::provider::llm_gateway::{GatewayEndpoint, LlmGateway, OpenAiRoute};
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+
+    let dir = support::private_temp();
+    let key = dir.path().join("fixture-key");
+    std::fs::write(&key, "loopback-test-key").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = RouteConfig {
+        enabled: true,
+        model: Some("affect-fixture".into()),
+        base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+        secret_ref: SecretRef::File(key.to_str().unwrap().into()),
+        context_tokens: Some(16_384),
+        max_output_tokens: Some(4_096),
+        structured_output: true,
+        deadline_ms: 1_000,
+        ..RouteConfig::default()
+    };
+    let endpoint = GatewayEndpoint::start(
+        LlmGateway::new(
+            [OpenAiRoute {
+                id: RouteId::AffectEvaluate,
+                config: &route,
+                reasoning: ReasoningEffort::High,
+                developer_role: false,
+            }],
+            false,
+        )
+        .unwrap(),
+        0,
+        vec![],
+    )
+    .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = std::thread::spawn(move || {
+        let deadline = Instant::now() + WAIT;
+        let (mut socket, _) = loop {
+            match listener.accept() {
+                Ok(peer) => break peer,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("affect request was not received: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "POST /v1/chat/completions HTTP/1.1");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut bytes = vec![0; length.unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["model"], "affect-fixture");
+        assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            request["messages"][1]["content"],
+            "I'm thrilled I finished the map!"
+        );
+        assert_eq!(request["reasoning_effort"], "high");
+        assert_eq!(request["max_tokens"], 4_096);
+        assert_eq!(request["response_format"]["json_schema"]["strict"], true);
+        assert!(request.get("tools").is_none());
+        let body = serde_json::json!({
+            "id":"completion", "model":"affect-fixture", "choices":[{"index":0,"finish_reason":"stop",
+              "message":{"role":"assistant","content":r#"{"valence":"positive","activation":"activating"}"#}}]
+        }).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let entity = EntityId::new("aelia");
+    let mut config = ControllerConfig::new(entity.clone(), 5_000);
+    config.semantic_dialogue = true;
+    let (engine_started, started) = mpsc::channel();
+    let (finish_engine, finish) = mpsc::sync_channel(1);
+    let mut finish = Some(finish);
+    let engine = engine::Fixture(move |request: &EngineRequest| {
+        if let Some(finish) = finish.take() {
+            engine_started.send(request.attempt).unwrap();
+            finish.recv_timeout(WAIT).unwrap();
+        }
+        Ok(engine::complete(
+            request,
+            r#"{"meaning":"conversation","reply":"That's great news.","topic":{"label":"mapmaking","priority":"substantive"}}"#,
+        ))
+    });
+    let controller = Controller::boot_at(
+        config,
+        SqliteStore::open(dir.path(), &entity).unwrap(),
+        engine,
+        0,
+    )
+    .unwrap();
+    let mut gateway = PerceptionGateway::new(controller);
+    gateway
+        .configure_affect(
+            endpoint.library(),
+            "affect-fixture".into(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    let (control, runner) = gateway.start(|| 1, |_, _| {}).unwrap();
+    let terminal = control
+        .attach_terminal()
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let submit = |request_id: &str, text: &str| {
+        control
+            .submit_terminal(
+                terminal.terminal,
+                true,
+                LocalSubmission {
+                    speaker: "sora".into(),
+                    addressed: Some("aelia".into()),
+                    text: text.into(),
+                    request_id: request_id.into(),
+                },
+            )
+            .unwrap()
+    };
+    let cancelled = submit(
+        "affect-cancelled-turn",
+        "This cancelled observation must stay local.",
+    );
+    let attempt = started.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        control
+            .cancel_task(attempt.task_id)
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap(),
+        TaskState::Interrupted
+    );
+    finish_engine.send(()).unwrap();
+    assert!(matches!(
+        cancelled.recv_timeout(WAIT).unwrap(),
+        Err(ControllerError::Task(TransitionError::StaleAttempt))
+    ));
+    let reply = submit("affect-fixture-turn", "I'm thrilled I finished the map!")
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    fixture.join().unwrap();
+    let conn = reader(dir.path());
+    let projection = || {
+        conn.query_row(
+        "SELECT json_extract(payload,'$.affect.valence'),json_extract(payload,'$.affect.arousal'),json_extract(payload,'$.attention.focus_topic') FROM cognitive_state", [],
+        |row| Ok((row.get::<_,f64>(0)?,row.get::<_,f64>(1)?,row.get::<_,Option<String>>(2)?)),
+    ).unwrap()
+    };
+    assert_eq!(projection(), (0.0, 0.0, None));
+    let intent = reply.presentation.unwrap();
+    let text = reply.local_output.unwrap();
+    assert!(
+        control
+            .claim_presentation(intent.delivery_id, TERMINAL, text.clone())
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(projection(), (0.0, 0.0, None));
+    let claim = control
+        .claim_presentation(intent.delivery_id, terminal.terminal, text)
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let (valence, arousal, focus) = projection();
+    assert!((valence - 0.08).abs() < 1e-6 && (arousal - 0.06).abs() < 1e-6);
+    assert_eq!(focus.as_deref(), Some("mapmaking"));
+    let (base, revision, context, cause): (i64, i64, String, String) = conn.query_row(
+        "SELECT base_state_revision,state_revision,context_ref,causation_id FROM events WHERE source_kind='semantic_affect'",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).unwrap();
+    assert_eq!((base, revision), (0, 1));
+    assert_eq!(Some(context), reply.decision.context_ref);
+    assert_eq!(cause, format!("aelia:{}", reply.sequence));
+    let (rendered, completion) = claim.render(&mut Vec::new(), |out, text| writeln!(out, "{text}"));
+    rendered.unwrap();
+    assert!(
+        control
+            .record_presentation(completion, Some(terminal.terminal.0))
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    control.drain(Instant::now() + WAIT).unwrap();
+    runner.join().unwrap();
+}
+
+#[test]
 fn engine_reply_waits_for_dispatch_and_actual_flush_without_blocking_control() {
     let dir = support::private_temp();
     let (seen, prompts) = mpsc::channel();

@@ -1,10 +1,14 @@
 use crate::cognition_memory::{CognitionMemory, RecallSender};
+use crate::cognitive_decision::{
+    DecisionLane, DecisionResult, DecisionTurnMetadata, LocalTopology, PendingDecision,
+};
 use crate::controller::{
-    Controller, ControllerError, IngestOutcome, LocalSubmission, execute_engine,
+    Controller, ControllerError, DeferredText, IngestOutcome, LocalSubmission, execute_engine,
 };
 use aelia_core::{
     observability::{CognitionMetrics, RuntimeStatus},
     perception::PerceptionPolicy,
+    state_kernel::StateStore,
 };
 use aelia_domain::EnginePort;
 use aelia_domain::{
@@ -38,9 +42,12 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{oneshot, watch};
+
 const MAX_PER_LANE: usize = 256;
 const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
 const WORK_INTERVAL: Duration = Duration::from_millis(1);
+pub const MAX_LOCAL_TERMINALS: usize = 8;
 
 pub struct PerceptionGateway<E: EnginePort> {
     controller: Controller<E>,
@@ -55,9 +62,13 @@ pub struct PerceptionGateway<E: EnginePort> {
     memory: Option<MemoryLane>,
     memory_reads: Option<CognitionMemory>,
     cognition: Option<CognitionLane>,
+    affect: Option<crate::affect::AffectEvaluator>,
+    decisions: Option<DecisionLane>,
+    pending_decision: Option<(LocalIngressWork, PendingDecision)>,
+    pending_reassessment: Option<(DeferredText, PendingDecision)>,
     reply_failures: u64,
     timings: Option<mpsc::SyncSender<IngressTiming>>,
-    local_updates: Option<SyncSender<LocalResult>>,
+    local_terminals: LocalTerminals,
     pending_replies: std::collections::VecDeque<(String, u64)>,
     collecting_replies: bool,
     prefix_open: bool,
@@ -230,9 +241,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
             memory: None,
             memory_reads: None,
             cognition: None,
+            affect: None,
+            decisions: None,
+            pending_decision: None,
+            pending_reassessment: None,
             reply_failures: 0,
             timings: None,
-            local_updates: None,
+            local_terminals: LocalTerminals::default(),
             pending_replies: std::collections::VecDeque::new(),
             collecting_replies: false,
             prefix_open: false,
@@ -273,13 +288,25 @@ impl<E: EnginePort> PerceptionGateway<E> {
         })
     }
 
-    pub fn subscribe_local_updates(&mut self) -> Result<Receiver<LocalResult>, IngressError> {
-        if self.local_updates.is_some() {
-            return Err(IngressError::Invalid);
-        }
-        let (send, receive) = mpsc::sync_channel(8);
-        self.local_updates = Some(send);
-        Ok(receive)
+    pub fn configure_decision(
+        &mut self,
+        gateway: Arc<aelia_infra::provider::llm_gateway::LlmGateway>,
+        timeout: Duration,
+    ) -> std::io::Result<()> {
+        self.decisions = Some(DecisionLane::start(gateway, timeout)?);
+        Ok(())
+    }
+
+    pub fn configure_affect(
+        &mut self,
+        gateway: Arc<aelia_infra::provider::llm_gateway::LlmGateway>,
+        model: String,
+        timeout: Duration,
+    ) -> std::io::Result<()> {
+        self.affect = Some(crate::affect::AffectEvaluator::new(
+            gateway, model, timeout,
+        )?);
+        Ok(())
     }
 
     pub fn start<S>(
@@ -294,7 +321,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
         let mut gateway = self;
         if let Some(engine) = gateway.controller.take_engine() {
             let recall = gateway.memory_reads.as_ref().map(CognitionMemory::sender);
-            gateway.cognition = Some(CognitionLane::start(engine, recall)?);
+            gateway.cognition = Some(CognitionLane::start(engine, recall, gateway.affect.take())?);
         }
         let (control, receiver) = GatewayControl::channel();
         let thread = thread::Builder::new()
@@ -827,6 +854,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
     }
 
     pub fn pause(&mut self) -> Result<(), IngressError> {
+        if let Some(active) = self
+            .cognition
+            .as_mut()
+            .and_then(|lane| lane.active.as_mut())
+        {
+            active.stop_affect();
+        }
         self.admission_open.store(false, Ordering::Release);
         self.controller.pause().map_err(Into::into)
     }
@@ -839,7 +873,11 @@ impl<E: EnginePort> PerceptionGateway<E> {
 
     pub fn tick(&mut self, now_ms: u64) -> crate::controller::TickOutcome {
         self.collect_receipts(now_ms);
-        let outcome = self.controller.tick(now_ms);
+        self.queue_reassessment(now_ms);
+        let outcome = self.controller.tick_with_decision_pending(
+            now_ms,
+            self.pending_decision.is_some() || self.pending_reassessment.is_some(),
+        );
         if outcome == crate::controller::TickOutcome::Responded
             && self.admission_open.load(Ordering::Acquire)
         {
@@ -1045,6 +1083,224 @@ impl<E: EnginePort> PerceptionGateway<E> {
         progressed
     }
 
+    fn queue_reassessment(&mut self, now: u64) {
+        if self.pending_decision.is_some()
+            || self.pending_reassessment.is_some()
+            || !self.admission_open.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(lane) = &self.decisions else { return };
+        let Ok(Some((entry, work))) = self.controller.prepare_reassessment(now) else {
+            return;
+        };
+        let Some(terminal) = self.local_terminals.connection(entry.terminal) else {
+            return;
+        };
+        if !*terminal.borrow() {
+            return;
+        }
+        match lane.submit_within(
+            work,
+            terminal,
+            Duration::from_millis(entry.expires_at.saturating_sub(now)),
+        ) {
+            Ok(pending) => self.pending_reassessment = Some((entry, pending)),
+            Err(error) => {
+                eprintln!(
+                    "Cognitive reassessment lane unavailable ({error:?}); no semantic decision was adopted."
+                );
+                self.controller.cancel_reassessment(&entry);
+            }
+        }
+    }
+
+    fn service_reassessment(&mut self, now: u64, may_claim: bool, report: &mut ExitReport) -> bool {
+        use aelia_domain::InferenceFailureKind as Failure;
+        let Some((entry, pending)) = self.pending_reassessment.take() else {
+            return false;
+        };
+        let Some(terminal) = self.local_terminals.connection(entry.terminal) else {
+            self.controller.cancel_reassessment(&entry);
+            return false;
+        };
+        let live = terminal.borrow();
+        if !may_claim || !*live {
+            self.controller.cancel_reassessment(&entry);
+            return false;
+        }
+        let result = if Instant::now() >= pending.deadline || now >= entry.expires_at {
+            Err(Failure::Timeout)
+        } else {
+            match pending.result.try_recv() {
+                Ok(result) if self.decision_fence_is_current(&pending) => {
+                    result.map_err(|error| error.kind)
+                }
+                Ok(_) => Err(Failure::Cancelled),
+                Err(TryRecvError::Disconnected) => Err(Failure::Unavailable),
+                Err(TryRecvError::Empty) => {
+                    self.pending_reassessment = Some((entry, pending));
+                    return false;
+                }
+            }
+        };
+        let outcome = self.controller.finish_reassessment(&entry, now, result);
+        self.controller.cancel_reassessment(&entry);
+        drop(live);
+        if outcome.as_ref().is_ok_and(|turn| turn.task_id.is_some()) {
+            return true;
+        }
+        self.local_terminals.complete(
+            &mut self.controller,
+            report,
+            (None, entry.terminal),
+            outcome,
+            now,
+        );
+        false
+    }
+
+    fn decision_fence_is_current(&self, pending: &PendingDecision) -> bool {
+        self.controller
+            .store()
+            .current_state()
+            .is_ok_and(|state| state.revision == pending.state_revision)
+            && self.controller.store().identity_revision() == Ok(pending.identity_revision)
+    }
+
+    fn next_local_turn(
+        &mut self,
+        now: u64,
+        local: &Receiver<LocalWork>,
+        may_claim: bool,
+        report: &mut ExitReport,
+    ) -> Option<(LocalIngressWork, Option<DecisionResult>)> {
+        if let Some((work, pending)) = self.pending_decision.take() {
+            let connected = self
+                .local_terminals
+                .connection(work.terminal)
+                .is_some_and(|signal| *signal.borrow());
+            if !may_claim || !connected {
+                record_local(
+                    report,
+                    work.reply,
+                    Err(ControllerError::Task(
+                        aelia_core::tasks::TransitionError::StaleAttempt,
+                    )),
+                );
+            } else {
+                match pending.result.try_recv() {
+                    Ok(result) => {
+                        if self.decision_fence_is_current(&pending) {
+                            let result = if Instant::now() >= pending.deadline {
+                                Err(aelia_domain::InferenceFailureKind::Timeout)
+                            } else {
+                                result.map_err(|error| error.kind)
+                            };
+                            return Some((work, Some(result)));
+                        }
+                        record_local(
+                            report,
+                            work.reply,
+                            Err(ControllerError::Task(
+                                aelia_core::tasks::TransitionError::StaleAttempt,
+                            )),
+                        );
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        return Some((
+                            work,
+                            Some(Err(aelia_domain::InferenceFailureKind::Unavailable)),
+                        ));
+                    }
+                    Err(TryRecvError::Empty) => self.pending_decision = Some((work, pending)),
+                }
+            }
+        }
+        let work = local.try_recv().ok()?.admit(
+            &mut self.controller,
+            &mut self.local_terminals,
+            now,
+            may_claim,
+            report,
+        )?;
+        let Some(lane) = &self.decisions else {
+            return Some((work, None));
+        };
+        let Some(disclosure) = work.disclosure.as_ref() else {
+            return Some((
+                work,
+                Some(Err(
+                    aelia_domain::InferenceFailureKind::DisclosureNotAllowed,
+                )),
+            ));
+        };
+        let Some(connection) = self.local_terminals.connection(work.terminal) else {
+            record_local(report, work.reply, Err(ControllerError::InvalidInput));
+            return None;
+        };
+        if !*connection.borrow() {
+            record_local(
+                report,
+                work.reply,
+                Err(ControllerError::Task(
+                    aelia_core::tasks::TransitionError::StaleAttempt,
+                )),
+            );
+            return None;
+        }
+        if self.pending_decision.is_some() || self.pending_reassessment.is_some() {
+            record_local(
+                report,
+                work.reply,
+                Err(aelia_domain::CommitError::Busy.into()),
+            );
+            return None;
+        }
+        match self
+            .controller
+            .prepare_decision(&work.submission, work.chat_session, now, disclosure)
+        {
+            Ok(Some(request)) => match lane.submit(request, connection) {
+                Ok(pending) => self.pending_decision = Some((work, pending)),
+                Err(error) => return Some((work, Some(Err(error)))),
+            },
+            Ok(None) => return Some((work, None)),
+            Err(error) => record_local(report, work.reply, Err(error)),
+        }
+        None
+    }
+
+    fn adopt_local_turn(
+        controller: &mut Controller<E>,
+        terminals: &LocalTerminals,
+        work: &LocalIngressWork,
+        now: u64,
+        assessment: Option<DecisionResult>,
+    ) -> LocalResult {
+        let connection = assessment
+            .as_ref()
+            .is_some_and(Result::is_ok)
+            .then(|| terminals.connection(work.terminal))
+            .flatten();
+        let live = connection.as_ref().map(watch::Receiver::borrow);
+        if assessment.as_ref().is_some_and(Result::is_ok)
+            && !live.as_ref().is_some_and(|connected| **connected)
+        {
+            return Err(ControllerError::Task(
+                aelia_core::tasks::TransitionError::StaleAttempt,
+            ));
+        }
+        controller.defer_cognition(
+            &work.submission,
+            work.chat_session,
+            work.terminal,
+            now,
+            assessment,
+            work.disclosure.as_ref(),
+        )
+    }
+
     fn service_cognition(
         &mut self,
         now: u64,
@@ -1052,37 +1308,50 @@ impl<E: EnginePort> PerceptionGateway<E> {
         may_claim: bool,
         report: &mut ExitReport,
     ) {
+        self.local_terminals.reap(&mut self.controller);
         let Some(lane) = &mut self.cognition else {
-            if let Ok(work) = local.try_recv()
-                && let Some(work) = work.admit(&mut self.controller, now, may_claim, report)
-            {
-                let result = self.controller.defer_cognition(
-                    work.submission,
-                    work.chat_session,
-                    work.terminal,
+            self.service_reassessment(now, may_claim, report);
+            if let Some((work, assessment)) = self.next_local_turn(now, local, may_claim, report) {
+                let result = Self::adopt_local_turn(
+                    &mut self.controller,
+                    &self.local_terminals,
+                    &work,
+                    now,
+                    assessment,
+                );
+                self.local_terminals.complete(
+                    &mut self.controller,
+                    report,
+                    (Some(work.reply), work.terminal),
+                    result,
                     now,
                 );
-                record_local(report, work.reply, result);
             }
             return;
         };
         if lane.active.is_none()
             && lane.late.is_none()
-            && let Some((request, outcome)) = self.controller.take_engine_work()
+            && let Some((request, outcome, affect_input)) = self.controller.take_engine_work()
         {
-            let mut active = ActiveCognition {
-                attempt: request.attempt,
-                deadline: request.deadline_unix_ms,
+            let terminal = self.controller.pending_terminal();
+            let connection = self.local_terminals.connection(terminal);
+            let live = connection.as_ref().map(watch::Receiver::borrow);
+            let (mut active, job) = ActiveCognition::new(
+                request,
+                affect_input,
                 outcome,
-                reply: None,
-            };
+                (None, terminal),
+                connection.clone(),
+                now,
+            );
             if may_claim
+                && (terminal.is_none() || live.as_ref().is_some_and(|connected| **connected))
                 && lane.ready
                 && self
                     .controller
-                    .authorize_engine_dispatch(&request, now)
+                    .authorize_engine_dispatch(&job.request, now)
                     .is_ok()
-                && lane.jobs.try_send(request).is_ok()
+                && lane.jobs.try_send(job).is_ok()
             {
                 lane.active = Some(active);
             } else {
@@ -1096,7 +1365,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         &mut active.outcome,
                     )
                     .map(|_| active.outcome);
-                complete_local(report, None, self.local_updates.as_ref(), result);
+                self.local_terminals.complete(
+                    &mut self.controller,
+                    report,
+                    (active.reply, active.terminal),
+                    result,
+                    now,
+                );
             }
         }
         if let Some(memory) = &mut self.memory_reads {
@@ -1110,6 +1385,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
             let received = lane.results.try_recv();
             if now >= active.deadline && !matches!(received, Err(TryRecvError::Disconnected)) {
                 let mut active = lane.active.take().expect("active cognition");
+                active.stop_affect();
                 let result = self
                     .controller
                     .finish_cognition(
@@ -1120,7 +1396,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         &mut active.outcome,
                     )
                     .map(|_| active.outcome);
-                complete_local(report, active.reply, self.local_updates.as_ref(), result);
+                self.local_terminals.complete(
+                    &mut self.controller,
+                    report,
+                    (active.reply, active.terminal),
+                    result,
+                    now,
+                );
                 match received {
                     Ok(completion) if !completion.available => self.controller.disable_cognition(),
                     Err(TryRecvError::Empty) => lane.late = Some(active.attempt),
@@ -1134,12 +1416,20 @@ impl<E: EnginePort> PerceptionGateway<E> {
                     let current_evidence = self.memory_reads.as_ref().is_none_or(|memory| {
                         memory.published_is_current(&self.controller, active.attempt, now)
                     });
+                    let affect = completion.affect.filter(|_| {
+                        active.affect_stop.is_some()
+                            && (active.terminal.is_none()
+                                || self
+                                    .local_terminals
+                                    .connection(active.terminal)
+                                    .is_some_and(|connected| *connected.borrow()))
+                    });
                     let result = if current_evidence {
                         self.controller
-                            .finish_cognition(
+                            .finish_cognition_with_affect(
                                 active.attempt,
                                 completion.output,
-                                completion.call_latency_us,
+                                (completion.call_latency_us, affect),
                                 now,
                                 &mut active.outcome,
                             )
@@ -1154,11 +1444,12 @@ impl<E: EnginePort> PerceptionGateway<E> {
                     if !completion.available {
                         self.controller.disable_cognition();
                     }
-                    complete_local(
+                    self.local_terminals.complete(
+                        &mut self.controller,
                         report,
-                        active.reply.take(),
-                        self.local_updates.as_ref(),
+                        (active.reply, active.terminal),
                         result,
+                        now,
                     );
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1173,11 +1464,12 @@ impl<E: EnginePort> PerceptionGateway<E> {
                             &mut active.outcome,
                         )
                         .map(|_| active.outcome);
-                    complete_local(
+                    self.local_terminals.complete(
+                        &mut self.controller,
                         report,
-                        active.reply.take(),
-                        self.local_updates.as_ref(),
+                        (active.reply, active.terminal),
                         result,
+                        now,
                     );
                     lane.ready = false;
                     self.controller.disable_cognition();
@@ -1203,48 +1495,64 @@ impl<E: EnginePort> PerceptionGateway<E> {
         }
         self.controller
             .set_worker_busy(lane.active.is_some() || lane.late.is_some());
-        let Some(work) = local
-            .try_recv()
-            .ok()
-            .and_then(|work| work.admit(&mut self.controller, now, may_claim, report))
-        else {
+        if self.service_reassessment(now, may_claim, report) {
+            return;
+        }
+        let Some((work, assessment)) = self.next_local_turn(now, local, may_claim, report) else {
             return;
         };
-        let outcome =
-            self.controller
-                .defer_cognition(work.submission, work.chat_session, work.terminal, now);
-        if let Some((request, outcome)) = self.controller.take_engine_work() {
-            let attempt = request.attempt;
-            let deadline = request.deadline_unix_ms;
+        let lane = self.cognition.as_mut().expect("cognition lane");
+        let outcome = Self::adopt_local_turn(
+            &mut self.controller,
+            &self.local_terminals,
+            &work,
+            now,
+            assessment,
+        );
+        if let Some((request, outcome, affect_input)) = self.controller.take_engine_work() {
+            let (mut active, job) = ActiveCognition::new(
+                request,
+                affect_input,
+                outcome,
+                (Some(work.reply), work.terminal),
+                self.local_terminals.connection(work.terminal),
+                now,
+            );
             if lane.ready
                 && self
                     .controller
-                    .authorize_engine_dispatch(&request, now)
+                    .authorize_engine_dispatch(&job.request, now)
                     .is_ok()
-                && lane.jobs.try_send(request).is_ok()
+                && lane.jobs.try_send(job).is_ok()
             {
-                lane.active = Some(ActiveCognition {
-                    attempt,
-                    deadline,
-                    outcome,
-                    reply: Some(work.reply),
-                });
+                lane.active = Some(active);
             } else {
-                let mut outcome = outcome;
                 let result = self
                     .controller
                     .finish_cognition(
-                        attempt,
+                        active.attempt,
                         Err(aelia_domain::ProviderError::Disabled),
                         None,
                         now,
-                        &mut outcome,
+                        &mut active.outcome,
                     )
-                    .map(|_| outcome);
-                record_local(report, work.reply, result);
+                    .map(|_| active.outcome);
+                self.local_terminals.complete(
+                    &mut self.controller,
+                    report,
+                    (active.reply, active.terminal),
+                    result,
+                    now,
+                );
             }
         } else {
-            record_local(report, work.reply, outcome);
+            self.local_terminals.complete(
+                &mut self.controller,
+                report,
+                (Some(work.reply), work.terminal),
+                outcome,
+                now,
+            );
         }
     }
 
@@ -1397,6 +1705,14 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         let _ = reply.send(self.resume());
                     }
                     Ok(Control::CancelTask(task, reply)) => {
+                        if let Some(active) = self
+                            .cognition
+                            .as_mut()
+                            .and_then(|lane| lane.active.as_mut())
+                            .filter(|active| active.attempt.task_id == task)
+                        {
+                            active.stop_affect();
+                        }
                         let result = self.controller.cancel_cognition(task);
                         if result.is_ok()
                             && let Some(lane) = &mut self.cognition
@@ -1407,13 +1723,14 @@ impl<E: EnginePort> PerceptionGateway<E> {
                             && let Some(active) = lane.active.take()
                         {
                             lane.late = Some(active.attempt);
-                            complete_local(
+                            self.local_terminals.complete(
+                                &mut self.controller,
                                 &mut report,
-                                active.reply,
-                                self.local_updates.as_ref(),
+                                (active.reply, active.terminal),
                                 Err(ControllerError::Task(
                                     aelia_core::tasks::TransitionError::StaleAttempt,
                                 )),
+                                clock(),
                             );
                         }
                         let _ = reply.send(result);
@@ -1422,6 +1739,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         let _ = reply.send(self.revoke_reply(&scope));
                     }
                     Ok(Control::Drain(deadline)) => {
+                        if let Some(active) = self
+                            .cognition
+                            .as_mut()
+                            .and_then(|lane| lane.active.as_mut())
+                        {
+                            active.stop_affect();
+                        }
                         self.admission_open.store(false, Ordering::Release);
                         report.reply_failures = self.pending_replies.len() as u64;
                         self.pending_replies.clear();
@@ -1482,10 +1806,14 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         .is_some_and(|lane| lane.active.is_some() || lane.late.is_some()),
                 );
                 self.tick(now);
-                if self.local_updates.is_some()
-                    && let Some(outcome) = self.controller.take_presentable_tick_turn()
-                {
-                    complete_local(&mut report, None, self.local_updates.as_ref(), Ok(outcome));
+                if let Some((terminal, outcome)) = self.controller.take_presentable_tick_turn() {
+                    self.local_terminals.complete(
+                        &mut self.controller,
+                        &mut report,
+                        (None, Some(terminal)),
+                        Ok(outcome),
+                        now,
+                    );
                 }
                 next_tick = now.saturating_add(1_000);
             }
@@ -1499,7 +1827,13 @@ impl<E: EnginePort> PerceptionGateway<E> {
         self.admission_open.store(false, Ordering::Release);
         let stopped_at = clock();
         while let Ok(work) = control.1.try_recv() {
-            work.admit(&mut self.controller, stopped_at, false, &mut report);
+            work.admit(
+                &mut self.controller,
+                &mut self.local_terminals,
+                stopped_at,
+                false,
+                &mut report,
+            );
         }
         report.local_presentation_errors += u64::from(
             self.controller
@@ -1531,13 +1865,14 @@ impl<E: EnginePort> PerceptionGateway<E> {
             report.engine_inflight = lane.active.is_some() || lane.late.is_some();
             if let Some(active) = lane.active.take() {
                 let _ = self.controller.cancel_cognition(active.attempt.task_id);
-                complete_local(
+                self.local_terminals.complete(
+                    &mut self.controller,
                     &mut report,
-                    active.reply,
-                    self.local_updates.as_ref(),
+                    (active.reply, active.terminal),
                     Err(ControllerError::Task(
                         aelia_core::tasks::TransitionError::StaleAttempt,
                     )),
+                    stopped_at,
                 );
             }
         }
@@ -1546,10 +1881,27 @@ impl<E: EnginePort> PerceptionGateway<E> {
     }
 }
 
+struct EngineWork {
+    request: aelia_domain::EngineRequest,
+    affect_input: Option<String>,
+    expires: Instant,
+    affect_stop: oneshot::Receiver<()>,
+    terminal_connected: Option<watch::Receiver<bool>>,
+}
+
+async fn terminal_disconnected(connection: Option<watch::Receiver<bool>>) {
+    if let Some(mut connection) = connection {
+        let _ = connection.wait_for(|connected| !connected).await;
+    } else {
+        std::future::pending().await
+    }
+}
+
 struct EngineCompletion {
     output: Result<aelia_domain::EngineResult, aelia_domain::ProviderError>,
     call_latency_us: Option<u64>,
     available: bool,
+    affect: Option<aelia_domain::AffectSignal>,
 }
 
 struct ActiveCognition {
@@ -1557,10 +1909,49 @@ struct ActiveCognition {
     deadline: u64,
     outcome: IngestOutcome,
     reply: Option<SyncSender<LocalResult>>,
+    terminal: Option<LocalTerminal>,
+    affect_stop: Option<oneshot::Sender<()>>,
+}
+
+impl ActiveCognition {
+    fn new(
+        request: aelia_domain::EngineRequest,
+        affect_input: Option<String>,
+        outcome: IngestOutcome,
+        (reply, terminal): (Option<SyncSender<LocalResult>>, Option<LocalTerminal>),
+        terminal_connected: Option<watch::Receiver<bool>>,
+        now: u64,
+    ) -> (Self, EngineWork) {
+        let deadline = request.deadline_unix_ms;
+        let budget = Duration::from_millis(deadline.saturating_sub(now));
+        let (stop, affect_stop) = oneshot::channel();
+        (
+            Self {
+                attempt: request.attempt,
+                deadline,
+                outcome,
+                reply,
+                terminal,
+                affect_stop: Some(stop),
+            },
+            EngineWork {
+                request,
+                affect_input: affect_input
+                    .filter(|_| terminal.is_none() || terminal_connected.is_some()),
+                expires: Instant::now() + budget,
+                affect_stop,
+                terminal_connected,
+            },
+        )
+    }
+
+    fn stop_affect(&mut self) {
+        drop(self.affect_stop.take());
+    }
 }
 
 struct CognitionLane {
-    jobs: SyncSender<aelia_domain::EngineRequest>,
+    jobs: SyncSender<EngineWork>,
     results: Receiver<EngineCompletion>,
     active: Option<ActiveCognition>,
     late: Option<aelia_domain::AttemptRef>,
@@ -1572,15 +1963,37 @@ impl CognitionLane {
     fn start<E: EnginePort + Send + 'static>(
         mut engine: E,
         recall: Option<RecallSender>,
+        evaluator: Option<crate::affect::AffectEvaluator>,
     ) -> Result<Self, IngressError> {
-        let (jobs, queue) = mpsc::sync_channel(1);
+        let (jobs, queue) = mpsc::sync_channel::<EngineWork>(1);
         let (complete, results) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("aelia-cognition".into())
             .spawn(move || {
-                while let Ok(mut request) = queue.recv() {
+                while let Ok(mut work) = queue.recv() {
                     let (output, call_latency_us) =
-                        execute_engine(&mut engine, &mut request, recall.as_ref());
+                        execute_engine(&mut engine, &mut work.request, recall.as_ref());
+                    let affect = match (&evaluator, work.affect_input, &output) {
+                        (
+                            Some(evaluator),
+                            Some(input),
+                            Ok(aelia_domain::EngineResult::Completed { attempt, text, .. }),
+                        ) if *attempt == work.request.attempt
+                            && crate::controller::affect_eligible(text) =>
+                        {
+                            evaluator.evaluate(
+                                input,
+                                work.expires.saturating_duration_since(Instant::now()),
+                                async {
+                                    tokio::select! {
+                                        _ = work.affect_stop => {},
+                                        () = terminal_disconnected(work.terminal_connected) => {},
+                                    }
+                                },
+                            )
+                        }
+                        _ => None,
+                    };
                     let available = engine.capabilities().allows_transient()
                         && matches!(
                             engine.health(),
@@ -1592,6 +2005,7 @@ impl CognitionLane {
                             output,
                             call_latency_us,
                             available,
+                            affect,
                         })
                         .is_err()
                     {
@@ -1930,18 +2344,109 @@ fn record_local(report: &mut ExitReport, reply: SyncSender<LocalResult>, result:
     let _ = reply.send(result);
 }
 
-fn complete_local(
-    report: &mut ExitReport,
-    reply: Option<SyncSender<LocalResult>>,
-    updates: Option<&SyncSender<LocalResult>>,
-    result: LocalResult,
-) {
-    if let Some(reply) = reply {
-        record_local(report, reply, result);
-    } else if let Some(updates) = updates
-        && updates.try_send(result).is_err()
-    {
-        report.local_updates_unrendered = report.local_updates_unrendered.saturating_add(1);
+pub struct TerminalSession {
+    pub terminal: LocalTerminal,
+    pub updates: Receiver<LocalResult>,
+    connected: watch::Sender<bool>,
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.connected.send_replace(false);
+    }
+}
+
+#[derive(Default)]
+struct LocalTerminals {
+    next: u64,
+    entries: Vec<(
+        LocalTerminal,
+        watch::Receiver<bool>,
+        SyncSender<LocalResult>,
+    )>,
+}
+
+impl LocalTerminals {
+    fn connection(&self, terminal: Option<LocalTerminal>) -> Option<watch::Receiver<bool>> {
+        let terminal = terminal?;
+        self.entries
+            .iter()
+            .find(|(id, _, _)| *id == terminal)
+            .map(|(_, connected, _)| connected.clone())
+    }
+
+    fn reap(&mut self, controller: &mut Controller<impl EnginePort>) {
+        self.entries.retain(|(id, connected, _)| {
+            let connected = *connected.borrow();
+            if !connected {
+                controller.disconnect_terminal(*id);
+            }
+            connected
+        });
+    }
+
+    fn attach(
+        &mut self,
+        controller: &Controller<impl EnginePort>,
+    ) -> Result<TerminalSession, ControllerError> {
+        if self.entries.len() >= MAX_LOCAL_TERMINALS {
+            return Err(ControllerError::Paused);
+        }
+        let sequence = controller.store().head()?.sequence;
+        self.next = self
+            .next
+            .max(sequence)
+            .checked_add(1)
+            .ok_or(aelia_domain::CommitError::Unavailable)?;
+        let terminal = LocalTerminal(self.next);
+        let (connected, connection) = watch::channel(true);
+        let (sender, updates) = mpsc::sync_channel(8);
+        self.entries.push((terminal, connection, sender));
+        Ok(TerminalSession {
+            terminal,
+            updates,
+            connected,
+        })
+    }
+
+    fn complete(
+        &self,
+        controller: &mut Controller<impl EnginePort>,
+        report: &mut ExitReport,
+        (reply, terminal): (Option<SyncSender<LocalResult>>, Option<LocalTerminal>),
+        result: LocalResult,
+        now: u64,
+    ) {
+        let sender = if let Some(reply) = reply.as_ref() {
+            if result.is_ok() {
+                report.local_completed = report.local_completed.saturating_add(1);
+            } else {
+                report.local_refused = report.local_refused.saturating_add(1);
+            }
+            Some(reply)
+        } else {
+            self.entries
+                .iter()
+                .find(|(id, connected, _)| Some(*id) == terminal && *connected.borrow())
+                .map(|(_, _, sender)| sender)
+        };
+        let unsent = match sender {
+            Some(sender) => match sender.try_send(result) {
+                Ok(()) => return,
+                Err(TrySendError::Full(result) | TrySendError::Disconnected(result)) => result,
+            },
+            None => result,
+        };
+        if let (Some(terminal), Ok(outcome)) = (terminal, unsent)
+            && let Some(intent) = outcome.presentation
+        {
+            report.local_updates_unrendered = report.local_updates_unrendered.saturating_add(1);
+            report.local_presentation_errors += u64::from(
+                controller
+                    .abandon_local_presentation(intent.delivery_id, terminal, now)
+                    .is_err(),
+            );
+        }
     }
 }
 
@@ -1949,6 +2454,7 @@ struct LocalIngressWork {
     submission: LocalSubmission,
     chat_session: Option<u64>,
     terminal: Option<LocalTerminal>,
+    disclosure: Option<DecisionTurnMetadata>,
     reply: SyncSender<LocalResult>,
 }
 
@@ -1956,6 +2462,8 @@ type ClaimReply = SyncSender<Result<LocalDispatchClaim, ControllerError>>;
 type RenderReply = SyncSender<Result<Option<LocalPresentationReceipt>, ControllerError>>;
 
 enum LocalWork {
+    AttachTerminal(SyncSender<Result<TerminalSession, ControllerError>>),
+    AbandonPresentation(DeliveryId, LocalTerminal),
     Ingress(LocalIngressWork),
     GoalReview(String, SyncSender<Result<(), ControllerError>>),
     ClaimPresentation(DeliveryId, LocalTerminal, String, ClaimReply),
@@ -1966,11 +2474,29 @@ impl LocalWork {
     fn admit<E: EnginePort>(
         self,
         controller: &mut Controller<E>,
+        terminals: &mut LocalTerminals,
         now: u64,
         may_claim: bool,
         report: &mut ExitReport,
     ) -> Option<LocalIngressWork> {
         match self {
+            Self::AttachTerminal(reply) => {
+                let result = if may_claim {
+                    terminals.attach(controller)
+                } else {
+                    Err(ControllerError::Paused)
+                };
+                let _ = reply.send(result);
+                None
+            }
+            Self::AbandonPresentation(id, terminal) => {
+                report.local_presentation_errors += u64::from(
+                    controller
+                        .abandon_local_presentation(id, terminal, now)
+                        .is_err(),
+                );
+                None
+            }
             Self::Ingress(work) if may_claim => Some(work),
             Self::Ingress(work) => {
                 record_local(report, work.reply, Err(ControllerError::Paused));
@@ -2072,7 +2598,7 @@ impl GatewayControl {
         &self,
         submission: LocalSubmission,
     ) -> Result<Receiver<LocalResult>, IngressError> {
-        self.submit_local_in_session(submission, None, None)
+        self.submit_local_in_session(submission, None, None, None)
     }
 
     pub fn submit_chat(
@@ -2080,7 +2606,7 @@ impl GatewayControl {
         session: u64,
         submission: LocalSubmission,
     ) -> Result<Receiver<LocalResult>, IngressError> {
-        self.submit_local_in_session(submission, Some(session), None)
+        self.submit_local_in_session(submission, Some(session), None, None)
     }
 
     pub fn submit_terminal(
@@ -2089,7 +2615,36 @@ impl GatewayControl {
         chat: bool,
         submission: LocalSubmission,
     ) -> Result<Receiver<LocalResult>, IngressError> {
-        self.submit_local_in_session(submission, chat.then_some(terminal.0), Some(terminal))
+        self.submit_local_in_session(submission, chat.then_some(terminal.0), Some(terminal), None)
+    }
+
+    pub fn submit_nonconfidential_terminal(
+        &self,
+        terminal: LocalTerminal,
+        submission: LocalSubmission,
+    ) -> Result<Receiver<LocalResult>, IngressError> {
+        self.submit_nonconfidential_turn(terminal, submission, LocalTopology::default(), None)
+    }
+
+    pub fn submit_nonconfidential_turn(
+        &self,
+        terminal: LocalTerminal,
+        submission: LocalSubmission,
+        topology: LocalTopology,
+        line: Option<u64>,
+    ) -> Result<Receiver<LocalResult>, IngressError> {
+        if topology
+            .reply_to
+            .is_some_and(|prior| prior == 0 || line.is_none_or(|line| prior >= line))
+        {
+            return Err(IngressError::Invalid);
+        }
+        self.submit_local_in_session(
+            submission,
+            Some(terminal.0),
+            Some(terminal),
+            Some(DecisionTurnMetadata { topology, line }),
+        )
     }
 
     fn submit_local_in_session(
@@ -2097,6 +2652,7 @@ impl GatewayControl {
         submission: LocalSubmission,
         chat_session: Option<u64>,
         terminal: Option<LocalTerminal>,
+        disclosure: Option<DecisionTurnMetadata>,
     ) -> Result<Receiver<LocalResult>, IngressError> {
         if submission.text.len() > LocalSubmission::MAX_TEXT_BYTES
             || submission.speaker.len() > 128
@@ -2113,9 +2669,26 @@ impl GatewayControl {
             submission,
             chat_session,
             terminal,
+            disclosure,
             reply,
         }))?;
         Ok(receiver)
+    }
+
+    pub fn attach_terminal(
+        &self,
+    ) -> Result<Receiver<Result<TerminalSession, ControllerError>>, IngressError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.send_local(LocalWork::AttachTerminal(reply))?;
+        Ok(receiver)
+    }
+
+    pub fn abandon_presentation(
+        &self,
+        id: DeliveryId,
+        terminal: LocalTerminal,
+    ) -> Result<(), IngressError> {
+        self.send_local(LocalWork::AbandonPresentation(id, terminal))
     }
 
     pub fn claim_presentation(

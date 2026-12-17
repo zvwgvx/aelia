@@ -251,7 +251,7 @@ fn affect_is_clamped_and_decays_without_revising_identity() {
 }
 
 #[test]
-fn outside_interest_addressed_input_declines_without_changing_adopted_state() {
+fn addressed_input_admits_reasoning_without_an_interest_match_or_attention_change() {
     let current = CognitiveState::default();
     let dynamics = CognitiveDynamics::new(config());
     let input = ObservationInput::new("gardening tips please", true, false);
@@ -262,13 +262,9 @@ fn outside_interest_addressed_input_declines_without_changing_adopted_state() {
     );
 
     let decision = evaluate("gardening tips please", Some(ENTITY), &current, &config());
-    assert_eq!(decision.outcome, DecisionOutcome::Decline);
-    assert_eq!(
-        decision.reason,
-        aelia_domain::DecisionReason::OutsideInterests
-    );
+    assert_eq!(decision.outcome, DecisionOutcome::Respond);
     assert_eq!(decision.state_revision, current.revision);
-    assert!(!decision.needs_reasoning);
+    assert!(decision.needs_reasoning);
 }
 
 #[test]
@@ -302,6 +298,8 @@ fn stale_state_proposal_is_rejected_without_partial_mutation() {
         expires_at: None,
         at: 11,
         after: stale_after,
+        semantic_topic: None,
+        affect_signal: None,
     };
     assert_eq!(
         kernel.apply(stale, 11),
@@ -323,6 +321,77 @@ fn stale_state_proposal_is_rejected_without_partial_mutation() {
         assert_eq!(kernel.current_state().unwrap(), adopted);
     }
     assert_eq!(reopened.identity().unwrap().revision(), 1);
+}
+
+#[test]
+fn semantic_affect_is_rederived_and_can_compose_with_attention() {
+    use aelia_domain::{AffectActivation, AffectSignal, AffectValence, TopicPriority};
+
+    let mut store = SqliteStore::in_memory(&EntityId::new(ENTITY)).unwrap();
+    let config = CognitionConfig::default();
+    let dynamics = CognitiveDynamics::new(config.clone());
+    let mut kernel = StateKernel::new(&mut store, config);
+    let current = kernel.current_state().unwrap();
+    let neutral = AffectSignal {
+        valence: AffectValence::Neutral,
+        activation: AffectActivation::Neutral,
+        strength_percent: 100,
+    };
+    assert!(
+        dynamics
+            .apply_semantic_affect(&current, None, neutral, "turn".into(), 1)
+            .is_none()
+    );
+    let signal = AffectSignal {
+        valence: AffectValence::Negative,
+        activation: AffectActivation::Activating,
+        strength_percent: 50,
+    };
+    assert!(
+        dynamics
+            .apply_semantic_affect(
+                &current,
+                None,
+                AffectSignal {
+                    strength_percent: 101,
+                    ..signal
+                },
+                "turn".into(),
+                1
+            )
+            .is_none()
+    );
+    let proposal = dynamics
+        .apply_semantic_affect(
+            &current,
+            Some(("mapmaking", TopicPriority::Substantive)),
+            signal,
+            "turn".into(),
+            1,
+        )
+        .unwrap();
+    let mut forged = proposal.clone();
+    forged.after.affect.valence = 0.5;
+    assert_eq!(
+        kernel.apply(forged, 1),
+        Err(StateKernelError::InvalidProposal)
+    );
+    let mut forged = proposal.clone();
+    forged.semantic_topic = Some(("weather".into(), TopicPriority::Substantive));
+    assert_eq!(
+        kernel.apply(forged, 1),
+        Err(StateKernelError::InvalidProposal)
+    );
+    assert_eq!(kernel.current_state().unwrap(), current);
+    assert_eq!(
+        kernel.apply(proposal, 1).unwrap().revision,
+        current.revision + 1
+    );
+    let adopted = kernel.current_state().unwrap();
+    assert!((adopted.affect.valence + 0.04).abs() < 1e-6);
+    assert!((adopted.affect.arousal - 0.03).abs() < 1e-6);
+    assert_eq!(adopted.attention.focus_topic.as_deref(), Some("mapmaking"));
+    assert_eq!(kernel.identity_revision().unwrap(), 1);
 }
 
 fn valid_proposal(expected: u64, at: u64) -> StateProposal {

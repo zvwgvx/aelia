@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct AttemptMemoryBudget {
     remaining: MemoryReadBudget,
     calls: Vec<String>,
+    published: Vec<Provenance>,
 }
 
 impl AttemptMemoryBudget {
@@ -22,7 +23,12 @@ impl AttemptMemoryBudget {
         Self {
             remaining,
             calls: Vec::new(),
+            published: Vec::new(),
         }
+    }
+
+    pub(crate) fn published(&self) -> &[Provenance] {
+        &self.published
     }
 
     pub(crate) fn reserve(
@@ -61,6 +67,8 @@ impl AttemptMemoryBudget {
             .iter()
             .map(|item| item.text.len() + item.provenance.source_id.len())
             .sum::<usize>();
+        self.published
+            .extend(evidence.iter().map(|item| item.provenance.clone()));
         EngineMemoryOutcome::Evidence(evidence)
     }
 }
@@ -166,7 +174,6 @@ struct AttemptMemory {
     attempt: AttemptRef,
     session_id: Option<String>,
     budget: AttemptMemoryBudget,
-    published: Vec<Provenance>,
 }
 
 impl CognitionMemory {
@@ -230,12 +237,13 @@ impl CognitionMemory {
         now: u64,
     ) -> bool {
         self.attempt.as_ref().is_none_or(|active| {
+            let published = active.budget.published();
             active.attempt != attempt
-                || active.published.is_empty()
+                || published.is_empty()
                 || (controller
                     .memory_read_deadline(attempt, &self.binding, now)
                     .is_ok()
-                    && active.published.iter().all(|source| {
+                    && published.iter().all(|source| {
                         controller
                             .store()
                             .memory_evidence_current(&self.binding, source)
@@ -252,11 +260,9 @@ impl CognitionMemory {
     ) {
         if self.attempt.as_ref().map(|memory| memory.attempt) != active {
             self.interrupt();
-            self.attempt = active.map(|attempt| AttemptMemory {
-                attempt,
-                session_id: None,
-                budget: AttemptMemoryBudget::new(self.budget),
-                published: Vec::new(),
+            self.attempt = active.map(|attempt| {
+                let budget = controller.attempt_recall_budget(attempt, self.budget);
+                AttemptMemory { attempt, session_id: None, budget: AttemptMemoryBudget::new(budget) }
             });
         }
         if self.busy {
@@ -389,8 +395,18 @@ impl CognitionMemory {
             .check_read(controller, pending, now)
             .and(result)
             .and_then(|items| {
+                let active = self
+                    .attempt
+                    .as_ref()
+                    .filter(|active| active.attempt == pending.attempt)
+                    .ok_or(ProviderError::StaleAttempt)?;
                 controller
-                    .filter_attempt_evidence(&self.binding, pending.budget, items)
+                    .filter_attempt_evidence(
+                        &self.binding,
+                        pending.budget,
+                        items,
+                        active.budget.published(),
+                    )
                     .map_err(InvestigationError::from)
             })
             .and_then(|evidence| {
@@ -398,19 +414,12 @@ impl CognitionMemory {
                 Ok(evidence)
             });
         match evidence {
-            Ok(evidence) => {
-                let Some(active) = self
-                    .attempt
-                    .as_mut()
-                    .filter(|active| active.attempt == pending.attempt)
-                else {
-                    return EngineMemoryOutcome::StaleAttempt;
-                };
-                active
-                    .published
-                    .extend(evidence.iter().map(|item| item.provenance.clone()));
-                active.budget.accept(evidence)
-            }
+            Ok(evidence) => self
+                .attempt
+                .as_mut()
+                .expect("checked active attempt")
+                .budget
+                .accept(evidence),
             Err(error) => memory_error(error),
         }
     }

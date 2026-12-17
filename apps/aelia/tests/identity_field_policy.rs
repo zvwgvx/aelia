@@ -130,7 +130,7 @@ fn runtime_refuses_a_persona_projection_that_violates_canonical_field_history() 
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
         .env_clear()
-        .arg("chat")
+        .arg("serve")
         .arg(dir.path())
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -145,7 +145,7 @@ fn runtime_refuses_a_persona_projection_that_violates_canonical_field_history() 
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("chat did not refuse the invalid identity on startup");
+            panic!("service did not refuse the invalid identity on startup");
         }
         std::thread::sleep(Duration::from_millis(5));
     }

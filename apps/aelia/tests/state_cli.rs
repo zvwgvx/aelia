@@ -1,10 +1,12 @@
 use std::{path::Path, process::Command};
 
+mod support;
+
 #[test]
 fn explicit_init_then_status_preserves_identity_and_does_not_create_default_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fresh");
-    let status = cli(dir.path(), &["status", path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", path.to_str().unwrap()]);
     assert!(!status.status.success());
     assert!(!path.exists());
     let init = cli(
@@ -12,7 +14,7 @@ fn explicit_init_then_status_preserves_identity_and_does_not_create_default_stat
         &["init", path.to_str().unwrap(), "example-aelia"],
     );
     assert!(init.status.success(), "{init:?}");
-    let status = cli(dir.path(), &["status", path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", path.to_str().unwrap()]);
     assert!(status.status.success(), "{status:?}");
     assert_eq!(
         String::from_utf8(status.stdout).unwrap(),
@@ -53,7 +55,7 @@ fn config_file_is_explicit_and_unknown_fields_do_not_create_a_database() {
         ],
     );
     assert!(init.status.success(), "{init:?}");
-    let status = cli(dir.path(), &["status", path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", path.to_str().unwrap()]);
     assert!(
         String::from_utf8(status.stdout)
             .unwrap()
@@ -135,7 +137,7 @@ fn root_dotenv_is_never_auto_loaded() {
     .unwrap();
     let init = cli(dir.path(), &["init", "--state-dir", path.to_str().unwrap()]);
     assert!(init.status.success(), "{init:?}");
-    let status = cli(dir.path(), &["status", path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", path.to_str().unwrap()]);
     assert!(status.status.success(), "{status:?}");
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(
@@ -164,7 +166,7 @@ fn declared_env_overrides_file_and_flag_overrides_env() {
         &[("AELIA_ENTITY_ID", "env-entity")],
     );
     assert!(init.status.success(), "{init:?}");
-    let status = cli(dir.path(), &["status", from_env_path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", from_env_path.to_str().unwrap()]);
     assert!(
         String::from_utf8(status.stdout)
             .unwrap()
@@ -192,7 +194,7 @@ fn declared_env_overrides_file_and_flag_overrides_env() {
         &[("AELIA_ENTITY_ID", "env-entity")],
     );
     assert!(init.status.success(), "{init:?}");
-    let status = cli(dir.path(), &["status", from_flag_path.to_str().unwrap()]);
+    let status = cli(dir.path(), &["inspect", from_flag_path.to_str().unwrap()]);
     assert!(
         String::from_utf8(status.stdout)
             .unwrap()
@@ -240,44 +242,36 @@ fn configured_local_text_commits_a_distinct_canonical_source_on_each_launch() {
         format!("entity_id = \"from-config\"\nstate_dir = {:?}\n", path),
     )
     .unwrap();
+    let service = support::TestService::start(&path, Some(&config));
     let run = |address| {
-        cli(
-            dir.path(),
-            &[
-                "local-text",
-                "--config",
-                config.to_str().unwrap(),
-                "sam",
-                address,
-                "hello",
-            ],
-        )
+        service
+            .command("local-text")
+            .args(["sam", address, "hello"])
+            .output()
+            .unwrap()
     };
     let entity = aelia_domain::EntityId::new("from-config");
     let observed = run("someone-else");
     assert!(observed.status.success(), "{observed:?}");
     assert_eq!(observed.stdout, b"observe\n");
-    let sequence = {
-        let store = aelia_infra::storage::SqliteStore::open(&path, &entity).unwrap();
-        let record = store
-            .participation_for_source("local:cli-local-text:0")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            record.decision.outcome,
-            aelia_domain::DecisionOutcome::Observe
-        );
-        store.head().unwrap().sequence
+    let metric = || {
+        let status = service.command("status").output().unwrap();
+        assert!(status.status.success(), "{status:?}");
+        serde_json::from_slice::<serde_json::Value>(&status.stdout).unwrap()
     };
-
+    let first = metric();
+    assert_eq!(first["last_decision"]["outcome"], "observe");
     let addressed = run("from-config");
     assert!(addressed.status.success(), "{addressed:?}");
     assert_eq!(addressed.stdout, b"respond\nHello.\n");
+    let second = metric();
+    let sequence =
+        |metrics: &serde_json::Value| metrics["last_decision"]["event_sequence"].as_u64().unwrap();
+    assert!(sequence(&second) > sequence(&first));
+    service.stop();
     let store = aelia_infra::storage::SqliteStore::open(&path, &entity).unwrap();
-    let record = store
-        .participation_for_source(&format!("local:cli-local-text:{sequence}"))
-        .unwrap()
-        .unwrap();
+    let record = store.last_participation().unwrap().unwrap();
+    assert_eq!(record.sequence, sequence(&second));
     assert_eq!(
         record.decision.recipient,
         Some(aelia_domain::ActorId::new("sam"))
@@ -289,7 +283,7 @@ fn configured_local_text_commits_a_distinct_canonical_source_on_each_launch() {
 }
 
 #[test]
-fn configured_entry_points_refuse_an_unverified_engine_before_creating_state() {
+fn service_validates_provider_and_clients_never_boot_an_unverified_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fresh");
     let config = dir.path().join("app.toml");
@@ -310,9 +304,13 @@ fn configured_entry_points_refuse_an_unverified_engine_before_creating_state() {
         let output = cli(dir.path(), &args);
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
+        let expected = if command == "serve" {
+            "agent.primary model must be nvidia/qwen/qwen4-35b-a3b"
+        } else {
+            "Cannot connect to AELIA Service"
+        };
         assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("agent.primary model must be nvidia/qwen/qwen4-35b-a3b"),
+            String::from_utf8_lossy(&output.stderr).contains(expected),
             "{output:?}"
         );
         assert!(!path.exists());
@@ -677,6 +675,29 @@ fn owner_memory_transfer_preserves_review_history_and_reconciles_old_packages() 
     assert_eq!(restored.status, BeliefStatus::Retracted);
     assert_eq!(store.identity_projection().unwrap().revision, 1);
     assert_eq!(store.memory_diagnostics(0).unwrap().current_projections, 0);
+}
+
+#[test]
+fn owner_reflection_requires_an_existing_state_and_an_enabled_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let state = path.to_str().unwrap();
+    let reflect = ["memory", "reflect", state];
+    let missing = cli(dir.path(), &reflect);
+    assert!(!missing.status.success() && !path.exists());
+    assert!(cli(dir.path(), &["init", state]).status.success());
+    let before = aelia_infra::storage::SqliteStore::inspect_existing(&path)
+        .unwrap()
+        .1;
+    let disabled = cli(dir.path(), &reflect);
+    assert!(!disabled.status.success() && disabled.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("memory.reflect route is disabled"));
+    assert_eq!(
+        aelia_infra::storage::SqliteStore::inspect_existing(&path)
+            .unwrap()
+            .1,
+        before
+    );
 }
 
 fn cli(cwd: &Path, args: &[&str]) -> std::process::Output {
