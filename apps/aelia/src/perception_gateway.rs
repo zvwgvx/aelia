@@ -1344,15 +1344,16 @@ impl<E: EnginePort> PerceptionGateway<E> {
                 connection.clone(),
                 now,
             );
-            if may_claim
+            let dispatched = may_claim
                 && (terminal.is_none() || live.as_ref().is_some_and(|connected| **connected))
                 && lane.ready
                 && self
                     .controller
                     .authorize_engine_dispatch(&job.request, now)
                     .is_ok()
-                && lane.jobs.try_send(job).is_ok()
-            {
+                && lane.jobs.try_send(job).is_ok();
+            drop(live);
+            if dispatched {
                 lane.active = Some(active);
             } else {
                 let result = self

@@ -157,6 +157,73 @@ pub fn questions(topics: &[String]) -> BTreeMap<String, DecisionQuestion> {
     questions
 }
 
+fn affect_signal(
+    intensity: f64,
+    valence: AffectValence,
+    activation: AffectActivation,
+    policy: DecisionPolicy,
+) -> Option<AffectSignal> {
+    if valence == AffectValence::Neutral && activation == AffectActivation::Neutral {
+        return None;
+    }
+    let percent = intensity * 100.0 / 3.0;
+    (percent.is_finite()
+        && (0.0..=100.0).contains(&percent)
+        && percent >= policy.affect_min_intensity_percent as f64)
+        .then_some(AffectSignal {
+            valence,
+            activation,
+            strength_percent: percent.round() as u8,
+        })
+        .filter(|signal| signal.strength_percent > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emotional_impact_is_independent_of_memory_significance() {
+        let policy = DecisionPolicy::default();
+        let calm = affect_signal(
+            1.941,
+            AffectValence::Positive,
+            AffectActivation::Calming,
+            policy,
+        )
+        .unwrap();
+        assert_eq!(calm.strength_percent, 65);
+        assert_eq!(calm.activation, AffectActivation::Calming);
+        assert!(
+            affect_signal(
+                0.006,
+                AffectValence::Positive,
+                AffectActivation::Neutral,
+                policy
+            )
+            .is_none()
+        );
+        assert!(
+            affect_signal(
+                3.0,
+                AffectValence::Neutral,
+                AffectActivation::Neutral,
+                policy
+            )
+            .is_none()
+        );
+        assert!(
+            affect_signal(
+                f64::NAN,
+                AffectValence::Negative,
+                AffectActivation::Activating,
+                policy
+            )
+            .is_none()
+        );
+    }
+}
+
 impl Assessment {
     pub fn from_response(
         response: DecisionResponse,
@@ -206,13 +273,7 @@ impl Assessment {
             "neutral" => AffectActivation::Neutral,
             _ => return None,
         };
-        let affect = (intensity * 100.0 >= policy.affect_min_intensity_percent as f64 * 3.0
-            && significance * 100.0 >= policy.affect_min_significance_percent as f64 * 3.0)
-            .then_some(AffectSignal {
-                valence,
-                activation,
-                strength_percent: (intensity * 100.0 / 3.0).round() as u8,
-            });
+        let affect = affect_signal(intensity, valence, activation, policy);
         let topic = winner("attention")
             .and_then(|topic| topic.strip_prefix("topic"))
             .and_then(|id| id.parse::<usize>().ok())

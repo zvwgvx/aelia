@@ -76,8 +76,14 @@ impl DecisionWork {
         let observation_terms: std::collections::HashSet<_> = terms(observation).collect();
         let focus = self.request.state.get("public_focus");
         self.topics.sort_by_cached_key(|topic| {
-            let overlap = terms(topic).filter(|word| observation_terms.contains(word)).count();
-            (std::cmp::Reverse(overlap), std::cmp::Reverse(Some(topic) == focus), topic.clone())
+            let overlap = terms(topic)
+                .filter(|word| observation_terms.contains(word))
+                .count();
+            (
+                std::cmp::Reverse(overlap),
+                std::cmp::Reverse(Some(topic) == focus),
+                topic.clone(),
+            )
         });
         self.request.questions = aelia_core::cognitive_decision::questions(&self.topics);
         let mut base = budget.request_tokens(&self.request)?;
@@ -87,7 +93,14 @@ impl DecisionWork {
             base = budget.request_tokens(&self.request)?;
         }
         if self.topics.len() != available_topics {
-            self.request.state.insert("topic_coverage".into(), format!("{}/{} eligible topics fit. Select none if the observation's topic is missing.", self.topics.len(), available_topics));
+            self.request.state.insert(
+                "topic_coverage".into(),
+                format!(
+                    "{}/{} eligible topics fit. Select none if the observation's topic is missing.",
+                    self.topics.len(),
+                    available_topics
+                ),
+            );
             base = budget.request_tokens(&self.request)?;
         }
         let mut ranked = std::mem::take(&mut self.history);

@@ -686,7 +686,9 @@ impl<E: EnginePort> Controller<E> {
                 || meta.topology.audience != disclosure.topology.audience
                 || match audience {
                     Audience::Participant(_) => {
-                        turn.addressed.is_none() || actor.as_str() != turn.speaker || item.addressed != turn.addressed
+                        turn.addressed.is_none()
+                            || actor.as_str() != turn.speaker
+                            || item.addressed != turn.addressed
                     }
                     Audience::Unknown => true,
                     Audience::Group => false,
@@ -1115,12 +1117,23 @@ impl<E: EnginePort> Controller<E> {
         attempt: aelia_domain::AttemptRef,
         mut configured: aelia_domain::MemoryReadBudget,
     ) -> aelia_domain::MemoryReadBudget {
-        let extended = self.store.task(attempt.task_id).ok().flatten()
+        let extended = self
+            .store
+            .task(attempt.task_id)
+            .ok()
+            .flatten()
             .filter(|record| record.attempt == attempt.attempt_id && record.fence == attempt.fence)
             .and_then(|record| record.context)
-            .is_some_and(|context| !context.grant_refs.iter().any(|grant| grant == "memory-budget:default"));
+            .is_some_and(|context| {
+                !context
+                    .grant_refs
+                    .iter()
+                    .any(|grant| grant == "memory-budget:default")
+            });
         if !extended {
-            configured.max_recall_tokens = configured.max_recall_tokens.min(aelia_domain::MemoryReadBudget::RECALL.max_recall_tokens);
+            configured.max_recall_tokens = configured
+                .max_recall_tokens
+                .min(aelia_domain::MemoryReadBudget::RECALL.max_recall_tokens);
         }
         configured
     }
@@ -3206,6 +3219,7 @@ impl<E: EnginePort, M: aelia_core::ports::memory::MemoryKernel> TaskMemorySink<E
         {
             return Err(ProviderError::StaleAttempt);
         }
+        let budget = controller.attempt_recall_budget(request.attempt, budget);
         Ok(Self {
             controller,
             memory,

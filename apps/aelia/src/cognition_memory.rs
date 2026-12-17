@@ -262,7 +262,11 @@ impl CognitionMemory {
             self.interrupt();
             self.attempt = active.map(|attempt| {
                 let budget = controller.attempt_recall_budget(attempt, self.budget);
-                AttemptMemory { attempt, session_id: None, budget: AttemptMemoryBudget::new(budget) }
+                AttemptMemory {
+                    attempt,
+                    session_id: None,
+                    budget: AttemptMemoryBudget::new(budget),
+                }
             });
         }
         if self.busy {

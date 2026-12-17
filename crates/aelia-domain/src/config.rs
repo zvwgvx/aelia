@@ -372,7 +372,6 @@ pub struct CognitionSectionConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionPolicy {
     pub affect_min_intensity_percent: u64,
-    pub affect_min_significance_percent: u64,
     pub substantive_topic_percent: u64,
     pub boolean_acceptance_percent: u64,
 }
@@ -381,7 +380,6 @@ impl Default for DecisionPolicy {
     fn default() -> Self {
         Self {
             affect_min_intensity_percent: 50,
-            affect_min_significance_percent: 33,
             substantive_topic_percent: 50,
             boolean_acceptance_percent: 50,
         }
@@ -514,7 +512,6 @@ impl AppConfig {
         let decision = self.cognition.decision_policy;
         if [
             decision.affect_min_intensity_percent,
-            decision.affect_min_significance_percent,
             decision.substantive_topic_percent,
             decision.boolean_acceptance_percent,
         ]
@@ -764,10 +761,6 @@ impl AppConfig {
                     (
                         "affect_min_intensity_percent",
                         &mut current.affect_min_intensity_percent,
-                    ),
-                    (
-                        "affect_min_significance_percent",
-                        &mut current.affect_min_significance_percent,
                     ),
                     (
                         "substantive_topic_percent",
