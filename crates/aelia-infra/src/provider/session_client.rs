@@ -43,6 +43,44 @@ pub const LIVE_OUTPUT_TOKENS: u32 = 32_768;
 pub const LIVE_TURN_TIMEOUT_MS: u64 = 300_000;
 const MAX_DSH_TIMEOUT_MS: u64 = 900_000;
 
+fn probe_gateway(
+    secret: &SecretRef,
+) -> Result<(super::llm_gateway::GatewayEndpoint, String), ProviderError> {
+    use super::llm_gateway::{
+        GatewayEndpoint, GatewayIngress, LlmGateway, OpenAiRoute, ephemeral_caller_key,
+    };
+    use aelia_domain::{InferenceCaller, Locality, ReasoningEffort, RouteConfig, RouteId};
+    let id = RouteId::AgentPrimary;
+    let config = RouteConfig {
+        enabled: true,
+        model: Some(LIVE_MODEL.into()),
+        base_url: Some(LIVE_GATEWAY.into()),
+        context_tokens: Some(LIVE_CONTEXT_TOKENS.into()),
+        max_output_tokens: Some(LIVE_OUTPUT_TOKENS.into()),
+        streaming: true,
+        locality: Locality::Remote,
+        deadline_ms: LIVE_TURN_TIMEOUT_MS,
+        secret_ref: secret.clone(),
+        ..RouteConfig::default()
+    };
+    let gateway = LlmGateway::new(
+        [OpenAiRoute {
+            id,
+            config: &config,
+            reasoning: ReasoningEffort::High,
+            developer_role: false,
+        }],
+        true,
+    )
+    .map_err(|_| ProviderError::Unavailable)?;
+    let key = ephemeral_caller_key().map_err(|_| ProviderError::Unavailable)?;
+    let ingress = GatewayIngress::new(InferenceCaller::Dsharness, id, key.clone())
+        .map_err(|_| ProviderError::InvalidRequest)?;
+    let endpoint = GatewayEndpoint::start(gateway, 0, vec![ingress])
+        .map_err(|_| ProviderError::Unavailable)?;
+    Ok((endpoint, key))
+}
+
 struct DshRouteEnvironment<'a> {
     base_url: &'a str,
     api_key: &'a str,
@@ -484,7 +522,8 @@ impl DshSessionClient {
         config: DshSessionConfig,
         secret: &SecretRef,
     ) -> Result<EngineResult, ProviderError> {
-        let mut client = Self::spawn_pinned_live(config, None, secret)?;
+        let (endpoint, key) = probe_gateway(secret)?;
+        let mut client = Self::spawn_pinned_live(config, None, &endpoint, &key)?;
         client.run_probe(
             None,
             "AELIA-PINNED-LIVE-SENTINEL. This is a synthetic instruction-following test. Reply with exactly: paper crane nine. Do not include any other words or formatting.",
@@ -499,7 +538,8 @@ impl DshSessionClient {
         request: &EngineRequest,
         sink: Box<dyn CapabilitySink>,
     ) -> Result<EngineResult, ProviderError> {
-        let mut client = Self::spawn_pinned_live(config, Some(bridge_patch), secret)?;
+        let (endpoint, key) = probe_gateway(secret)?;
+        let mut client = Self::spawn_pinned_live(config, Some(bridge_patch), &endpoint, &key)?;
         let mut sink = sink;
         client.execute_with_capabilities(request, sink.as_mut())
     }
@@ -507,7 +547,8 @@ impl DshSessionClient {
     fn spawn_pinned_live(
         config: DshSessionConfig,
         bridge_patch: Option<&std::path::Path>,
-        secret: &SecretRef,
+        endpoint: &super::llm_gateway::GatewayEndpoint,
+        caller_key: &str,
     ) -> Result<Self, ProviderError> {
         Self::validate_probe(&config)?;
         if config.model != LIVE_MODEL
@@ -517,15 +558,12 @@ impl DshSessionClient {
         {
             return Err(ProviderError::InvalidRequest);
         }
-        let api_key = super::transport::resolve_secret(secret).ok_or(ProviderError::Unavailable)?;
-        if !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(ProviderError::InvalidRequest);
-        }
+        let base_url = endpoint.base_url(aelia_domain::InferenceCaller::Dsharness);
         let mut client = Self::spawn_configured(
             config,
             Some(DshRouteEnvironment {
-                base_url: LIVE_GATEWAY,
-                api_key: &api_key,
+                base_url: &base_url,
+                api_key: caller_key,
                 context_tokens: LIVE_CONTEXT_TOKENS,
             }),
             bridge_patch,
@@ -660,15 +698,32 @@ impl DshSessionClient {
             }
         }
         if config.provider == LIVE_PROVIDER {
-            let patch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../deploy/dsh/qwen4.patch.yml");
-            if std::fs::read(&patch).ok().as_deref()
-                != Some(include_bytes!("../../../../deploy/dsh/qwen4.patch.yml"))
-            {
+            let patch = config
+                .profile_patch
+                .as_ref()
+                .ok_or(ProviderError::InvalidRequest)?
+                .with_file_name("qwen4.patch.yml");
+            let template = include_str!("../../../../deploy/dsh/qwen4.patch.yml");
+            if std::fs::read(&patch).ok().as_deref() != Some(template.as_bytes()) {
                 return Err(ProviderError::InvalidRequest);
             }
+            let local_url = route
+                .as_ref()
+                .ok_or(ProviderError::InvalidRequest)?
+                .base_url;
+            let local_patch = config.home.join("qwen4-gateway.patch.yml");
+            std::fs::write(
+                &local_patch,
+                template.replace("http://127.0.0.1:0/dsharness/v1", local_url),
+            )
+            .map_err(|_| ProviderError::Unavailable)?;
             argv.push("--patch".into());
-            argv.push(patch.to_str().ok_or(ProviderError::InvalidRequest)?.into());
+            argv.push(
+                local_patch
+                    .to_str()
+                    .ok_or(ProviderError::InvalidRequest)?
+                    .into(),
+            );
         }
         if let Some(patch) = bridge_patch {
             argv.push("--patch".into());
@@ -685,7 +740,7 @@ impl DshSessionClient {
             .env("DSH_TELEMETRY_DISABLED", "1");
         if let Some(route) = route {
             if config.provider == LIVE_PROVIDER {
-                command.env("AELIA_INFERENCE_API_KEY", route.api_key);
+                command.env("AELIA_LLM_GATEWAY_KEY", route.api_key);
             } else {
                 command
                     .env("DEEPSEEK_BASE_URL", route.base_url)
@@ -789,9 +844,10 @@ impl DshSessionClient {
     pub fn spawn_live(
         config: DshSessionConfig,
         bridge_patch: &std::path::Path,
-        secret: &SecretRef,
+        endpoint: &super::llm_gateway::GatewayEndpoint,
+        caller_key: &str,
     ) -> Result<Self, ProviderError> {
-        Self::spawn_pinned_live(config, Some(bridge_patch), secret)
+        Self::spawn_pinned_live(config, Some(bridge_patch), endpoint, caller_key)
     }
 
     /// Whether native tools are provably disabled for the active profile.
@@ -812,18 +868,18 @@ impl DshSessionClient {
     fn initialize(&mut self) -> Result<(), ProviderError> {
         let id = self.next_id();
         let cwd = self.config.cwd.to_string_lossy().into_owned();
-        let response = self.request(
-            "initialize",
-            json!({
-                "cwd": cwd,
-                "provider": self.config.provider,
-                "model": self.config.model,
-                "maxTokens": self.config.max_tokens,
-                "approvalRequests": true,
-                "capabilities": { "userQuestions": true },
-            }),
-            id,
-        )?;
+        let mut params = json!({
+            "cwd": cwd,
+            "provider": self.config.provider,
+            "model": self.config.model,
+            "maxTokens": self.config.max_tokens,
+            "approvalRequests": true,
+            "capabilities": { "userQuestions": true },
+        });
+        if self.config.provider == LIVE_PROVIDER {
+            params["reasoningEffort"] = json!("high");
+        }
+        let response = self.request("initialize", params, id)?;
         if response
             .pointer("/serverInfo/version")
             .and_then(Value::as_str)

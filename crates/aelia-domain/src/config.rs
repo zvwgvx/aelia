@@ -7,7 +7,7 @@
 //! the process environment or a `.env` file.
 //!
 //! Precedence: defaults -> selected file -> declared env -> explicit flags.
-//! The config file may contain `SecretRef`s only (`env:NAME` / `file:path`);
+//! The config file may contain `SecretRef`s only (`env:NAME`, `file:path`, or `json-env:/path#NAME`);
 //! a literal secret anywhere (file, env override or flag) is rejected with
 //! [`ConfigError::SecretMustBeRef`] and the value is never echoed back.
 
@@ -32,19 +32,21 @@ pub enum RouteId {
     Embedding,
     Reranker,
     AffectEvaluate,
+    CognitiveDecision,
     PerceptionVision,
     PerceptionStt,
     OutputTts,
 }
 
 impl RouteId {
-    pub const ALL: [RouteId; 9] = [
+    pub const ALL: [RouteId; 10] = [
         Self::AgentPrimary,
         Self::MemoryExtract,
         Self::MemoryReflect,
         Self::Embedding,
         Self::Reranker,
         Self::AffectEvaluate,
+        Self::CognitiveDecision,
         Self::PerceptionVision,
         Self::PerceptionStt,
         Self::OutputTts,
@@ -58,6 +60,7 @@ impl RouteId {
             Self::Embedding => "embedding",
             Self::Reranker => "reranker",
             Self::AffectEvaluate => "affect.evaluate",
+            Self::CognitiveDecision => "cognitive.decision",
             Self::PerceptionVision => "perception.vision",
             Self::PerceptionStt => "perception.stt",
             Self::OutputTts => "output.tts",
@@ -77,6 +80,7 @@ impl RouteId {
             Self::Embedding => "EMBEDDING",
             Self::Reranker => "RERANKER",
             Self::AffectEvaluate => "AFFECT_EVALUATE",
+            Self::CognitiveDecision => "COGNITIVE_DECISION",
             Self::PerceptionVision => "PERCEPTION_VISION",
             Self::PerceptionStt => "PERCEPTION_STT",
             Self::OutputTts => "OUTPUT_TTS",
@@ -93,6 +97,7 @@ impl RouteId {
             Self::Embedding => "embedding".to_owned(),
             Self::Reranker => "reranker".to_owned(),
             Self::AffectEvaluate => "affect.evaluate".to_owned(),
+            Self::CognitiveDecision => "cognitive.decision".to_owned(),
             Self::PerceptionVision => "perception.vision".to_owned(),
             Self::PerceptionStt => "perception.stt".to_owned(),
             Self::OutputTts => "output.tts".to_owned(),
@@ -359,7 +364,28 @@ pub struct ParticipationConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CognitionSectionConfig {
     pub interests: Vec<String>,
+    pub decision_public_topics: Vec<String>,
     pub attention_salience_threshold: u64,
+    pub decision_policy: DecisionPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecisionPolicy {
+    pub affect_min_intensity_percent: u64,
+    pub affect_min_significance_percent: u64,
+    pub substantive_topic_percent: u64,
+    pub boolean_acceptance_percent: u64,
+}
+
+impl Default for DecisionPolicy {
+    fn default() -> Self {
+        Self {
+            affect_min_intensity_percent: 50,
+            affect_min_significance_percent: 33,
+            substantive_topic_percent: 50,
+            boolean_acceptance_percent: 50,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,6 +511,20 @@ impl AppConfig {
             ));
         }
         self.storage.validate()?;
+        let decision = self.cognition.decision_policy;
+        if [
+            decision.affect_min_intensity_percent,
+            decision.affect_min_significance_percent,
+            decision.substantive_topic_percent,
+            decision.boolean_acceptance_percent,
+        ]
+        .into_iter()
+        .any(|percent| percent > 100)
+        {
+            return Err(ConfigError::InvalidLimit(
+                "cognition decision thresholds must be percentages in 0..=100".into(),
+            ));
+        }
         if self.cognition.attention_salience_threshold > 100
             || self.cognition.interests.len() > 64
             || self
@@ -495,6 +535,21 @@ impl AppConfig {
         {
             return Err(ConfigError::InvalidLimit(
                 "invalid cognition interests or salience percentage".to_owned(),
+            ));
+        }
+        if self
+            .cognition
+            .decision_public_topics
+            .iter()
+            .enumerate()
+            .any(|(i, topic)| {
+                !self.cognition.interests.contains(topic)
+                    || self.cognition.decision_public_topics[..i].contains(topic)
+            })
+        {
+            return Err(ConfigError::InvalidLimit(
+                "cognition.decision_public_topics must be distinct declared public interests"
+                    .to_owned(),
             ));
         }
         for (route, route_config) in &self.engine.routes {
@@ -694,8 +749,46 @@ impl AppConfig {
             reject_unknown(
                 table,
                 "cognition",
-                &["interests", "attention_salience_threshold"],
+                &[
+                    "interests",
+                    "attention_salience_threshold",
+                    "decision_public_topics",
+                    "decision_policy",
+                ],
             )?;
+            if let Some(value) = table.get("decision_policy") {
+                let path = "cognition.decision_policy";
+                let policy = as_table(value, path)?;
+                let current = &mut self.cognition.decision_policy;
+                let fields = [
+                    (
+                        "affect_min_intensity_percent",
+                        &mut current.affect_min_intensity_percent,
+                    ),
+                    (
+                        "affect_min_significance_percent",
+                        &mut current.affect_min_significance_percent,
+                    ),
+                    (
+                        "substantive_topic_percent",
+                        &mut current.substantive_topic_percent,
+                    ),
+                    (
+                        "boolean_acceptance_percent",
+                        &mut current.boolean_acceptance_percent,
+                    ),
+                ];
+                reject_unknown(policy, path, &fields.each_ref().map(|(name, _)| *name))?;
+                for (name, slot) in fields {
+                    if let Some(value) = policy.get(name) {
+                        *slot = as_u64(value, &format!("{path}.{name}"))?;
+                    }
+                }
+            }
+            if let Some(value) = table.get("decision_public_topics") {
+                self.cognition.decision_public_topics =
+                    as_string_list(value, "cognition.decision_public_topics")?;
+            }
             if let Some(value) = table.get("interests") {
                 self.cognition.interests = as_string_list(value, "cognition.interests")?;
             }
@@ -818,6 +911,7 @@ impl AppConfig {
                 SecretRef::File(path) => {
                     std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control)
                 }
+                SecretRef::JsonEnv { .. } => true,
                 SecretRef::Unavailable => !enabled,
             };
             if !valid_ref {
@@ -1353,9 +1447,26 @@ fn parse_u64(value: &str, path: &str) -> Result<u64, ConfigError> {
         .map_err(|_| ConfigError::InvalidValue(format!("{path}: expected a non-negative integer")))
 }
 
-/// Parse `env:NAME` / `file:path` references. Anything else is a literal
+/// Parse a secret reference. Anything else is a literal
 /// secret and is rejected without echoing the value.
 pub fn parse_secret_ref(value: &str) -> Result<SecretRef, ConfigError> {
+    if let Some(spec) = value.strip_prefix("json-env:") {
+        let (path, name) = spec.rsplit_once('#').ok_or(ConfigError::SecretMustBeRef)?;
+        let mut bytes = name.bytes();
+        if !std::path::Path::new(path).is_absolute()
+            || path.chars().any(char::is_control)
+            || !bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(ConfigError::SecretMustBeRef);
+        }
+        return Ok(SecretRef::JsonEnv {
+            path: path.to_owned(),
+            name: name.to_owned(),
+        });
+    }
     if let Some(name) = value.strip_prefix("env:") {
         if name.is_empty() {
             return Err(ConfigError::SecretMustBeRef);
@@ -1406,7 +1517,7 @@ impl fmt::Display for ConfigError {
             Self::SecretMustBeRef => {
                 write!(
                     f,
-                    "secret must be a reference (env:NAME or file:path), not a literal value"
+                    "secret must be a reference (env:NAME, file:path, or json-env:/path#NAME), not a literal value"
                 )
             }
             Self::InvalidLimit(message) => write!(f, "invalid config limit: {message}"),

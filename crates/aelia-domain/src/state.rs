@@ -276,6 +276,32 @@ pub enum ProposalOrigin {
     Observe,
     Decay,
     Intention,
+    SemanticAttention,
+    SemanticAffect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffectValence {
+    Negative,
+    Neutral,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffectActivation {
+    Calming,
+    Neutral,
+    Activating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AffectSignal {
+    pub valence: AffectValence,
+    pub activation: AffectActivation,
+    pub strength_percent: u8,
 }
 
 impl ProposalOrigin {
@@ -284,6 +310,8 @@ impl ProposalOrigin {
             Self::Observe => "observe",
             Self::Decay => "decay",
             Self::Intention => "intention",
+            Self::SemanticAttention => "semantic_attention",
+            Self::SemanticAffect => "semantic_affect",
         }
     }
 
@@ -293,6 +321,8 @@ impl ProposalOrigin {
             "observe" => Some(Self::Observe),
             "decay" => Some(Self::Decay),
             "intention" => Some(Self::Intention),
+            "semantic_attention" => Some(Self::SemanticAttention),
+            "semantic_affect" => Some(Self::SemanticAffect),
             _ => None,
         }
     }
@@ -317,6 +347,15 @@ pub struct StateProposal {
     /// The full post-transition snapshot; `after.revision` is ignored on
     /// adoption (the kernel writes `expected_revision + 1`).
     pub after: CognitiveState,
+    pub affect_signal: Option<AffectSignal>,
+    pub semantic_topic: Option<(String, TopicPriority)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicPriority {
+    Passing,
+    Substantive,
 }
 
 impl StateProposal {
@@ -335,6 +374,8 @@ impl StateProposal {
             expires_at: None,
             at,
             after,
+            affect_signal: None,
+            semantic_topic: None,
         }
     }
 }

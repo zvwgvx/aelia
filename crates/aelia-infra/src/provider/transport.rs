@@ -295,33 +295,78 @@ pub fn resolve_secret(reference: &aelia_domain::SecretRef) -> Option<String> {
     const MAX_SECRET_BYTES: u64 = 8192;
     let value = match reference {
         aelia_domain::SecretRef::Env(name) => std::env::var(name).ok()?,
-        aelia_domain::SecretRef::File(path) => {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            if !metadata.is_file() || metadata.len() > MAX_SECRET_BYTES {
-                return None;
-            }
-            let file = std::fs::File::open(path).ok()?;
-            let opened = file.metadata().ok()?;
-            if !opened.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
-                    return None;
-                }
-            }
-            let mut text = String::new();
-            file.take(MAX_SECRET_BYTES + 1)
-                .read_to_string(&mut text)
-                .ok()?;
-            if text.len() as u64 > MAX_SECRET_BYTES {
-                return None;
-            }
-            text.trim().to_owned()
+        aelia_domain::SecretRef::File(path) => read_secret_file(path, MAX_SECRET_BYTES, false)?
+            .trim()
+            .to_owned(),
+        aelia_domain::SecretRef::JsonEnv { path, name } => {
+            let text = read_secret_file(path, 64 * 1024, true)?;
+            let data: serde_json::Value = serde_json::from_str(&text).ok()?;
+            data.get("env")?.get(name)?.as_str()?.to_owned()
         }
         aelia_domain::SecretRef::Unavailable => return None,
     };
     (!value.is_empty() && value.len() as u64 <= MAX_SECRET_BYTES).then_some(value)
+}
+
+fn read_secret_file(path: &str, limit: u64, require_private: bool) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.dev() != opened.dev()
+            || metadata.ino() != opened.ino()
+            || require_private
+                && (opened.mode() & 0o077 != 0 || !std::path::Path::new(path).is_absolute())
+        {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    if require_private {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
+}
+
+#[cfg(all(test, unix))]
+mod secret_tests {
+    use super::resolve_secret;
+    use aelia_domain::SecretRef;
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn protected_json_environment_reference_resolves_only_the_named_string() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "{}",
+            serde_json::json!({"env":{"KEY":"fixture-value","OTHER":42}})
+        )
+        .unwrap();
+        let reference = |path: &std::path::Path, name: &str| SecretRef::JsonEnv {
+            path: path.to_str().unwrap().into(),
+            name: name.into(),
+        };
+        assert_eq!(
+            resolve_secret(&reference(file.path(), "KEY")).as_deref(),
+            Some("fixture-value")
+        );
+        assert_eq!(resolve_secret(&reference(file.path(), "OTHER")), None);
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(file.path(), &link).unwrap();
+        assert_eq!(resolve_secret(&reference(&link, "KEY")), None);
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve_secret(&reference(file.path(), "KEY")), None);
+    }
 }

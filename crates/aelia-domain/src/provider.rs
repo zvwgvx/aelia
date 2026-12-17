@@ -5,6 +5,7 @@ use std::fmt;
 pub enum SecretRef {
     Env(String),
     File(String),
+    JsonEnv { path: String, name: String },
     Unavailable,
 }
 
@@ -27,6 +28,7 @@ impl fmt::Display for SecretRef {
         match self {
             Self::Env(name) => write!(f, "env:{name}"),
             Self::File(path) => write!(f, "file:{path}"),
+            Self::JsonEnv { path, name } => write!(f, "json-env:{path}#{name}"),
             Self::Unavailable => write!(f, "unavailable"),
         }
     }

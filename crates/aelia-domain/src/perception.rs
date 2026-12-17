@@ -141,6 +141,7 @@ impl PerceptionConfig {
                 SecretRef::Env(value) => (0_u8, value).hash(&mut hasher),
                 SecretRef::File(value) => (1_u8, value).hash(&mut hasher),
                 SecretRef::Unavailable => 2_u8.hash(&mut hasher),
+                SecretRef::JsonEnv { path, name } => (3_u8, path, name).hash(&mut hasher),
             }
             adapter.allowed_scopes.hash(&mut hasher);
         }

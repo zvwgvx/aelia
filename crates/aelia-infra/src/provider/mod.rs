@@ -1,6 +1,7 @@
 pub mod dsharness;
 pub mod hindsight;
 pub mod hindsight_worker;
+pub mod llm_gateway;
 pub mod session_client;
 pub mod transport;
 

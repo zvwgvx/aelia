@@ -6,6 +6,7 @@ mod engine;
 mod events;
 mod grants;
 mod identity;
+mod inference;
 mod memory;
 mod perception;
 mod provider;
@@ -18,6 +19,7 @@ pub use engine::*;
 pub use events::*;
 pub use grants::*;
 pub use identity::*;
+pub use inference::*;
 pub use memory::*;
 pub use perception::*;
 pub use provider::*;
@@ -88,6 +90,11 @@ pub enum DecisionReason {
     OutsideInterests,
     LocalGreeting,
     AddressedRequest,
+    SemanticObservation,
+    SemanticDecline,
+    ExplicitSilence,
+    SemanticDefer,
+    SemanticReassessmentUnavailable,
     /// Speaker is the entity itself (own output): observed, never answered.
     OwnOutput,
 }
