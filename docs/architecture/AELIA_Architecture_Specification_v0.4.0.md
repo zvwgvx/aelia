@@ -5,7 +5,7 @@
 | Field | Value |
 | --- | --- |
 | Version | 0.4.0 |
-| Date | 2026-12-14 |
+| Date | 2026-12-14; LLM Gateway amendment 2026-12-17 |
 | Document type | Unified system, identity and memory architecture for a complete implementation from scratch |
 | Scope | Core, agency, social participation, identity evolution, memory, inference, world, embodiment and complete new implementation |
 | Intended audience | AELIA developers and implementation agents |
@@ -17,7 +17,8 @@
 
 Tài liệu này định nghĩa kiến trúc mục tiêu để **triển khai lại toàn bộ AELIA từ đầu**, theo quyết định của chủ dự án ngày 2026-12-14. Các module, dữ liệu, giao diện và luồng vận hành bên dưới là yêu cầu cho bản triển khai mới. Tài liệu không dùng một snapshot source code hoặc tài liệu project cũ làm căn cứ mô tả hiện trạng.
 
-- **Accepted direction**: triển khai mới toàn bộ AELIA; Core sở hữu lifecycle, identity authority và state; ưu tiên tích hợp DSHarness qua Engine Port có thể thay thế; ưu tiên Hindsight cho cognitive memory trong Phase I; AELIA sở hữu trải nghiệm và khả năng chuyển giao ký ức; MemOS/native memory nằm ngoài phạm vi build ban đầu.
+- **Accepted direction**: triển khai mới toàn bộ AELIA; Core sở hữu lifecycle, identity authority và state; DSHarness là execution engine chính thức qua Engine Port; ưu tiên Hindsight cho cognitive memory trong Phase I; AELIA sở hữu trải nghiệm và khả năng chuyển giao ký ức; MemOS/native memory nằm ngoài phạm vi build ban đầu.
+- **Accepted inference direction (2026-12-17)**: AELIA LLM Gateway là tầng gọi model dùng chung cho DSHarness, Hindsight và các module cognition; module khởi tạo request sở hữu nội dung và tác vụ. Chi tiết tại mục 10 và ADR-019.
 - **Proposed contracts**: module decomposition, state-first persistence, participation và social decisions, bounded persona evolution, memory investigation, policy, deployment và ngưỡng nghiệm thu. Chúng là hướng thiết kế của bản v0.4.0, chưa phải hành vi đã được kiểm chứng bằng implementation.
 - **Optional candidate**: AgentSoul có thể cung cấp identity/personality projection sau khi đánh giá nhu cầu; không phải dependency bắt buộc. Identity authority thuộc AELIA dù chọn adapter nào. Baseline native identity adapter ở Phase I là đề xuất implementation tối thiểu.
 - **Validation required**: phiên bản và API thực tế của DSHarness/AgentSoul/Hindsight, khả năng tách identity khỏi memory, giao thức tích hợp, model route, phần cứng và chi phí inference.
@@ -81,7 +82,7 @@ Không train foundation model riêng; không tuyên bố triển khai ý thức 
 
 ## 2. Phạm vi triển khai mới
 
-Toàn bộ thành phần do AELIA sở hữu được thiết kế và implement mới theo các boundary trong đặc tả. DSHarness và Hindsight là các tích hợp được ưu tiên; AgentSoul là ứng viên tùy chọn cho identity projection. Bản triển khai mới sử dụng upstream qua adapter, không yêu cầu viết lại các sản phẩm đó. Quyết định dùng adapter cụ thể phải dựa trên chức năng cần thiết và ma trận tương thích ở B0.
+Toàn bộ thành phần do AELIA sở hữu được thiết kế và implement mới theo các boundary trong đặc tả. DSHarness là execution engine chính thức; Hindsight là tích hợp cognitive memory được ưu tiên; AgentSoul là ứng viên tùy chọn cho identity projection. Bản triển khai mới sử dụng upstream qua adapter, không yêu cầu viết lại các sản phẩm đó. Quyết định dùng adapter cụ thể phải dựa trên chức năng cần thiết và ma trận tương thích ở B0.
 
 | Phạm vi | Nội dung cần xây dựng |
 | --- | --- |
@@ -127,9 +128,9 @@ flowchart TB
     end
     subgraph SV[Replaceable services]
         AS[Optional AgentSoul Adapter]
-        D[DSHarness Agent Engine]
+        D[DSHarness Official Execution Engine]
         H[Hindsight Memory Provider]
-        I[Inference Gateway]
+        I[AELIA LLM Gateway]
         DB[(Hindsight PostgreSQL and pgvector)]
     end
     U --> P
@@ -151,6 +152,7 @@ flowchart TB
     B --> D
     C <--> D
     D --> I
+    C -->|Direct cognitive inference| I
     D --> G
     G <--> W
     G --> O
@@ -160,7 +162,7 @@ flowchart TB
     C -->|Presentation only| O
 ```
 
-Sơ đồ thể hiện logical boundaries, không bắt buộc tất cả box là process riêng. Nếu được chọn, AgentSoul adapter có thể được mount bên trong DSHarness theo hook đã kiểm chứng; AELIA Core vẫn sở hữu phiên bản identity và Context Builder chịu trách nhiệm tránh injection trùng. `Inference Gateway` là logical interface; việc các provider gọi chung service hay sử dụng model route riêng cần được xác minh.
+Sơ đồ thể hiện logical boundaries, không bắt buộc tất cả box là process riêng. Nếu được chọn, AgentSoul adapter có thể được mount bên trong DSHarness theo hook đã kiểm chứng; AELIA Core vẫn sở hữu phiên bản identity và Context Builder chịu trách nhiệm tránh injection trùng. `AELIA LLM Gateway` là boundary inference dùng chung: DSHarness, Hindsight và các cognitive module gửi LLM request qua boundary này. Library interface và cổng nội bộ là các hình thức truy cập có thể cùng tồn tại; cơ chế tích hợp upstream cụ thể cần được khảo sát và kiểm chứng.
 
 ### 3.2 Ownership matrix
 
@@ -223,6 +225,8 @@ Mỗi task khai báo `required_deps`. Thiếu Hindsight có thể dùng working 
 
 Trigger gồm perception, action completion, timer, goal change và state threshold. Trigger đi qua attention/participation trước khi thành task. Persona, quan hệ, ngữ cảnh, interests, workload và tài nguyên ảnh hưởng lựa chọn. Permission trả lời “được phép làm gì”; intention trả lời “muốn làm gì và vì sao”. Grant hợp lệ không bắt AELIA hành động.
 
+**Cognitive Decision System (CDS):** Executive/CognitiveScheduler dùng Decision Model (System 1) để đánh giá các lựa chọn có giới hạn trước khi cấp reasoning task (System 2). CDS là capability nội bộ của Core và dùng chung inference gateway (§10.3), không phải executive thứ hai, không tạo quyền mới và không thay thế StateKernel. Quyết định tham gia, attention, affect, động lực và significance được đánh giá theo context, identity revision và cognitive state hiện hành; mỗi domain tiếp tục sở hữu criteria và transition. Không dùng decision model như bộ lọc cứng cho đối thoại.
+
 Nội sinh: scheduler xem lại interests, goal còn dang dở hoặc cơ hội mới khi có thay đổi liên quan hay lịch có giới hạn. Mỗi candidate có reason, evidence, expiry và cooldown; áp dụng coalescing, rate/depth cap và budget. Không gọi LLM ở mọi tick, không tạo vòng tự kích thích từ output của chính mình. Quiet intervals và tiếp tục quan sát là hành vi hợp lệ.
 
 Phase I đề xuất một foreground cognitive task/entity; background có quota riêng. Critical control luôn ưu tiên; sau đó xếp các intention đã được admission theo urgency, persona, quan hệ và starvation budget. Tin nhắn tới không mặc nhiên vượt mọi goal. Preemption chỉ tại điểm được hỗ trợ.
@@ -252,6 +256,8 @@ Attention, affect, interests và social state hỗ trợ quyết định hành v
 | `act` | Theo đuổi hoạt động nội bộ hoặc bên ngoài; action vẫn cần grant, không mặc nhiên kèm lời nói. |
 
 Lựa chọn dựa trên persona, relation history, mức liên quan, đang được gọi đích danh hay chỉ nghe, lượt của người khác và trạng thái hiện tại. Rationale phải cho biết yếu tố nào dẫn đến lựa chọn, đủ để audit. Một outcome có thể dẫn đến decision tiếp theo; không bắt mỗi event có một response.
+
+Đối thoại trực tiếp và lời mời mở trong nhóm được phân biệt với lời nói riêng giữa người khác. Một câu hỏi không thuộc interests, thiếu từ khóa hoặc ngôn ngữ mới không phải lý do từ chối. Observation hợp lệ có thể làm thay đổi attention/affect dù không phát lời. CDS trả phân bố xác suất trên ứng viên; Executive chọn outcome theo personality, context và policy. Explicit no-reply, audience, scope, lifecycle và grant semantics vẫn được tôn trọng. Khi kết quả thiếu/không chắc/lỗi transport, ghi rõ unavailable/uncertain, không đồng nhất với intentional silence, neutral affect, decline hay hành động đã được phép.
 
 Trước phát output, broker kiểm tra decision còn phù hợp với conversation, audience, grants và cancellation hiện hành. `response_id`/`delivery_id` dùng chống phát trùng theo contract mục 11; silence không phải lỗi delivery.
 
@@ -409,7 +415,11 @@ Phase I triển khai field policy, bounded revision path và tests cho low-risk 
 
 ### 7.1 DSHarness integration contract
 
-DSHarness là Agent Engine ưu tiên cho reasoning, planning và bounded tool execution. Core quyết định participation, tạo task khi cần và kiểm tra có cần inference hay có thể xử lý bằng policy/deterministic operation. Engine session là execution context; entity không phụ thuộc vào session đó. Tên bên dưới là contract AELIA đề xuất, phải ánh xạ sang upstream đã pin.
+DSHarness (DSH) là execution engine chính thức của AELIA, không phải model provider hay ứng viên thử nghiệm. DSH điều phối agent loop, session, reasoning, planning và tool use trong phạm vi admitted task, deadline, budget và capability Core cấp. Core quyết định participation và các quyết định cấp cao; chỉ Core sở hữu canonical identity, cognitive state, experiences, memory authority, goals và quyền. Engine session là execution context, không phải identity hoặc canonical history. Engine Port giữ ranh giới phụ thuộc và cho phép kiểm thử độc lập; không biến engine chính thức thành lựa chọn chưa quyết định.
+
+AELIA duy trì một DSH profile chính thức trên SDK/revision đã pin. Profile có thể bổ sung plugin upstream, bên thứ ba hoặc do AELIA phát triển; ưu tiên extension point/profile đã kiểm chứng trước khi sửa upstream source. Không bắt buộc viết lại plugin, nhưng chỉ bật sau khi kiểm tra source/build provenance, phiên bản và profile tương thích, capability thực tế, phạm vi dữ liệu/egress, lưu trữ, cancellation và tool mediation. Load thành công không chứng minh an toàn hay tương thích; nếu không cưỡng chế được scope thì không bật plugin trong profile chính thức. Plugin dùng inference phải đi qua AELIA LLM Gateway (ADR-019); plugin dùng memory phải qua Memory Port/capability có scope. Plugin không được tạo Core hoặc memory authority thứ hai.
+
+Tên bên dưới là contract AELIA, phải ánh xạ sang upstream đã pin.
 
 | Contract | Nội dung bắt buộc |
 | --- | --- |
@@ -676,6 +686,24 @@ Proposed starting budget (not benchmark): memory recall 2k–4k tokens, configur
 
 ## 10. Inference architecture
 
+### 10.1 AELIA LLM Gateway — mục tiêu và ownership
+
+**Accepted direction:** AELIA sở hữu một LLM Gateway làm tầng hạ tầng gọi model dùng chung cho DSHarness, Hindsight và các module cognition của AELIA. Đây là inference transport/routing boundary, không phải Agent Engine, memory orchestrator hay Cognitive Core thứ hai. Mục tiêu là các LLM request của DSHarness và Hindsight đều đi qua gateway; việc hỗ trợ qua extension, endpoint tương thích hoặc bridge cụ thể phải được khảo sát trên upstream được pin và kiểm chứng, không giả định đã tồn tại.
+
+**Request owner:** module khởi tạo sở hữu mục đích, prompt, messages, dữ liệu, tool/schema, tham số generation và cách xử lý kết quả trong phạm vi quyền của nó. Hindsight quyết định request phục vụ extraction/reflect; DSHarness quyết định request thuộc engine loop; cognitive module quyết định request thuộc tác vụ của nó. Gateway không tự sửa/viết lại prompt, thêm persona, thay đổi ý nghĩa dữ liệu, chọn nội dung đáng nhớ, tạo belief, tự ra quyết định cognition hoặc thực hiện tool. Core vẫn sở hữu canonical state, identity và authority theo các mục 3–8.
+
+**Phạm vi gateway:** route và model theo cấu hình của caller; resolve credential từ secret reference; kiểm tra khả năng giao thức/model; map request/response, gửi inference và trả structured response/error/usage; streaming khi được hỗ trợ; telemetry tối thiểu theo policy. Gateway không giữ bản sao canonical memory hoặc vận hành task/agent loop riêng. Nó không tự thực hiện tool call: tool request/result thuộc caller/DSHarness và action mediation hiện có.
+
+**Giao thức và tính trung thực:** hỗ trợ OpenAI-compatible (bao gồm 9Router và endpoint local), cùng adapters Anthropic và Gemini theo capability thực tế. Tách capability profile theo provider/model/version, không giả định mọi endpoint OpenAI-compatible giống nhau. Adapter có thể thay đổi hình thức biểu diễn protocol, nhưng phải bảo toàn ý nghĩa request, thứ tự thông điệp và semantics của system/developer, tool, schema, streaming và response khi có thể. Nếu không thể biểu diễn capability bắt buộc, trả lỗi typed cụ thể; không âm thầm bỏ tham số, hạ reasoning effort, đổi model/route, cắt context hoặc fallback. Không log secrets; prompt/response chỉ được ghi khi được policy cho phép.
+
+**Ranh giới package/process:** domain định nghĩa typed contract độc lập provider; Core sử dụng port và quyết định task/policy; infrastructure hiện thực routing, transport và provider adapters. Module cùng process có thể dùng library interface. Process riêng như Hindsight/DSHarness có thể gọi qua local Unix socket hoặc endpoint nội bộ tương thích với client của chúng. Symlink không phải IPC. Đây là lựa chọn implementation sau khi khảo sát; không yêu cầu thêm public API, remote client hoặc microservice không cần thiết. Bảo vệ cổng nội bộ, xác định caller/route và egress scope; không để platform client trực tiếp sở hữu provider credential.
+
+**Reasoning và failure:** route khai báo capability, context/output limit, reasoning effort và semantics có thể kiểm chứng. Nếu caller yêu cầu `high`, adapter phải chuyển đúng tham số theo protocol được hỗ trợ và ghi nhận requested/effective/unknown một cách trung thực; không coi việc gateway nhận trường là bằng chứng upstream đã thực thi `high`. Phân biệt unsupported capability, validation, authentication, rate limit, timeout, provider refusal và kết quả uncertain sau dispatch; bounded retry chỉ áp dụng khi an toàn. Không loại bỏ safety/permission policy hoặc xử lý né provider filter. Provider/model đã được owner cấu hình được dùng cho live test; lỗi thực tế cần được chẩn đoán, không thêm thủ tục phê duyệt thủ công làm chặn inference.
+
+**Memory và data ownership:** Hindsight vẫn sở hữu request và xử lý memory của nó; gateway chỉ chuyển request và trả response. Canonical experiences, adopted beliefs, provenance, correction và deletion vẫn thuộc các boundary memory hiện hành. Embedding và reranker là capability riêng: có thể tích hợp về sau, không mặc định ép qua LLM Gateway hoặc thay đổi model/index hiện tại. Route Hindsight phải dùng cấu hình provider được upstream hỗ trợ; không giả định credential DSH tự động dùng chung.
+
+### 10.2 Routes and resource policy
+
 AELIA should be model-independent. Model selection belongs to provider route configuration, not the canonical identity. Identity continuity needs both persistent revision checks and behavioral evaluation when changing models. Separate foreground and background budget/queues so retain, consolidation and reflection cannot starve dialogue or voice. Actual Hindsight inference routes must use supported provider configuration; do not assume DSHarness credentials are automatically reusable.
 
 | Logical route | Workload | Allocation direction |
@@ -685,10 +713,37 @@ AELIA should be model-independent. Model selection belongs to provider route con
 | `memory.reflect` | Evidence synthesis, mental model refresh | Background budget by default; admitted foreground investigation has a separate bounded allocation |
 | `embedding` | Semantic indexing/retrieval | Consistent embedding model/version |
 | `reranker` | Candidate relevance ranking | Local CPU/GPU or supported provider route |
-| `affect.evaluate` | Structured affect/state proposal | Bounded output, schema validation |
+| `affect.evaluate` | Typed affect assessment (System 1; see §10.3) | Bounded observation, domain schema validation |
+| `social.decide` | Typed social meaning/participation and recipient candidates | Foreground System 1, shared observation |
+| `attention.evaluate` | Topic relevance, salience cues, priority | System 1; Core owns dynamics |
+| `motivation.evaluate` | Rank bounded intention/goal candidates | System 1; trigger-driven, not polling |
+| `executive.select` | Select/review candidate intention and reasoning need | System 1; Executive authority |
+| `memory.significance` | Significance/retrieval need on retention-eligible evidence | System 1; MemoryOrchestrator authority |
 | `perception.vision`, `perception.stt`, `output.tts` | Multimodal processing and expression | Latency, resource isolation, privacy |
 
-A route may share a physical model server or use distinct provider endpoints. Core records usage/error/latency and applies concurrency, deadlines, queue limits, circuit breakers and quota policy. Model config includes model ID/version, context size, supported modalities, tool capability, streaming, structured outputs, locality, privacy classification and generation budget. Secrets are resolved by reference, never injected into prompts or experience payload. If switching embedding model/dimension, rebuild affected indexes; if switching extraction model, tag derived versions and evaluate regression. Local storage alone does not guarantee local inference: document and enforce egress policy for all model calls.
+A route may share a physical model server or use distinct provider endpoints. Gateway cung cấp usage/error/latency và thông tin effective/unknown cho caller; Core áp dụng concurrency, deadlines, queue limits, circuit breakers và quota policy theo workload. Model config includes model ID/version, context size, supported modalities, tool capability, streaming, structured outputs, locality, privacy classification and generation budget. Secrets are resolved by reference, never injected into prompts or experience payload. If switching embedding model/dimension, rebuild affected indexes; if switching extraction model, tag derived versions and evaluate regression. Local storage alone does not guarantee local inference: document and enforce egress policy for all model calls.
+
+### 10.3 Cognitive Decision System (ADR-020)
+
+**Accepted owner direction (2026-12-17):** integrate a specialized decision model throughout the cognitive runtime. System 1 answers bounded assessment/selection questions; System 2 generates language, novel candidates, complex reasoning and execution plans. DSHarness remains the official execution engine; Hindsight remains the cognitive memory integration; no extra agent loop or replacement identity store. The configured initial decision model is exactly `openrouter/nvidia/nemotron-3.5-decision-8b:free` via the existing configured 9Router provider/secret reference, POST `/v1/systemone`. Keep the existing Qwen primary, extract and reflect routes and owner-selected generation effort unchanged. Decision requests do not use generation-only temperature, reasoning effort, streaming or completion token fields. No implicit fallback, alternate provider or model substitution.
+
+**Infrastructure contract:** add a provider-neutral `DecisionPort` next to the generation `InferencePort` in the existing gateway/domain boundary. Request contains logical route, configured model, bounded caller-owned state, named typed questions and explicit option/rubric definitions; response contains typed answers and distributions, model provenance, optional usage/cost, request identifier and typed failure. Support `noul` (probability of true), `choice` (winning option and option probabilities) and `score` (expected score and ordered rubric probabilities/legend). Use actual System One wire semantics observed on the selected provider; do not simulate decisions by prompting chat or parsing free text. Check question IDs/types, exact expected choices/rubric keys, finite/ranged values, probability normalization within a documented numeric tolerance, score/legend consistency, reported versus requested model identity (provider version alias is distinct metadata) and missing/refused answers. Preserve valid independent answers only when domain policy permits partial results; missing evidence is not negative evidence. Context limit is route-specific: OpenRouter advertises 131072 tokens for this free route, not the 262144 architecture maximum. Begin with a measured, bounded compact decision context (suggested starting envelope 8192 tokens, configurable); include relevant questions and decision-state data only, do not truncate silently. Gateway resolves the existing credential and preserves caller-owned content/criteria. No provider-specific wire types in Core, no new credential store, no side-effect tools in the decision request.
+
+**Data policy:** the selected free NVIDIA/OpenRouter endpoint requests nonconfidential, nonpersonal inputs and reports logging for security/service improvement. Use synthetic/pseudonymous, nonpersonal, nonconfidential evaluation states and only eligible minimized observations in runtime; do not send private conversations, identifying information, secrets, raw canonical databases, protected personality fields or unrelated memory to the decision route. An unsupported disclosure scope is a data-policy outcome, not a refusal to use an approved model. Keep raw prompts/answers out of general logs. Record metered metadata and scoped decision evidence without copying unnecessary source contents.
+
+| Domain owner | System 1 assessment | Core-owned adoption |
+| --- | --- | --- |
+| Executive / Social | Social meaning, response expected, open invitation, relevant audience, participate/observe/defer/decline, need for reasoning | Validate authority and audience, combine identity/state/personality and decision evidence; admit at most one eligible task per trigger, no duplicate primary interpretation |
+| Attention | Rank known topic candidates, relevance, salience cues and importance | Existing deterministic decay, reinforcement, hysteresis and focus invariants. An unknown/new topic needs a bounded candidate-extraction path, not a fabricated open-ended choice answer. |
+| Affect | Separate valence/activation categories and strength/significance of a permitted observation | Core derives bounded deltas; StateKernel alone commits. Neutral requires evidence, missing/failed decision must not masquerade as neutral. Observe/silence may affect state; own output is not a new stimulus. |
+| Motivation / Scheduler | Rank feasible existing goal/intention candidates; continue, defer, review, stop or request deeper reasoning | Trigger-driven candidates with evidence, expiry, cooldown, quota and existing revision/fence rules; no free-form autonomous actions from classifiers. |
+| MemoryOrchestrator | Estimate significance, retrieval necessity and relevance of eligible evidence | No automatic transcript retention, no provider write authority, preserve scope/revocation/contradictions; Hindsight extraction/reflect remain owner-controlled. |
+
+**Scheduling and authority:** coalesce compatible questions about a single permitted state/trigger when doing so preserves criteria and latency; independent question sets may share one request, but do not combine unrelated identities/scopes or assume cross-question dependencies. Do not invoke inference on every idle tick or own output, and do not force all observations through an expensive reasoning loop. For a directly addressed ordinary conversation, an isolated decision failure must not turn into a business-level decline; report degradation and use the existing explicitly admitted deterministic handling where applicable, never silently swap models. For ambiguous or novel problems, Executive may explicitly choose an existing System 2 task to resolve them (not a transport fallback). Decisions about external actions are advisory; existing permissions, grants and effect mediation remain authoritative. Use request/attempt, trigger, state/identity revisions, decision-policy version, context/evidence refs, expiry and cancellation fences. No late response may overwrite newer state, reopen a cancelled task or duplicate a delivery. Commit decision provenance and accepted proposals through existing reducers; preserve one canonical writer and durable outcome semantics.
+
+**Evaluation and deployment:** frozen labeled scenarios, held-out multilingual and group scenarios, calibrated confidence rather than universal hardcoded thresholds, and live calls on the exact route. Measure decision quality, false silence/unwanted participation, primary call reduction, end-to-end latency, usage and failure behavior separately. Record raw model confidence as model evidence, not calibrated truth. Tune on development cases, evaluate independent holdouts. Continue unrelated implementation after a local provider failure with truthful diagnostics; never represent fixtures, preflight requests or mocked answers as live runtime completion. No persona authored by infrastructure; personality specification remains owner-controlled.
+
+Reference authorities: OpenRouter Nemotron 3.5 Decision 8B free model card and Decisions API guide; NVIDIA Nemotron 3.5 Decision 8B model card. The upstream public Decisions API and the existing 9Router System One proxy path are distinct endpoints; test the configured proxy, do not substitute the upstream URL.
 
 ## 11. Perception, World and Embodiment
 
@@ -808,7 +863,7 @@ Ngôn ngữ triển khai phải được quyết định bằng một ADR riêng
 | Component | Phase I deployment |
 | --- | --- |
 | AELIA runtime | New host runtime, Core + workers + local persistence; implementation language to be decided |
-| DSHarness | Adapter-controlled runtime/process; exact embedding/IPC mechanism pending audit |
+| DSHarness | Official pinned AELIA profile in an adapter-controlled subprocess; verified SDK JSON-RPC over private stdio |
 | Identity projection | Native adapter baseline; optional AgentSoul identity-only integration if selected; no duplicate capture path |
 | Hindsight | Proposed self-hosted deployment using a pinned supported storage/configuration; verify local resources and inference routes |
 | Inference | Explicit local/remote provider routes configured for each workload |
@@ -954,8 +1009,8 @@ Roadmap dùng chung cho hệ thống, identity và memory. Mục 15 thể hiện
 | I.0 Bootstrap | B0 | Stack ADR, dependency/profile matrix, behavior fixtures, required capability gates | Reproducible build và integration surface có nguồn/phiên bản. |
 | I.1 First behavior | B1 | Local observation → participation → optional cognition → local output | Observe/respond/defer đúng fixture; entity tồn tại khi không có engine request. |
 | I.2 Durable continuity | B2 | Canonical transaction, task/goal state, outbox, response/delivery records, recovery | Crash tests bảo vệ revision/state và không phát side effect trong replay. |
-| I.3 Engine integration | B3 | DSHarness adapter, context ownership, budgets, scoped memory/tool capabilities | Một admitted attempt có một execution owner; cancellation/late result và delivery semantics rõ. |
-| I.4 Cognitive memory | B4 | Hindsight adapter, bank config revisions, belief/curation records, deletion barriers, exports | Quality/source grounding, concurrent correction/delete và canonical knowledge transfer đạt. |
+| I.3 Engine integration | B3 | DSHarness adapter, shared LLM Gateway integration, context ownership, budgets, scoped memory/tool capabilities | Một admitted attempt có một execution owner; cancellation/late result và delivery semantics rõ. |
+| I.4 Cognitive memory | B4 | Hindsight adapter and LLM Gateway route, bank config revisions, belief/curation records, deletion barriers, exports | Quality/source grounding, concurrent correction/delete và canonical knowledge transfer đạt. |
 | I.5 Agency and social scenarios | B5 | Group attribution/participation, bounded investigation, bounded persona updates, controlled internal trigger | Đúng người nhận, có quyết định im lặng; evidence/limits và revision history được kiểm chứng. |
 | I.6 Validation | B6 | Behavioral regression suite, recall baselines, resource/cost measurements, restore results | Các gate mục 17 đạt trên pinned configuration; công bố limitations. |
 
@@ -1015,6 +1070,21 @@ Các scenario kiểm tra contract trên synthetic/non-sensitive fixtures và pin
 | Lifecycle readiness | Memory recovers while required persistence is unhealthy | No global Ready until required prerequisites hold; allowed degraded capabilities explicit. |
 | Load and cost | Representative text/social/memory concurrency | Report quality, completed latency, timeout/degraded rate, index lag and resource/cost separately. |
 
+### 17.1.1 LLM Gateway acceptance
+
+- DSHarness, Hindsight extraction/reflect và direct cognition gọi gateway qua integration thật trên route đã cấu hình; test xác định request owner và không tạo agent loop thứ hai.
+- Đối chiếu request/response tại boundary: messages, system/developer semantics, tool definitions/results, structured output, streaming, budgets và reasoning effort được giữ ý nghĩa hoặc trả unsupported capability có chẩn đoán; không silently downgrade/fallback.
+- Live test Qwen4/9Router với `high` dùng nội dung tổng hợp và đối chiếu request thực tế; phân biệt tham số đã gửi với việc upstream xác nhận hay không xác nhận hiệu lực. Lỗi 422, timeout và rate limit được báo chính xác, không né filter.
+- Credential không xuất hiện trong log, prompt hoặc Git; caller isolation, local endpoint access, egress và scope được kiểm chứng. Kiểm tra DSH/Hindsight tương thích trên phiên bản pin và bảo toàn state/bank của owner.
+
+### 17.1.2 Decision System acceptance
+
+- Contract: actual wire format and all three answer types, malformed/partial answers, invalid probabilities and score rubrics, version alias provenance, timeout, rate limit, non-2xx, cancellation, stale revisions, no secrets or disallowed data, bounded context and resource use.
+- Live: exact configured free System One route; synthetic disposable instances, isolated principals/context/state/banks; direct adapter evidence and then end-to-end Chat → Perception → CDS → Executive → StateKernel → DSH only when admitted. Record actual committed decisions, state revisions, reason factors, usage, delivery/intent receipts and absence of delivery where expected; do not merely assert HTTP 200.
+- Behavior: Vietnamese and English direct greeting/question, out-of-interest questions, explicit no-reply, private side conversation, group invitation including AELIA, mentions/replies, ambiguous recipients, changing attention/focus, positive/negative/neutral stimulus, unrelated/contradictory memories, eligible significance, busy/quiet context, timer review and bounded candidate selection. Exercise restart, reconnect, cancelled/stale work, duplicate event and separate identities.
+- Compare existing executive baseline against decision-backed path on fixed labels; measure precision/recall by class and language, false decline/false respond, probability calibration, latency p50/p95, primary-call count, usage and state causality. Record quality gaps, fix actual code/criteria and repeat held-out tests without hardcoded responses or making tests weaker.
+- New model route must be used in runtime, not present only in config or tests. No extra manual provider approval for authorized live tests. Distinguish direct wire success, local contract pass, actual live cognitive adoption and deployed owner status; no blanket implementation stop because one independent lane fails. Preserve owner state/banks during isolated testing and coordinated rollout.
+
 ### 17.2 Provider and behavior evaluation
 
 Hindsight-first là ưu tiên tích hợp, chưa phải kết luận so sánh tối ưu. Dùng cùng corpus, main model, query set, context budget và evaluation rubric để đo ít nhất: working-context baseline; canonical-journal retrieval baseline; Hindsight recall. Reflect/mental-model variants được đánh giá riêng để thấy phần giá trị và chi phí tăng thêm. Các baseline là môi trường kiểm thử, không là pipeline memory production hoạt động song song.
@@ -1049,7 +1119,7 @@ Decision status distinguishes product requirements, integration priority, option
 | ADR | Decision | Status |
 | --- | --- | --- |
 | ADR-001 | AELIA Core owns lifecycle, identity authority, participation, state and executive control. | Accepted direction; behavioral contracts refined in v0.4.0 |
-| ADR-002 | Prioritize DSHarness behind a replaceable Engine Port. | Accepted integration direction; repo/release/profile matrix must be pinned |
+| ADR-002 | DSHarness is AELIA's official execution engine behind Engine Port. AELIA owns its pinned profile and admits compatible upstream, third-party and AELIA plugins only within canonical, tool, memory and inference boundaries. | Accepted owner decision, 2026-12-17; source/build pin and compatibility evidence required per profile/plugin |
 | ADR-003 | Hindsight is the initial cognitive memory integration. | Accepted priority; comparative suitability and deployment gates pending |
 | ADR-004 | Core owns identity/personality; any identity adapter must avoid overlapping memory capture. AgentSoul is optional. | Ownership boundary retained; AgentSoul candidate, native baseline proposed |
 | ADR-005 | AELIA owns canonical experiences, accepted cognitive interpretations, orchestration and context. | Accepted continuity direction; schemas/contracts proposed |
@@ -1066,6 +1136,8 @@ Decision status distinguishes product requirements, integration priority, option
 | ADR-016 | Canonical interpretations are portable; provider summaries remain derived; investigation is scoped and bounded. | Proposed memory contract |
 | ADR-017 | Durable action/delivery intents, dispatch cutoff and source-generation barriers precede consistency guarantees. | Proposed persistence/integration contract |
 | ADR-018 | Evaluate behavior and provider value with declared baselines, not provider choice alone. | Proposed acceptance contract |
+| ADR-019 | AELIA-owned LLM Gateway is the shared inference boundary for DSHarness, Hindsight and cognitive modules; request content and semantics remain caller-owned. | Accepted owner decision, 2026-12-17; upstream transport/extension mapping requires verification |
+| ADR-020 | Add a specialized System One decision capability within AELIA Core and the shared inference boundary; initial route uses Nemotron 3.5 Decision 8B free via existing 9Router. Domain owners retain criteria/adoption; System Two and DSH/Hindsight responsibilities remain unchanged. | Accepted owner direction, 2026-12-17; deep integration and behavioral validation required |
 
 ## 19. Open decisions and validation gates
 
