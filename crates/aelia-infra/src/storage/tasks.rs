@@ -35,6 +35,7 @@ pub enum EngineAttemptDiagnostic {
     Disabled,
     Uncertain,
     PresentationRefused,
+    InvalidSocialProposal,
 }
 
 impl EngineAttemptDiagnostic {
@@ -46,6 +47,7 @@ impl EngineAttemptDiagnostic {
             Self::Disabled => ("engine", "engine_disabled"),
             Self::Uncertain => ("engine", "uncertain_completion"),
             Self::PresentationRefused => ("presentation", "presentation_refused"),
+            Self::InvalidSocialProposal => ("engine", "invalid_social_proposal"),
         }
     }
 }
@@ -109,6 +111,103 @@ impl SqliteStore {
         }
         tx.commit()?;
         outcome.map_err(Into::into)
+    }
+
+    pub fn settle_social_silence(
+        &mut self,
+        attempt: aelia_domain::AttemptRef,
+        now: u64,
+        total_tokens: Option<u64>,
+        decision: &aelia_domain::ParticipationDecision,
+        attention: Option<(&aelia_domain::StateProposal, &aelia_domain::CognitionConfig)>,
+    ) -> Result<super::participation::ParticipationRecord, TaskCommitError> {
+        use aelia_domain::{DecisionOutcome, DecisionReason};
+        if !matches!(
+            (decision.outcome, decision.reason),
+            (
+                DecisionOutcome::Observe,
+                DecisionReason::SemanticObservation
+            ) | (DecisionOutcome::Decline, DecisionReason::SemanticDecline)
+        ) || decision.recipient.is_some()
+            || !decision.grant_refs.is_empty()
+            || decision.revisit_at.is_some()
+            || decision.expiry.is_some()
+            || !decision.needs_reasoning
+        {
+            return Err(TaskCommitError::Store(CommitError::InvalidInput));
+        }
+        self.reserve_available().map_err(TaskCommitError::Store)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let task = read_task(&tx, attempt.task_id)?.ok_or(TransitionError::StaleAttempt)?;
+        let context = task.context.ok_or(TransitionError::StaleAttempt)?;
+        let current: bool = tx.query_row("SELECT state_revision=?1 AND identity_revision=?2 FROM canonical_head WHERE singleton=1",
+            params![signed(context.state_revision)?, signed(context.identity_revision)?], |row| row.get(0))?;
+        if !current
+            || context.context_ref != decision.context_ref
+            || decision.state_revision != context.state_revision
+            || decision.identity_revision != context.identity_revision
+            || task.decision != decision.decision_id
+        {
+            return Err(TransitionError::StaleAttempt.into());
+        }
+        super::perception::ensure_unpaused(&tx).map_err(TaskCommitError::Store)?;
+        let settled = settle_engine_in_transaction(
+            &tx,
+            &self.entity,
+            attempt,
+            aelia_domain::AttemptResult::LocalComplete,
+            now,
+            total_tokens,
+        )?;
+        if let Err(error) = settled {
+            tx.commit()?;
+            return Err(error.into());
+        }
+        if let Some((proposal, cognition)) = attention {
+            self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+                .map_err(TaskCommitError::Store)?;
+            super::state::adopt_semantic_state(
+                &tx,
+                &self.entity,
+                attempt,
+                decision,
+                proposal,
+                cognition,
+                now,
+            )
+            .map_err(|error| match error {
+                aelia_core::state_kernel::StateKernelError::Busy => {
+                    TaskCommitError::Store(CommitError::Busy)
+                }
+                aelia_core::state_kernel::StateKernelError::Unavailable => {
+                    TaskCommitError::Store(CommitError::Unavailable)
+                }
+                _ => TaskCommitError::Transition(TransitionError::StaleAttempt),
+            })?;
+            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+                .map_err(TaskCommitError::Store)?;
+        }
+        let sequence =
+            super::participation::append_event(&tx, &self.entity, "participation.decided", None)
+                .map_err(TaskCommitError::Store)?;
+        let mut decision = decision.clone();
+        let admitted = std::mem::replace(
+            &mut decision.decision_id,
+            format!("decision:{sequence}:social"),
+        );
+        decision.trigger_refs = vec![admitted];
+        let encoded = serde_json::to_string(&decision)
+            .map_err(|_| TaskCommitError::Store(CommitError::InvalidInput))?;
+        tx.execute(
+            "INSERT INTO participation(decision_id,event_sequence,decision_json) VALUES (?1,?2,?3)",
+            params![decision.decision_id, signed(sequence)?, encoded],
+        )?;
+        tx.commit()?;
+        Ok(super::participation::ParticipationRecord {
+            sequence,
+            decision,
+            message: None,
+        })
     }
 
     pub fn engine_usage(

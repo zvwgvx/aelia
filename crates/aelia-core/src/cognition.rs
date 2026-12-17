@@ -25,9 +25,10 @@
 //! Everything is pure and deterministic: no LLM call, no clock reads
 //! (callers pass `now`, ms epoch), no randomness.
 
+pub use aelia_domain::TopicPriority;
 use aelia_domain::{
-    AffectState, AttentionState, CognitionConfig, CognitiveState, Interest, ProposalOrigin,
-    StateProposal,
+    AffectActivation, AffectSignal, AffectState, AffectValence, AttentionState, CognitionConfig,
+    CognitiveState, Interest, ProposalOrigin, StateProposal,
 };
 
 /// The input side of an observation, decoupled from the social envelope
@@ -56,6 +57,15 @@ impl ObservationInput {
         self.evidence_refs = evidence_refs;
         self
     }
+}
+
+pub const MAX_SEMANTIC_TOPICS: usize = 16;
+
+pub fn valid_semantic_topic(topic: &str) -> bool {
+    (3..=48).contains(&topic.len())
+        && topic
+            .split('-')
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 /// Deterministic attention/affect dynamics over a declared config.
@@ -236,6 +246,128 @@ impl CognitiveDynamics {
             after,
         );
         (effect, proposal)
+    }
+
+    pub fn attend_to_topic(
+        &self,
+        current: &CognitiveState,
+        topic: &str,
+        priority: TopicPriority,
+        evidence: String,
+        now: u64,
+    ) -> Option<StateProposal> {
+        if !valid_semantic_topic(topic) || now < current.updated_at {
+            return None;
+        }
+        let mut after = current.clone();
+        self.apply_decay(&mut after, now);
+        let gain = self.config.addressed_gain
+            * match priority {
+                TopicPriority::Passing => 0.25,
+                TopicPriority::Substantive => 0.75,
+            };
+        let previous = after.attention.salience_of(topic);
+        let raised = (previous + gain).clamp(0.0, 1.0);
+        if raised <= previous || raised < self.config.focus_release_salience {
+            return None;
+        }
+        let capture = match &after.attention.focus_topic {
+            None => priority == TopicPriority::Substantive,
+            Some(focus) if focus == topic => false,
+            Some(focus) => raised > after.attention.salience_of(focus) + self.config.focus_margin,
+        };
+        if !after.attention.salience.contains_key(topic)
+            && after.attention.salience.len() >= MAX_SEMANTIC_TOPICS
+        {
+            let weakest = after
+                .attention
+                .salience
+                .iter()
+                .filter(|(key, _)| Some(*key) != after.attention.focus_topic.as_ref())
+                .min_by(|(_, a), (_, b)| a.total_cmp(b));
+            let (key, value) = weakest?;
+            if raised <= *value {
+                return None;
+            }
+            let key = key.clone();
+            after.attention.salience.remove(&key);
+        }
+        after.attention.set_salience(topic, raised);
+        if capture {
+            after.attention.focus_topic = Some(topic.to_owned());
+        }
+        after.updated_at = now;
+        let mut proposal = StateProposal::new(
+            ProposalOrigin::SemanticAttention,
+            current.revision,
+            vec![evidence],
+            now,
+            after,
+        );
+        proposal.semantic_topic = Some((topic.to_owned(), priority));
+        Some(proposal)
+    }
+
+    pub fn apply_semantic_affect(
+        &self,
+        current: &CognitiveState,
+        topic: Option<(&str, TopicPriority)>,
+        signal: AffectSignal,
+        evidence: String,
+        now: u64,
+    ) -> Option<StateProposal> {
+        if now < current.updated_at
+            || !(1..=100).contains(&signal.strength_percent)
+            || (signal.valence == AffectValence::Neutral
+                && signal.activation == AffectActivation::Neutral)
+        {
+            return None;
+        }
+        let attention = topic.and_then(|(label, priority)| {
+            self.attend_to_topic(current, label, priority, evidence.clone(), now)
+        });
+        let (mut after, semantic_topic) = match attention {
+            Some(proposal) => (proposal.after, proposal.semantic_topic),
+            None => {
+                let mut after = current.clone();
+                self.apply_decay(&mut after, now);
+                (after, None)
+            }
+        };
+        let strength = f32::from(signal.strength_percent) / 100.0;
+        let adjusted = AffectState {
+            valence: after.affect.valence
+                + strength
+                    * match signal.valence {
+                        AffectValence::Negative => -0.08,
+                        AffectValence::Neutral => 0.0,
+                        AffectValence::Positive => 0.08,
+                    },
+            arousal: after.affect.arousal
+                + strength
+                    * match signal.activation {
+                        AffectActivation::Calming => -0.06,
+                        AffectActivation::Neutral => 0.0,
+                        AffectActivation::Activating => 0.06,
+                    },
+        }
+        .clamped();
+        if adjusted == after.affect {
+            return None;
+        }
+        after.affect = adjusted;
+        after.affect_updated_at = now;
+        after.updated_at = now;
+        let mut proposal = StateProposal::new(
+            ProposalOrigin::SemanticAffect,
+            current.revision,
+            vec![evidence],
+            now,
+            after,
+        );
+        proposal.affect_signal = Some(signal);
+        proposal.semantic_topic = semantic_topic;
+        Some(proposal)
     }
 
     /// Convenience: just the proposal from [`Self::observe_effect`].

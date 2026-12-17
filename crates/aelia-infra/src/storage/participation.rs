@@ -354,10 +354,36 @@ impl SqliteStore {
         {
             return Err(CommitError::Busy.into());
         }
+        let mut sequence = None;
         let revision = if let Some(proposal) = command.proposal {
             let after = StateKernel::project(current, proposal, command.now_ms, command.cognition)?;
-            state::adopt_in_transaction(conn, &self.entity, &after, proposal, command.now_ms)?
-                .ok_or(CommitError::Busy)?;
+            if matches!(
+                proposal.origin,
+                aelia_domain::ProposalOrigin::SemanticAttention
+                    | aelia_domain::ProposalOrigin::SemanticAffect
+            ) {
+                let context = decision
+                    .context_ref
+                    .as_deref()
+                    .ok_or(CommitError::InvalidInput)?;
+                let trigger =
+                    append_event(conn, &self.entity, "participation.decided", command.message)?;
+                conn.execute(
+                    "UPDATE events SET context_ref=?1,state_revision=?2 WHERE sequence=?3",
+                    params![context, signed(after.revision)?, signed(trigger)?],
+                )?;
+                sequence = Some(trigger);
+            }
+            let adoption =
+                state::adopt_in_transaction(conn, &self.entity, &after, proposal, command.now_ms)?
+                    .ok_or(CommitError::Busy)?;
+            if let Some(trigger) = sequence {
+                conn.execute(
+                    "UPDATE events SET context_ref=(SELECT context_ref FROM events WHERE sequence=?1),
+                     causation_id=(SELECT event_id FROM events WHERE sequence=?1) WHERE sequence=?2",
+                    params![signed(trigger)?, signed(adoption)?],
+                )?;
+            }
             after.revision
         } else {
             current.revision
@@ -365,7 +391,10 @@ impl SqliteStore {
         if decision.state_revision != revision {
             return Err(CommitError::Busy.into());
         }
-        let sequence = append_event(conn, &self.entity, "participation.decided", command.message)?;
+        let sequence = match sequence {
+            Some(sequence) => sequence,
+            None => append_event(conn, &self.entity, "participation.decided", command.message)?,
+        };
         let decision_json =
             serde_json::to_string(decision).map_err(|_| CommitError::InvalidInput)?;
         let message_json = command

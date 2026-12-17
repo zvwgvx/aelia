@@ -4,38 +4,9 @@
 //!
 //! `Executive::evaluate` reads a [`CognitiveView`] — adopted cognitive
 //! state, declared cognition config, identity revision and grant
-//! references — instead of a caller-supplied `relevant: bool`. Interest
-//! relevance is re-derived deterministically from the declared config,
-//! so a caller cannot assert relevance the dynamics would not find. The
-//! view's `config` and `state` are the *same* values the dynamics used,
-//! keeping one mechanism between attention and admission.
-//!
-//! Adopted cognitive state actually gates admission (not just rationale
-//! tokens):
-//! - **own output** (speaker == this entity) is observed, never
-//!   answered — the speaker-identity guard mirrors the dynamics guard;
-//! - the matched topic's adopted salience must meet the declared
-//!   engagement threshold, or addressed interest input is declined;
-//! - very negative valence (distress) defers matched addressed
-//!   requests, including a matched greeting, until affect recovers
-//!   (revisit at the next half-life boundary).
-//!
-//! Decision order (first match wins), factors recorded as tokens:
-//! 1. unknown speaker → `Observe` / `AttributionUnknown`
-//! 2. speaker is this entity (own output) → `Observe` / `OwnOutput`
-//! 3. not addressed to this entity → `Observe` / `NotAddressed`
-//!    (weak overheard handling lives in the dynamics; the executive
-//!    never responds to non-addressed input)
-//! 4. addressed but empty/no-match → `Decline` / `OutsideInterests`
-//! 5. matched salience below the engagement threshold →
-//!    `Decline` / `OutsideInterests` (`below_engagement_threshold`)
-//! 6. quiet window active → `Defer` / `QuietWindow`, revisit at expiry
-//! 7. distressed (valence <= distress threshold) → `Defer` /
-//!    `AddressedRequest` with factors (`low_valence`), revisit after
-//!    one affect half-life. This includes an interest-matched exact
-//!    greeting; distress does not bypass through the greeting branch.
-//! 8. exact local greeting → `Respond` / `LocalGreeting`, no reasoning
-//! 9. otherwise → `Respond` / `AddressedRequest`, needs reasoning
+//! references. Interests describe attention, not eligibility for dialogue.
+//! Known, addressed text can enter reasoning after the attribution, quiet
+//! window and affect checks. Unaddressed speech and own output cannot.
 //!
 //! Every decision carries `decision_id`, `trigger_refs`, `evidence_refs`,
 //! adopted `state_revision`, `identity_revision`, rationale factors and
@@ -47,10 +18,7 @@ use aelia_domain::{
     ParticipationDecision, SocialContext,
 };
 
-/// Valence at or below which non-greeting addressed requests are
-/// deferred until affect recovers. Declared here (not config) because
-/// the config schema is owned by the domain layer; a valence this low
-/// means the entity is in distress and should not take on requests.
+/// Valence at or below which addressed reasoning is deferred until affect recovers.
 pub const DISTRESS_VALENCE_THRESHOLD: f32 = -0.5;
 
 /// One observation to evaluate. There is deliberately **no** `relevant`
@@ -88,7 +56,127 @@ fn salience_factor(salience: f32) -> DecisionFactor {
     DecisionFactor::new(format!("salience:{salience:.2}"))
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocialMeaning {
+    Greeting,
+    Conversation,
+    Request,
+    Observation,
+    Boundary,
+}
+
+impl SocialMeaning {
+    pub const fn factor(self) -> &'static str {
+        match self {
+            Self::Greeting => "semantic:greeting",
+            Self::Conversation => "semantic:conversation",
+            Self::Request => "semantic:request",
+            Self::Observation => "semantic:observation",
+            Self::Boundary => "semantic:boundary",
+        }
+    }
+}
+
 impl Executive {
+    pub fn resolve_social(
+        &self,
+        admitted: &ParticipationDecision,
+        meaning: SocialMeaning,
+    ) -> Option<ParticipationDecision> {
+        if admitted.outcome != DecisionOutcome::Respond || !admitted.needs_reasoning {
+            return None;
+        }
+        let mut decision = admitted.clone();
+        match meaning {
+            SocialMeaning::Observation => {
+                decision.outcome = DecisionOutcome::Observe;
+                decision.reason = DecisionReason::SemanticObservation;
+            }
+            SocialMeaning::Boundary => {
+                decision.outcome = DecisionOutcome::Decline;
+                decision.reason = DecisionReason::SemanticDecline;
+            }
+            _ => return Some(decision),
+        }
+        decision
+            .rationale_factors
+            .push(DecisionFactor::new(meaning.factor()));
+        decision.recipient = None;
+        decision.expiry = None;
+        decision.grant_refs.clear();
+        Some(decision)
+    }
+
+    pub fn assessed_social_context(
+        &self,
+        social: &SocialContext,
+        entity: &EntityId,
+        assessment: Option<&crate::cognitive_decision::Assessment>,
+    ) -> SocialContext {
+        let mut effective = social.clone();
+        if effective.addressed_entity.is_none()
+            && assessment.is_some_and(|signal| {
+                signal.addressing == "entity"
+                    || (signal.addressing == "group"
+                        && social.audience == aelia_domain::Audience::Group)
+            })
+        {
+            effective.addressed_entity = Some(entity.clone());
+        }
+        effective
+    }
+
+    pub fn apply_assessment(
+        &self,
+        decision: &mut ParticipationDecision,
+        social: &aelia_domain::SocialContext,
+        assessment: &crate::cognitive_decision::Assessment,
+        busy: bool,
+        now: u64,
+    ) {
+        decision
+            .rationale_factors
+            .extend(assessment.evidence.iter().cloned().map(DecisionFactor::new));
+        if social.speaker.is_none()
+            || matches!(
+                decision.reason,
+                DecisionReason::OwnOutput | DecisionReason::ContentUnavailable
+            )
+        {
+            return;
+        }
+        let mut outcome = assessment.participation;
+        if matches!(outcome, DecisionOutcome::Respond | DecisionOutcome::Defer) {
+            if decision.reason == DecisionReason::NotAddressed {
+                return;
+            }
+            if decision.outcome == DecisionOutcome::Defer {
+                return;
+            }
+            if busy {
+                outcome = DecisionOutcome::Defer;
+            }
+        }
+        decision.outcome = outcome;
+        decision.reason = match outcome {
+            DecisionOutcome::Respond => DecisionReason::AddressedRequest,
+            DecisionOutcome::Decline => DecisionReason::SemanticDecline,
+            DecisionOutcome::Defer => DecisionReason::SemanticDefer,
+            DecisionOutcome::Observe if assessment.explicit_silence => {
+                DecisionReason::ExplicitSilence
+            }
+            _ => DecisionReason::SemanticObservation,
+        };
+        decision.recipient = (outcome == DecisionOutcome::Respond)
+            .then(|| social.speaker.clone())
+            .flatten();
+        decision.needs_reasoning = outcome == DecisionOutcome::Respond;
+        decision.revisit_at =
+            (outcome == DecisionOutcome::Defer).then(|| now.saturating_add(1_000));
+        decision.expiry = decision.revisit_at;
+    }
+
     pub fn evaluate(
         &self,
         observation: &Observation<'_>,
@@ -130,32 +218,30 @@ impl Executive {
                 false,
             )
         } else if text.is_empty() {
-            factors.push(DecisionFactor::new("outside_interests"));
+            factors.push(DecisionFactor::new("no_new_text"));
             (
-                DecisionOutcome::Decline,
-                DecisionReason::OutsideInterests,
+                DecisionOutcome::Observe,
+                DecisionReason::ContentUnavailable,
                 None,
                 false,
             )
-        } else if let Some(interest) = view.config.match_interest(text) {
-            // Deterministic interest match from declared config — the
-            // same match the dynamics used for the salience raise.
+        } else {
             factors.push(DecisionFactor::new("addressed"));
-            factors.push(DecisionFactor::new(format!("interest:{}", interest.topic)));
-            let salience = view.state.attention.salience_of(&interest.topic);
-            factors.push(salience_factor(salience));
-            if salience < view.config.engagement_salience_threshold {
-                // Attention gate: the adopted salience does not clear
-                // the declared engagement threshold, so this input —
-                // though matched — does not engage the entity.
-                factors.push(DecisionFactor::new("below_engagement_threshold"));
-                (
-                    DecisionOutcome::Decline,
-                    DecisionReason::OutsideInterests,
-                    None,
-                    false,
-                )
-            } else if let Some(expiry) = view.quiet_until.filter(|expiry| view.now < *expiry) {
+            if let Some(focus) = &view.state.attention.focus_topic {
+                let salience = view.state.attention.salience_of(focus);
+                factors.push(DecisionFactor::new(format!(
+                    "current_focus_salience:{salience:.2}"
+                )));
+            }
+            if let Some(interest) = view.config.match_interest(text) {
+                factors.push(DecisionFactor::new(format!("interest:{}", interest.topic)));
+                let salience = view.state.attention.salience_of(&interest.topic);
+                factors.push(salience_factor(salience));
+                if salience < view.config.engagement_salience_threshold {
+                    factors.push(DecisionFactor::new("below_engagement_threshold"));
+                }
+            }
+            if let Some(expiry) = view.quiet_until.filter(|expiry| view.now < *expiry) {
                 factors.push(DecisionFactor::new("quiet_window"));
                 (
                     DecisionOutcome::Defer,
@@ -164,10 +250,6 @@ impl Executive {
                     false,
                 )
             } else if view.state.affect.valence <= DISTRESS_VALENCE_THRESHOLD {
-                // Affect gate: in distress, defer real requests until
-                // affect has had a half-life to recover. Greetings
-                // that are not "hello" fall through here too — only the
-                // exact local greeting above escapes the defer.
                 factors.push(DecisionFactor::new("low_valence"));
                 let revisit = view
                     .now
@@ -178,16 +260,8 @@ impl Executive {
                     Some(revisit),
                     false,
                 )
-            } else if text.eq_ignore_ascii_case("hello") {
-                factors.push(DecisionFactor::new("local_greeting"));
-                (
-                    DecisionOutcome::Respond,
-                    DecisionReason::LocalGreeting,
-                    None,
-                    false,
-                )
             } else {
-                factors.push(DecisionFactor::new("addressed_request"));
+                factors.push(DecisionFactor::new("addressed_interaction"));
                 (
                     DecisionOutcome::Respond,
                     DecisionReason::AddressedRequest,
@@ -195,15 +269,6 @@ impl Executive {
                     true,
                 )
             }
-        } else {
-            factors.push(DecisionFactor::new("addressed"));
-            factors.push(DecisionFactor::new("outside_interests"));
-            (
-                DecisionOutcome::Decline,
-                DecisionReason::OutsideInterests,
-                None,
-                false,
-            )
         };
 
         ParticipationDecision {
@@ -241,7 +306,74 @@ mod tests {
     }
 
     #[test]
-    fn caller_cannot_assert_relevance() {
+    fn semantic_invitation_respects_explicit_target_quiet_and_silence() {
+        let (config, state) = fixture();
+        let entity = EntityId::new("aelia");
+        let speaker = ActorId::new("participant");
+        let mut assessment = crate::cognitive_decision::Assessment {
+            participation: DecisionOutcome::Respond,
+            explicit_silence: false,
+            addressing: "group".into(),
+            relevance: 2.0,
+            deep_reasoning: false,
+            retrieval: false,
+            significance: 1.0,
+            affect: None,
+            topic: None,
+            evidence: vec!["cds-request:synthetic".into()],
+        };
+        let run = |target, quiet, busy, assessment: &crate::cognitive_decision::Assessment| {
+            let social = SocialContext {
+                speaker: Some(speaker.clone()),
+                addressed_entity: target,
+                audience: Audience::Group,
+                message: None,
+            };
+            let effective = Executive.assessed_social_context(&social, &entity, Some(assessment));
+            let mut decision = Executive.evaluate(
+                &Observation {
+                    social: &effective,
+                    text: "May someone help?",
+                    decision_id: "decision:1".into(),
+                    trigger_refs: vec![],
+                    evidence_refs: vec![],
+                    context_ref: None,
+                },
+                &CognitiveView {
+                    entity: &entity,
+                    state: &state,
+                    identity_revision: 1,
+                    config: &config,
+                    now: 1,
+                    quiet_until: quiet,
+                    grant_refs: &[],
+                },
+            );
+            Executive.apply_assessment(&mut decision, &social, assessment, busy, 1);
+            decision
+        };
+        let group = run(None, None, false, &assessment);
+        assert_eq!(group.outcome, DecisionOutcome::Respond);
+        assert_eq!(group.recipient, Some(speaker.clone()));
+        let other = run(Some(EntityId::new("other")), None, false, &assessment);
+        assert_eq!(other.outcome, DecisionOutcome::Observe);
+        assert!(!other.needs_reasoning);
+        let quiet = run(None, Some(100), false, &assessment);
+        assert_eq!(quiet.outcome, DecisionOutcome::Defer);
+        assert_eq!(quiet.reason, DecisionReason::QuietWindow);
+        let busy = run(None, None, true, &assessment);
+        assert_eq!(busy.reason, DecisionReason::SemanticDefer);
+        assert!(!busy.needs_reasoning);
+        assessment.explicit_silence = true;
+        assessment.participation = DecisionOutcome::Observe;
+        let silence = run(Some(entity.clone()), Some(100), true, &assessment);
+        assert_eq!(silence.reason, DecisionReason::ExplicitSilence);
+        assert_eq!(silence.revisit_at, None);
+        assert_eq!(silence.recipient, None);
+    }
+
+    #[test]
+    fn addressed_input_needs_reasoning_without_an_interest_match() {
         let (config, state) = fixture();
         let entity = EntityId::new("aelia");
         let social = SocialContext {
@@ -269,8 +401,14 @@ mod tests {
                 grant_refs: &[],
             },
         );
-        assert_eq!(decision.outcome, DecisionOutcome::Decline);
-        assert_eq!(decision.reason, DecisionReason::OutsideInterests);
+        assert_eq!(decision.outcome, DecisionOutcome::Respond);
+        assert!(decision.needs_reasoning);
+        assert!(
+            !decision
+                .rationale_factors
+                .iter()
+                .any(|f| f.as_str().starts_with("interest:"))
+        );
     }
 
     #[test]
@@ -308,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn below_threshold_salience_declines_matched_input() {
+    fn below_threshold_salience_informs_but_does_not_veto_admission() {
         let mut config = fixture().0;
         config.engagement_salience_threshold = 0.5;
         let state = CognitiveState::default(); // salience 0 < 0.5
@@ -338,7 +476,8 @@ mod tests {
                 grant_refs: &[],
             },
         );
-        assert_eq!(decision.outcome, DecisionOutcome::Decline);
+        assert_eq!(decision.outcome, DecisionOutcome::Respond);
+        assert!(decision.needs_reasoning);
         assert!(
             decision
                 .rationale_factors
@@ -348,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn distressed_valence_defers_requests_but_not_greetings() {
+    fn distressed_valence_can_defer_addressed_input_independent_of_interest() {
         let (config, _) = fixture();
         let distressed = CognitiveState {
             affect: aelia_domain::AffectState::new(-0.9, 0.0),
@@ -384,9 +523,6 @@ mod tests {
         assert_eq!(request.outcome, DecisionOutcome::Defer);
         assert_eq!(request.revisit_at, Some(1_000 + 60_000));
 
-        // "hello" does not match the fixture's rust interest, so it
-        // declines before the affect gate — distress defers only
-        // matched requests. (The fixture has no greeting interest.)
         let greeting = Executive.evaluate(
             &Observation {
                 social: &social,
@@ -398,6 +534,12 @@ mod tests {
             },
             &view,
         );
-        assert_eq!(greeting.outcome, DecisionOutcome::Decline);
+        assert_eq!(greeting.outcome, DecisionOutcome::Defer);
+        assert_eq!(greeting.revisit_at, request.revisit_at);
+        assert!(
+            Executive
+                .resolve_social(&greeting, SocialMeaning::Greeting)
+                .is_none()
+        );
     }
 }

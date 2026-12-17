@@ -221,6 +221,17 @@ impl ActionGateway<'_> {
         text: String,
         now: u64,
     ) -> Result<LocalDispatchClaim, DeliveryError> {
+        self.claim_local_with_attention(id, terminal, text, now, None)
+    }
+
+    pub fn claim_local_with_attention(
+        &mut self,
+        id: DeliveryId,
+        terminal: LocalTerminal,
+        text: String,
+        now: u64,
+        attention: Option<(&aelia_domain::StateProposal, &aelia_domain::CognitionConfig)>,
+    ) -> Result<LocalDispatchClaim, DeliveryError> {
         let entity = &self.store.entity;
         let tx = Transaction::new_unchecked(&self.store.conn, TransactionBehavior::Immediate)?;
         ensure_unpaused(&tx)?;
@@ -250,8 +261,32 @@ impl ActionGateway<'_> {
         }) {
             return Err(DeliveryError::Stale);
         }
-        self.store.admit_storage(3, WRITE_HEADROOM_BYTES)?;
+        self.store
+            .admit_storage(3 + u64::from(attention.is_some()), WRITE_HEADROOM_BYTES)?;
         transition(&tx, entity, &row, State::Dispatched, now)?;
+        if let Some((proposal, cognition)) = attention {
+            if !decision.needs_reasoning {
+                return Err(DeliveryError::Denied);
+            }
+            super::state::adopt_semantic_state(
+                &tx,
+                entity,
+                row.attempt,
+                &decision,
+                proposal,
+                cognition,
+                now,
+            )
+            .map_err(|error| match error {
+                aelia_core::state_kernel::StateKernelError::Busy => {
+                    DeliveryError::Store(CommitError::Busy)
+                }
+                aelia_core::state_kernel::StateKernelError::Unavailable => {
+                    DeliveryError::Store(CommitError::Unavailable)
+                }
+                _ => DeliveryError::Stale,
+            })?;
+        }
         self.store.check_storage_commit(WRITE_HEADROOM_BYTES)?;
         tx.commit()?;
         Ok(LocalDispatchClaim {

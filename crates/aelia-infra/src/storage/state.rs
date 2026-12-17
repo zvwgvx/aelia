@@ -161,6 +161,42 @@ pub(super) fn adopt_in_transaction(
     Ok(Some(u64::try_from(sequence).map_err(unavailable)?))
 }
 
+pub(super) fn adopt_semantic_state(
+    tx: &Connection,
+    entity: &aelia_domain::EntityId,
+    attempt: aelia_domain::AttemptRef,
+    decision: &aelia_domain::ParticipationDecision,
+    proposal: &StateProposal,
+    cognition: &aelia_domain::CognitionConfig,
+    now: u64,
+) -> Result<(), StateKernelError> {
+    if !matches!(
+        proposal.origin,
+        aelia_domain::ProposalOrigin::SemanticAttention
+            | aelia_domain::ProposalOrigin::SemanticAffect
+    ) || proposal.expected_revision != decision.state_revision
+        || proposal.evidence_refs.as_slice() != [decision.decision_id.as_str()]
+        || decision.context_ref.is_none()
+    {
+        return Err(StateKernelError::InvalidProposal);
+    }
+    let current = read_state(tx)?.ok_or(StateKernelError::Unavailable)?;
+    let after = aelia_core::state_kernel::StateKernel::project(&current, proposal, now, cognition)?;
+    let sequence = adopt_in_transaction(tx, entity, &after, proposal, now)?
+        .ok_or(StateKernelError::Unavailable)?;
+    let changed = tx.execute(
+        "UPDATE events SET task_ref=?1, task_attempt_ref=?2, context_ref=?3,
+           causation_id=(SELECT e.event_id FROM events e JOIN participation p ON p.event_sequence=e.sequence WHERE p.decision_id=?4)
+           WHERE sequence=?5",
+        params![format!("task:{}", attempt.task_id.0), format!("{}:{}:{}", attempt.task_id.0, attempt.attempt_id, attempt.fence), decision.context_ref,
+            decision.decision_id, i64::try_from(sequence).map_err(unavailable)?],
+    ).map_err(unavailable)?;
+    if changed != 1 {
+        return Err(StateKernelError::Unavailable);
+    }
+    Ok(())
+}
+
 pub(super) fn read_state(conn: &Connection) -> Result<Option<CognitiveState>, StateKernelError> {
     let row = conn
         .prepare_cached(

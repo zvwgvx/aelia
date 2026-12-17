@@ -3,6 +3,7 @@
 pub mod action_gateway;
 pub mod beliefs;
 pub mod cognition;
+pub mod cognitive_decision;
 pub mod context;
 pub mod delivery;
 pub mod executive;

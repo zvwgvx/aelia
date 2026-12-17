@@ -271,6 +271,32 @@ fn validate_proposal(
     }
     validate_snapshot(&proposal.after, current, proposal.at, commit_now)?;
     validate_origin(current, &proposal.after, proposal.origin)?;
+    let topic = proposal
+        .semantic_topic
+        .as_ref()
+        .map(|(label, priority)| (label.as_str(), *priority));
+    if matches!(
+        proposal.origin,
+        ProposalOrigin::SemanticAttention | ProposalOrigin::SemanticAffect
+    ) {
+        let dynamics = crate::cognition::CognitiveDynamics::new(config.clone());
+        let expected = match (proposal.origin, topic, proposal.affect_signal) {
+            (ProposalOrigin::SemanticAttention, Some((label, priority)), None) => {
+                dynamics.attend_to_topic(current, label, priority, String::new(), proposal.at)
+            }
+            (ProposalOrigin::SemanticAffect, topic, Some(signal)) => {
+                dynamics.apply_semantic_affect(current, topic, signal, String::new(), proposal.at)
+            }
+            _ => None,
+        };
+        if expected.is_none_or(|candidate| {
+            candidate.after != proposal.after || candidate.semantic_topic != proposal.semantic_topic
+        }) {
+            return Err(StateKernelError::InvalidProposal);
+        }
+    } else if topic.is_some() || proposal.affect_signal.is_some() {
+        return Err(StateKernelError::InvalidProposal);
+    }
     if proposal.origin == ProposalOrigin::Intention
         && (next_formation(current.scheduler, proposal.at, config)
             != Some(proposal.after.scheduler)
@@ -446,7 +472,9 @@ fn validate_origin(
                 return Err(StateKernelError::InvalidProposal);
             }
         }
-        ProposalOrigin::Intention => {}
+        ProposalOrigin::Intention
+        | ProposalOrigin::SemanticAttention
+        | ProposalOrigin::SemanticAffect => {}
     }
     Ok(())
 }
@@ -455,7 +483,13 @@ fn validate_origin(
 /// evidence ref, when present, must be a non-blank identifier. `Decay`
 /// legitimately carries none (pure clock-driven transition).
 fn validate_provenance(proposal: &StateProposal) -> Result<(), StateKernelError> {
-    if proposal.origin == ProposalOrigin::Intention && proposal.evidence_refs.is_empty() {
+    if matches!(
+        proposal.origin,
+        ProposalOrigin::Intention
+            | ProposalOrigin::SemanticAttention
+            | ProposalOrigin::SemanticAffect
+    ) && proposal.evidence_refs.is_empty()
+    {
         return Err(StateKernelError::InvalidProposal);
     }
     if proposal.scope != "local"

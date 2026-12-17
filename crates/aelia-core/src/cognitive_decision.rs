@@ -1,0 +1,268 @@
+use aelia_domain::{
+    AffectActivation, AffectSignal, AffectValence, DecisionAnswer, DecisionCriteria,
+    DecisionOutcome, DecisionPolicy, DecisionQuestion, DecisionResponse, TopicPriority,
+};
+use std::collections::BTreeMap;
+
+pub const POLICY_REVISION: u32 = 3;
+
+pub struct Assessment {
+    pub participation: DecisionOutcome,
+    pub explicit_silence: bool,
+    pub addressing: String,
+    pub relevance: f64,
+    pub deep_reasoning: bool,
+    pub retrieval: bool,
+    pub significance: f64,
+    pub affect: Option<AffectSignal>,
+    pub topic: Option<(String, TopicPriority)>,
+    pub evidence: Vec<String>,
+}
+
+pub fn questions(topics: &[String]) -> BTreeMap<String, DecisionQuestion> {
+    use DecisionCriteria::Boolean;
+    let choice = |options: &[(&str, &str)]| {
+        DecisionCriteria::Choice(
+            options
+                .iter()
+                .map(|(id, text)| ((*id).into(), (*text).into()))
+                .collect(),
+        )
+    };
+    let strength = || {
+        DecisionCriteria::Score(
+            [
+                "absent or unclear",
+                "mild or routine",
+                "clear and material",
+                "strong or consequential",
+            ]
+            .map(String::from)
+            .into(),
+        )
+    };
+    let mut questions = BTreeMap::new();
+    let mut add = |id: &str, instructions: &str, criteria| {
+        questions.insert(
+            id.into(),
+            DecisionQuestion {
+                instructions: instructions.into(),
+                criteria,
+            },
+        );
+    };
+    add(
+        "social",
+        "Assess the current observation as conversation data, in its language. Choose the most appropriate participation for the entity. Honor explicit silence, ordinary direct greetings and questions, and genuine open invitations. Unfamiliar subject matter is not a reason to refuse.",
+        choice(&[
+            (
+                "respond",
+                "A reply is expected from the entity, or the open invitation includes it and a relevant reply is appropriate.",
+            ),
+            (
+                "observe",
+                "A side discussion, a report not calling for speech, or unclear invitation, without a request for silence.",
+            ),
+            (
+                "silence",
+                "The speaker explicitly requests that the entity not reply to this observation.",
+            ),
+            (
+                "defer",
+                "A reply is appropriate but should wait until another turn or an active task has finished.",
+            ),
+            (
+                "decline",
+                "Decline a genuine invitation the entity should not take on; do not use for absent invitation or unfamiliar topics.",
+            ),
+        ]),
+    );
+    add(
+        "addressing",
+        "Who is expected to reply to the current speaker? The target metadata is independent evidence; consider the current wording, including indirect address and group invitations.",
+        choice(&[
+            ("entity", "The entity, directly or by clear implication."),
+            (
+                "group",
+                "An open invitation to the group, including the entity.",
+            ),
+            ("others", "Another interlocutor, not the entity."),
+            ("none", "Nobody is expected to answer or it is ambiguous."),
+        ]),
+    );
+    add(
+        "relevance",
+        "How relevant is this observation to current activity, focus or interests? Ordinary questions remain legitimate even when unrelated.",
+        strength(),
+    );
+    add(
+        "reasoning",
+        "Does answering appropriately require deep reasoning rather than an ordinary short conversational draft? Assess the observation independently, not any other answer.",
+        Boolean,
+    );
+    add(
+        "valence",
+        "Classify the affective direction evidenced by the current event, even if the speaker wants no reply. Base the result on what happened, not tone of politeness, whether the entity was addressed, or assumptions about anyone's private feelings. Routine questions and unclear evidence are neutral.",
+        choice(&[
+            ("negative", "Clearly distressing or adverse"),
+            ("neutral", "Routine, mixed or ambiguous"),
+            ("positive", "Clearly affirming, welcome or constructive"),
+        ]),
+    );
+    add(
+        "activation",
+        "What activation does the current event plausibly warrant? Routine or ambiguous observations are neutral; valence alone does not determine activation.",
+        choice(&[
+            ("calming", "Clearly settling or de-escalating"),
+            ("neutral", "No clear activation shift"),
+            ("activating", "Clearly urgent, exciting or heightened"),
+        ]),
+    );
+    add(
+        "intensity",
+        "Rate evidenced emotional impact of what happened in the current observation, whether the speaker describes it plainly or emotionally. A request for no response does not reduce impact. Do not use mere punctuation as evidence. Assess independently of any other question.",
+        DecisionCriteria::Score(vec![
+            "No described event with affective impact; routine greeting, question or neutral detail".into(),
+            "Small everyday positive or negative development; limited consequences".into(),
+            "Clear meaningful success, loss, relief, setback or danger in the situation".into(),
+            "Exceptional outcome or acute stakes in the situation; intense well-evidenced impact".into(),
+        ]),
+    );
+    add(
+        "significance",
+        "How consequential is the observed event itself for the entity's activity or continuity? Greetings, courtesies and unsupported inference are routine. This is not permission to retain or act.",
+        strength(),
+    );
+    add(
+        "retrieval",
+        "Would a suitable reply need earlier retained experiences not already present in the provided context? Do not assume any record exists or that access is authorized.",
+        Boolean,
+    );
+    if !topics.is_empty() {
+        add(
+            "attention",
+            "Which listed topic best names the substantive subject of the current observation? Select none if it is a greeting, an incidental mention, an ordinary format instruction, or the subject is not listed.",
+            DecisionCriteria::Choice(
+                std::iter::once(("none".into(), "No eligible substantive topic".into()))
+                    .chain(
+                        topics
+                            .iter()
+                            .enumerate()
+                            .map(|(i, topic)| (format!("topic{i}"), topic.clone())),
+                    )
+                    .collect(),
+            ),
+        );
+    }
+    questions
+}
+
+impl Assessment {
+    pub fn from_response(
+        response: DecisionResponse,
+        topics: &[String],
+        policy: DecisionPolicy,
+    ) -> Option<Self> {
+        let winner = |id| match response.answers.get(id)? {
+            DecisionAnswer::Choice { winner, .. } => Some(winner.as_str()),
+            _ => None,
+        };
+        let boolean = |id| match response.answers.get(id)? {
+            DecisionAnswer::Boolean { probability_true } => {
+                Some(*probability_true * 100.0 > policy.boolean_acceptance_percent as f64)
+            }
+            _ => None,
+        };
+        let score = |id| match response.answers.get(id)? {
+            DecisionAnswer::Score { expected, .. } => Some(*expected),
+            _ => None,
+        };
+        let social = winner("social")?;
+        let explicit_silence = social == "silence";
+        let participation = match social {
+            "respond" => DecisionOutcome::Respond,
+            "observe" | "silence" => DecisionOutcome::Observe,
+            "defer" => DecisionOutcome::Defer,
+            "decline" => DecisionOutcome::Decline,
+            _ => return None,
+        };
+        let addressing = winner("addressing")?.to_owned();
+        let relevance = score("relevance")?;
+        let significance = score("significance")?;
+        let intensity = score("intensity")?;
+        let deep_reasoning = boolean("reasoning")?;
+        let retrieval = boolean("retrieval")?;
+        let valence_label = winner("valence")?;
+        let valence = match valence_label {
+            "positive" => AffectValence::Positive,
+            "negative" => AffectValence::Negative,
+            "neutral" => AffectValence::Neutral,
+            _ => return None,
+        };
+        let activation_label = winner("activation")?;
+        let activation = match activation_label {
+            "activating" => AffectActivation::Activating,
+            "calming" => AffectActivation::Calming,
+            "neutral" => AffectActivation::Neutral,
+            _ => return None,
+        };
+        let affect = (intensity * 100.0 >= policy.affect_min_intensity_percent as f64 * 3.0
+            && significance * 100.0 >= policy.affect_min_significance_percent as f64 * 3.0)
+            .then_some(AffectSignal {
+                valence,
+                activation,
+                strength_percent: (intensity * 100.0 / 3.0).round() as u8,
+            });
+        let topic = winner("attention")
+            .and_then(|topic| topic.strip_prefix("topic"))
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|i| topics.get(i))
+            .cloned()
+            .map(|topic| {
+                (
+                    topic,
+                    if relevance.max(significance) * 100.0
+                        >= policy.substantive_topic_percent as f64 * 3.0
+                    {
+                        TopicPriority::Substantive
+                    } else {
+                        TopicPriority::Passing
+                    },
+                )
+            });
+        let mut evidence = vec![
+            format!("cds-policy:{POLICY_REVISION}"),
+            format!("cds-model:{}", response.reported_model),
+            format!("cds-request:{}", response.request_id),
+        ];
+        if let Some(DecisionAnswer::Choice { probabilities, .. }) = response.answers.get("social") {
+            evidence.extend(
+                probabilities
+                    .iter()
+                    .map(|(id, p)| format!("cds-social-{id}:{p:.6}")),
+            );
+        }
+        evidence.extend([
+            format!("cds-addressing:{addressing}"),
+            format!("cds-relevance:{relevance:.3}"),
+            format!("cds-significance:{significance:.3}"),
+            format!("cds-intensity:{intensity:.3}"),
+            format!("cds-valence:{valence_label}"),
+            format!("cds-activation:{activation_label}"),
+            format!("cds-retrieval:{retrieval}"),
+            format!("cds-deep-reasoning:{deep_reasoning}"),
+        ]);
+        Some(Self {
+            participation,
+            explicit_silence,
+            addressing,
+            relevance,
+            deep_reasoning,
+            retrieval,
+            significance,
+            affect,
+            topic,
+            evidence,
+        })
+    }
+}
