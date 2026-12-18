@@ -7,12 +7,14 @@ use aelia_domain::{
     CanonicalCommand, CommitError, EntityId, MemoryBinding, MemoryOperationStatus,
     MemoryReadBudget, ProviderError, Retention,
 };
-use aelia_infra::provider::{
-    HindsightConfig, HttpTransport, ProviderTransport,
-    hindsight_worker::{HindsightWorker, claim_memory_work, finish_memory_work},
-    transport::DeleteTransportError,
-};
 use aelia_infra::storage::{MemoryJobResult, MemoryWorkKind, SqliteStore};
+use aelia_infra::{
+    memory::hindsight::{
+        HindsightConfig,
+        worker::{HindsightWorker, claim_memory_work, finish_memory_work},
+    },
+    transport::{DeleteTransportError, HttpTransport, ProviderTransport},
+};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
@@ -336,7 +338,7 @@ fn exercise_delete_retry(
         ),
         transport,
     );
-    let document = aelia_infra::provider::hindsight::document_id_for(&provenance);
+    let document = aelia_infra::memory::hindsight::document_id_for(&provenance);
     let path = format!(
         "/v1/default/banks/bank/documents/{}",
         document.replace('#', "%23")
@@ -960,9 +962,9 @@ fn mental_model_fails_closed_when_a_cited_unit_does_not_resolve_exactly() {
 
 #[test]
 fn paused_coordinator_finishes_inflight_memory_without_starting_the_next_job() {
-    use aelia::controller::{Controller, ControllerConfig, DisabledEngine};
-    use aelia::perception_gateway::PerceptionGateway;
-    use aelia_infra::provider::hindsight_worker::{MemoryCompletion, MemoryDispatch, MemoryWork};
+    use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+    use aelia::runtime::perception::PerceptionGateway;
+    use aelia_infra::memory::hindsight::worker::{MemoryCompletion, MemoryDispatch, MemoryWork};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     struct HeldRetain(
@@ -1297,7 +1299,7 @@ fn pressured_import_commits_deletions_without_admitting_new_content() {
 
 #[test]
 fn controller_supplies_scoped_recall_to_admitted_cognition() {
-    use aelia::controller::{Controller, ControllerConfig};
+    use aelia::runtime::controller::{Controller, ControllerConfig};
     use aelia_domain::EngineRequest;
     let dir = support::private_temp();
     let (mut store, _, binding) = source(&dir);
@@ -1342,7 +1344,7 @@ fn controller_supplies_scoped_recall_to_admitted_cognition() {
 
 #[test]
 fn controller_does_not_execute_when_required_scoped_memory_has_no_current_evidence() {
-    use aelia::controller::{Controller, ControllerConfig};
+    use aelia::runtime::controller::{Controller, ControllerConfig};
     use aelia_domain::{EngineRequest, EngineResult};
     let dir = support::private_temp();
     let (mut store, sequence, binding) = source(&dir);

@@ -1,5 +1,5 @@
-use aelia::controller::{Controller, ControllerConfig};
-use aelia::perception_gateway::{PerceptionGateway, PlatformIngress};
+use aelia::runtime::controller::{Controller, ControllerConfig};
+use aelia::runtime::perception::{PerceptionGateway, PlatformIngress};
 use aelia_domain::{
     AllowedScope, ConversationKind, EntityId, PerceptionConfig, Platform, PlatformConfig,
     SecretRef, SourceAccount,

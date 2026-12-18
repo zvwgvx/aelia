@@ -3,9 +3,9 @@
 mod fixture;
 mod support;
 
-use aelia::perception_gateway::TelegramProgress;
+use aelia::runtime::perception::TelegramProgress;
 use aelia_domain::{IngressError, IngressReceipt, Platform};
-use aelia_infra::platform::telegram::{IDLE_RESET_SECONDS, PendingAction};
+use aelia_infra::platform::telegram::bot::polling::{IDLE_RESET_SECONDS, PendingAction};
 use rusqlite::Connection;
 use serde_json::json;
 

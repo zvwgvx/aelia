@@ -1,5 +1,5 @@
-use crate::controller::Controller;
-use aelia_core::{investigation::InvestigationError, ports::memory::MemoryKernel};
+use crate::runtime::controller::Controller;
+use aelia_core::{memory::investigation::InvestigationError, ports::memory::MemoryKernel};
 use aelia_domain::{
     AttemptRef, CapabilitySink, ENGINE_MEMORY_MAX_CALLS, ENGINE_MEMORY_MAX_QUERY_BYTES,
     ENGINE_MEMORY_MAX_RESULT_BYTES, EngineCapabilityRequest, EngineMemoryEvidence,

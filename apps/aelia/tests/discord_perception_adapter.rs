@@ -1,6 +1,4 @@
-use aelia_infra::platform::discord;
-
-use discord::{
+use aelia_infra::platform::discord::normalization::{
     Audience, ContentStatus, ConversationKind, ConversationScope, DiscordChannel, DiscordEvent,
     DiscordMessage, DiscordMode, DiscordNormalizer, EventKind, Field, Origin, SourceEventIdentity,
 };

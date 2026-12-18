@@ -1,11 +1,11 @@
-use aelia::controller::{Controller, ControllerConfig, DisabledEngine};
-use aelia::perception_gateway::{PerceptionGateway, TelegramUpdates};
+use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+use aelia::runtime::perception::{PerceptionGateway, TelegramUpdates};
 use aelia_domain::{
     ActorId, AllowedScope, ConversationKind, ConversationScope, IngressReceipt, MessageContent,
     MessageEvent, MessageOperation, Origin, PerceptionAudience, PerceptionConfig, Platform,
     PlatformConfig, PlatformReceipt, ReplyReference, SecretRef, SourceAccount, SourceEventIdentity,
 };
-use aelia_infra::platform::telegram_transport::TransportError;
+use aelia_infra::platform::telegram::bot::transport::TransportError;
 use aelia_infra::storage::{DispatchClaim, PlatformSender, SqliteStore};
 use serde_json::{Value, json};
 use std::{
@@ -349,7 +349,7 @@ pub fn sample(path: &std::path::Path) -> Sample {
             .unwrap_or(f64::INFINITY)
     };
     let stages = timings.try_iter().collect::<Vec<_>>();
-    let percentile_of = |sample: fn(&aelia::perception_gateway::IngressTiming) -> Duration,
+    let percentile_of = |sample: fn(&aelia::runtime::perception::IngressTiming) -> Duration,
                          platform: Option<Platform>| {
         let mut values = stages
             .iter()

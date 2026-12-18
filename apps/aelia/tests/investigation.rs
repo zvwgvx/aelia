@@ -1,12 +1,12 @@
-use aelia::controller::{
+use aelia::runtime::controller::{
     Controller, ControllerConfig, ControllerError, DisabledEngine, LocalSubmission, TaskMemorySink,
 };
-use aelia::perception_gateway::PerceptionGateway;
+use aelia::runtime::perception::PerceptionGateway;
 #[path = "support/engine.rs"]
 mod engine;
 mod support;
 use aelia_core::{
-    investigation::{
+    memory::investigation::{
         InvestigationError, InvestigationPlan, InvestigationProbe, InvestigationStop, investigate,
     },
     ports::memory::MemoryKernel,
@@ -206,6 +206,9 @@ fn controller_checks_current_provenance_and_reuses_the_running_attempt() {
     stale.provenance.deletion_generation += 1;
     let mut foreign = second.clone();
     foreign.provenance.scope = "other".into();
+    let mut extracted = first.clone();
+    extracted.text = "The seal was verified intact on December 16.".into();
+    extracted.provider_id = Some("provider-extract".into());
     let before = controller.store().head().unwrap();
     let mut calls = Vec::new();
     let report = controller
@@ -214,7 +217,7 @@ fn controller_checks_current_provenance_and_reuses_the_running_attempt() {
             &mut ReadFixture(|query: &str, _: MemoryReadBudget, time: Duration| {
                 calls.push((query.to_owned(), time));
                 Ok(match query {
-                    INITIAL => vec![first.clone(), stale.clone()],
+                    INITIAL => vec![extracted.clone(), stale.clone()],
                     GAP => vec![first.clone(), foreign.clone()],
                     COUNTER => vec![first.clone(), second.clone()],
                     _ => panic!("unexpected recall"),

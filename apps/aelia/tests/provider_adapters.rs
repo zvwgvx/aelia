@@ -1,5 +1,8 @@
 use aelia_domain::{AttemptRef, ProviderRequest, SecretRef, TaskId};
-use aelia_infra::provider::{DsharnessConfig, HindsightConfig, ProviderTransport};
+use aelia_infra::{
+    engine::dsharness::stateless::DsharnessConfig, memory::hindsight::HindsightConfig,
+    transport::ProviderTransport,
+};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -156,7 +159,7 @@ fn hindsight_rejects_foreign_scope_and_disabled_retain_until_generation_policy_p
 fn bounded_recall_rejects_transports_that_cannot_apply_a_deadline() {
     use aelia_core::ports::memory::MemoryKernel;
     use aelia_domain::{MemoryBinding, MemoryReadBudget, ProviderError};
-    use aelia_infra::provider::hindsight_worker::HindsightWorker;
+    use aelia_infra::memory::hindsight::worker::HindsightWorker;
     use std::time::Duration;
 
     let calls = AtomicUsize::new(0);
@@ -197,7 +200,7 @@ fn bounded_recall_rejects_transports_that_cannot_apply_a_deadline() {
 fn hindsight_uses_the_admitted_recall_token_budget() {
     use aelia_core::ports::memory::MemoryKernel;
     use aelia_domain::{MemoryBinding, MemoryReadBudget, ProviderError};
-    use aelia_infra::provider::hindsight_worker::HindsightWorker;
+    use aelia_infra::memory::hindsight::worker::HindsightWorker;
     use std::{cell::RefCell, time::Duration};
 
     struct RecallWire<'a>(&'a RefCell<Vec<u64>>);
@@ -272,7 +275,7 @@ fn hindsight_uses_the_admitted_recall_token_budget() {
 
 #[test]
 fn per_request_http_deadline_applies_to_the_response_body() {
-    use aelia_infra::provider::HttpTransport;
+    use aelia_infra::transport::HttpTransport;
     use std::{
         io::{Read, Write},
         net::TcpListener,

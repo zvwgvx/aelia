@@ -1,6 +1,6 @@
 mod support;
 
-use aelia_core::goals::GoalState;
+use aelia_core::executive::goals::GoalState;
 use aelia_domain::EntityId;
 use aelia_infra::storage::{GoalSpec, SqliteStore};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

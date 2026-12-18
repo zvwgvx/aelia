@@ -1,6 +1,6 @@
 mod support;
 
-use aelia_core::state_kernel::{StateKernel, StateStore};
+use aelia_core::state::kernel::{StateKernel, StateStore};
 use aelia_domain::{
     CanonicalCommand, CognitionConfig, CommitError, CommitStatus, ConversationKind,
     ConversationScope, EntityId, EventDraft, EventPayload, EventProvenance, EventScope,

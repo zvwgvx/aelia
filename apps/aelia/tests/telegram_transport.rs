@@ -1,4 +1,4 @@
-use aelia_infra::platform::telegram_transport::{TelegramTransport, TransportError};
+use aelia_infra::platform::telegram::bot::transport::{TelegramTransport, TransportError};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -32,8 +32,8 @@ fn polls_local_fixture_with_offset_and_parses_updates() {
 
 #[test]
 fn fetch_returns_batch_for_reconciliation_without_acknowledging() {
-    use aelia_infra::platform::telegram::{PendingAction, PollingState};
-    use aelia_infra::platform::telegram_runtime::PollRuntime;
+    use aelia_infra::platform::telegram::bot::polling::{PendingAction, PollingState};
+    use aelia_infra::platform::telegram::bot::runtime::PollRuntime;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -62,8 +62,8 @@ fn fetch_returns_batch_for_reconciliation_without_acknowledging() {
 
 #[test]
 fn failed_transport_releases_in_flight_poll_without_advancing() {
-    use aelia_infra::platform::telegram::PollingState;
-    use aelia_infra::platform::telegram_runtime::{PollFetchError, PollRuntime};
+    use aelia_infra::platform::telegram::bot::polling::PollingState;
+    use aelia_infra::platform::telegram::bot::runtime::{PollFetchError, PollRuntime};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

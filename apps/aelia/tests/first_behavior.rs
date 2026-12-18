@@ -1,6 +1,6 @@
 #[path = "support/engine.rs"]
 mod engine;
-use aelia::controller::{Controller, ControllerConfig, TickOutcome};
+use aelia::runtime::controller::{Controller, ControllerConfig, TickOutcome};
 use aelia_domain::{ActorId, DecisionOutcome, EntityId};
 use aelia_domain::{EngineRequest, EngineResult, ProviderError};
 use aelia_infra::storage::SqliteStore;

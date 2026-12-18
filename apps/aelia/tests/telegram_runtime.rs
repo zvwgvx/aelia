@@ -1,12 +1,12 @@
-use aelia_infra::platform::telegram::{
+use aelia_infra::platform::telegram::bot::polling::{
     PendingAction, PollCheckpoint, PollingState, ReplayEvidence,
 };
-use aelia_infra::platform::telegram_runtime::{PollRuntime, RuntimeError};
+use aelia_infra::platform::telegram::bot::runtime::{PollRuntime, RuntimeError};
 use serde_json::json;
 
 #[test]
 fn fetched_batch_selects_only_the_pending_update() {
-    use aelia_infra::platform::telegram_runtime::PendingBatch;
+    use aelia_infra::platform::telegram::bot::runtime::PendingBatch;
     let updates = vec![json!({"update_id": 12}), json!({"update_id": 14})];
     let batch = PendingBatch::new(updates);
     assert_eq!(

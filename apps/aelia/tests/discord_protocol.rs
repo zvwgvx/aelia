@@ -1,4 +1,6 @@
-use aelia_infra::platform::discord_protocol::{DiscordProtocol, ProtocolAction, ProtocolError};
+use aelia_infra::platform::discord::bot::protocol::{
+    DiscordProtocol, ProtocolAction, ProtocolError,
+};
 use serde_json::json;
 
 #[test]

@@ -2,8 +2,9 @@ mod support;
 
 use aelia_domain::{EntityId, MemoryOperationStatus, Provenance, ProviderError, RecalledEvidence};
 use aelia_infra::{
-    provider::{document_id_for, hindsight::HindsightConfig, transport::ProviderTransport},
+    memory::hindsight::{HindsightConfig, document_id_for},
     storage::SqliteStore,
+    transport::ProviderTransport,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};

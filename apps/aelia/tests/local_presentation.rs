@@ -4,11 +4,11 @@ mod support;
 mod engine;
 
 use aelia::{
-    controller::{
+    runtime::controller::{
         Controller, ControllerConfig, ControllerError, DisabledEngine, IngestOutcome,
         LocalSubmission,
     },
-    perception_gateway::{GatewayControl, PerceptionGateway},
+    runtime::perception::{GatewayControl, PerceptionGateway},
 };
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{
@@ -178,7 +178,7 @@ fn semantic_focus_is_adopted_only_by_the_fenced_terminal_claim() {
 #[test]
 fn typed_affect_and_attention_commit_together_after_terminal_claim() {
     use aelia_domain::{ReasoningEffort, RouteConfig, RouteId, SecretRef};
-    use aelia_infra::provider::llm_gateway::{GatewayEndpoint, LlmGateway, OpenAiRoute};
+    use aelia_infra::inference::gateway::{GatewayEndpoint, LlmGateway, OpenAiRoute};
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
 
@@ -726,7 +726,7 @@ fn greeting(store: &mut SqliteStore, id: &str, grants: Vec<String>) {
             decision: &decision,
             proposal: None,
             snapshot: &snapshot,
-            cognition: &aelia::controller::default_cognition_config(),
+            cognition: &aelia::runtime::controller::default_cognition_config(),
             now_ms: 1,
             source_key: Some(id),
             message: None,

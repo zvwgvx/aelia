@@ -1,9 +1,9 @@
 mod support;
 
 use aelia_core::cognition::{CognitiveDynamics, ObservationInput};
+use aelia_core::executive::scheduler::CognitiveScheduler;
 use aelia_core::executive::{CognitiveView, Executive, Observation};
-use aelia_core::scheduler::CognitiveScheduler;
-use aelia_core::state_kernel::{StateKernel, StateKernelError};
+use aelia_core::state::kernel::{StateKernel, StateKernelError};
 use aelia_domain::{
     ActorId, AffectState, Audience, CanonicalCommand, CognitionConfig, CognitiveState,
     DecisionOutcome, EntityId, Interest, ProposalOrigin, SchedulerState, SocialContext,

@@ -1,6 +1,6 @@
 use aelia_core::perception::{IngressDecision, PerceptionPolicy};
 use aelia_domain::{AppConfig, MessageContent, PerceptionAudience};
-use aelia_infra::platform::discord::{
+use aelia_infra::platform::discord::normalization::{
     DiscordChannel, DiscordEvent, DiscordMessage, DiscordMode, DiscordNormalizer, Field,
 };
 use aelia_infra::platform::ingress::{discord_ingress, telegram_ingress};
@@ -184,7 +184,7 @@ reply = true
 
 #[test]
 fn discord_pending_dispatch_retries_backpressure_without_duplicate_enqueue() {
-    use aelia_infra::platform::discord_runtime::{DispatchAdmission, PendingDiscordDispatch};
+    use aelia_infra::platform::discord::bot::runtime::{DispatchAdmission, PendingDiscordDispatch};
     use aelia_infra::platform::queue::AdmissionQueue;
     let config = AppConfig::load_layered(
         PathBuf::from("/tmp/aelia-ingress"),
@@ -248,9 +248,11 @@ reply = false
 #[test]
 fn telegram_driver_waits_for_completion_before_checkpointing() {
     use aelia_infra::platform::queue::AdmissionQueue;
-    use aelia_infra::platform::telegram::{PendingAction, PollingState, ReplayEvidence};
-    use aelia_infra::platform::telegram_runtime::{AdmissionOutcome, TelegramDriver};
-    use aelia_infra::platform::telegram_transport::TelegramTransport;
+    use aelia_infra::platform::telegram::bot::polling::{
+        PendingAction, PollingState, ReplayEvidence,
+    };
+    use aelia_infra::platform::telegram::bot::runtime::{AdmissionOutcome, TelegramDriver};
+    use aelia_infra::platform::telegram::bot::transport::TelegramTransport;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -341,9 +343,13 @@ fn telegram_driver_waits_for_completion_before_checkpointing() {
 #[test]
 fn telegram_driver_halts_on_failed_terminal_commit() {
     use aelia_infra::platform::queue::AdmissionQueue;
-    use aelia_infra::platform::telegram::{PendingAction, PollingState, ReplayEvidence};
-    use aelia_infra::platform::telegram_runtime::{AdmissionOutcome, RuntimeError, TelegramDriver};
-    use aelia_infra::platform::telegram_transport::TelegramTransport;
+    use aelia_infra::platform::telegram::bot::polling::{
+        PendingAction, PollingState, ReplayEvidence,
+    };
+    use aelia_infra::platform::telegram::bot::runtime::{
+        AdmissionOutcome, RuntimeError, TelegramDriver,
+    };
+    use aelia_infra::platform::telegram::bot::transport::TelegramTransport;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -431,8 +437,10 @@ fn telegram_queue_admission_applies_whitelist_and_backpressure() {
 fn polling_admission_does_not_checkpoint_volatile_queue() {
     use aelia_infra::platform::ingress::{TelegramAdmission, enqueue_telegram};
     use aelia_infra::platform::queue::AdmissionQueue;
-    use aelia_infra::platform::telegram::{PendingAction, PollingState, ReplayEvidence};
-    use aelia_infra::platform::telegram_runtime::PollRuntime;
+    use aelia_infra::platform::telegram::bot::polling::{
+        PendingAction, PollingState, ReplayEvidence,
+    };
+    use aelia_infra::platform::telegram::bot::runtime::PollRuntime;
     let config = policy_config();
     let policy = PerceptionPolicy::new(&config.perception);
     let (sender, _receiver) = AdmissionQueue::bounded(1).unwrap();
@@ -455,7 +463,7 @@ fn polling_admission_does_not_checkpoint_volatile_queue() {
 #[test]
 fn telegram_pending_admission_does_not_enqueue_twice() {
     use aelia_infra::platform::queue::AdmissionQueue;
-    use aelia_infra::platform::telegram_runtime::{AdmissionOutcome, PendingAdmission};
+    use aelia_infra::platform::telegram::bot::runtime::{AdmissionOutcome, PendingAdmission};
     let config = policy_config();
     let policy = PerceptionPolicy::new(&config.perception);
     let (sender, receiver) = AdmissionQueue::bounded(2).unwrap();
@@ -476,7 +484,7 @@ fn telegram_pending_admission_does_not_enqueue_twice() {
 #[test]
 fn telegram_pending_admission_retries_after_backpressure() {
     use aelia_infra::platform::queue::AdmissionQueue;
-    use aelia_infra::platform::telegram_runtime::{AdmissionOutcome, PendingAdmission};
+    use aelia_infra::platform::telegram::bot::runtime::{AdmissionOutcome, PendingAdmission};
     let config = policy_config();
     let policy = PerceptionPolicy::new(&config.perception);
     let (sender, receiver) = AdmissionQueue::bounded(1).unwrap();

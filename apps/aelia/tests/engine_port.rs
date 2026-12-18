@@ -2,7 +2,7 @@ use aelia_domain::{
     AttemptRef, EngineCancelStatus, EngineFailure, EngineHealth, EnginePort, EngineRequest,
     EngineResult, ProviderError, TaskId,
 };
-use aelia_infra::provider::{DshSessionClient, DshSessionConfig};
+use aelia_infra::engine::dsharness::session::{DshSessionClient, DshSessionConfig};
 use std::path::PathBuf;
 
 /// Real pinned wire shape (deepseek-harness v0.3.0-rc.1):

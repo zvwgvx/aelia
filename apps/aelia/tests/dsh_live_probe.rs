@@ -2,7 +2,7 @@ use aelia_domain::{
     AttemptRef, EngineCancelStatus, EngineHealth, EnginePort, EngineRequest, EngineResult,
     EntityId, TaskId,
 };
-use aelia_infra::provider::{DshSessionClient, DshSessionConfig};
+use aelia_infra::engine::dsharness::session::{DshSessionClient, DshSessionConfig};
 use std::path::PathBuf;
 
 /// Fake NDJSON runtime speaking the documented SDK wire (see feasibility
@@ -561,7 +561,7 @@ fn pinned_bridge_fixture(
 #[ignore = "requires the pinned DSH SDK and env:AELIA_INFERENCE_API_KEY for the approved 9Router gateway"]
 fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
     use aelia_domain::SecretRef;
-    use aelia_infra::provider::session_client::{
+    use aelia_infra::engine::dsharness::session::{
         LIVE_MODEL, LIVE_OUTPUT_TOKENS, LIVE_TURN_TIMEOUT_MS,
     };
     use std::time::Instant;
@@ -585,7 +585,7 @@ fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
             ),
             home: home.path().to_path_buf(),
             cwd: work.path().to_path_buf(),
-            provider: aelia_infra::provider::session_client::LIVE_PROVIDER.into(),
+            provider: aelia_infra::engine::dsharness::session::LIVE_PROVIDER.into(),
             model: LIVE_MODEL.into(),
             max_tokens: LIVE_OUTPUT_TOKENS,
             request_timeout_ms: LIVE_TURN_TIMEOUT_MS,

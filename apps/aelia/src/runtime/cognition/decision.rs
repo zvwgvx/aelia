@@ -1,6 +1,6 @@
-use aelia_core::cognitive_decision::Assessment;
+use aelia_core::cognition::decision::Assessment;
 use aelia_domain::{DecisionPort, DecisionRequest, InferenceFailure, InferenceFailureKind};
-use aelia_infra::provider::llm_gateway::{DecisionContextBudget, LlmGateway};
+use aelia_infra::inference::{decision::DecisionContextBudget, gateway::LlmGateway};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -85,11 +85,11 @@ impl DecisionWork {
                 topic.clone(),
             )
         });
-        self.request.questions = aelia_core::cognitive_decision::questions(&self.topics);
+        self.request.questions = aelia_core::cognition::decision::questions(&self.topics);
         let mut base = budget.request_tokens(&self.request)?;
         let available_topics = self.topics.len();
         while base > budget.extended() && self.topics.pop().is_some() {
-            self.request.questions = aelia_core::cognitive_decision::questions(&self.topics);
+            self.request.questions = aelia_core::cognition::decision::questions(&self.topics);
             base = budget.request_tokens(&self.request)?;
         }
         if self.topics.len() != available_topics {

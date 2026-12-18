@@ -1,4 +1,4 @@
-use aelia_core::scheduler::{Opportunity, Scheduler, Trigger};
+use aelia_core::executive::scheduler::{Opportunity, Scheduler, Trigger};
 
 #[test]
 fn internal_trigger_chooses_bounded_local_work_without_a_user_message() {

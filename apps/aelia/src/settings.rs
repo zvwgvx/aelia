@@ -251,3 +251,52 @@ fn for_each_flag(
     }
     Ok(())
 }
+
+pub fn owner_root() -> std::path::PathBuf {
+    std::env::var_os("AELIA_OWNER_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default()
+                .join(".local/share/aelia")
+        })
+}
+
+#[cfg(unix)]
+pub fn runtime_settings(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<InitSettings, Box<dyn std::error::Error>> {
+    let mut args = args.peekable();
+    if args.peek().is_none() && std::env::var_os("AELIA_STATE_DIR").is_none() {
+        return InitSettings::load(
+            [
+                "--config".into(),
+                owner_root().join("config.toml").into_os_string(),
+            ]
+            .into_iter(),
+        );
+    }
+    InitSettings::load(args)
+}
+
+#[cfg(unix)]
+pub fn client_state(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    if let Some(first) = args.next() {
+        return Ok(InitSettings::load(std::iter::once(first).chain(args))?.state_dir);
+    }
+    if let Some(state) = std::env::var_os("AELIA_STATE_DIR") {
+        let state = std::path::PathBuf::from(state);
+        if !state.is_absolute() {
+            return Err("State directory must be absolute.".into());
+        }
+        return Ok(state);
+    }
+    let state = owner_root().join("state");
+    if !state.is_absolute() {
+        return Err("State directory must be absolute.".into());
+    }
+    Ok(state)
+}

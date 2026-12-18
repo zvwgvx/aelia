@@ -1,8 +1,8 @@
 mod support;
 
-use aelia::controller::{Controller, ControllerConfig, DisabledEngine};
-use aelia::perception_gateway::PerceptionGateway;
-use aelia_core::goals::GoalCommand;
+use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+use aelia::runtime::perception::PerceptionGateway;
+use aelia_core::executive::goals::GoalCommand;
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{
     AttemptResult, CanonicalCommand, EntityId, TaskCommand, TaskOutcome, TaskState,
@@ -71,7 +71,7 @@ fn autonomous_loop_reviews_goals_and_decays_without_ingress() {
         .unwrap();
     assert_eq!(worker.join().unwrap().completed, 0);
     let store = SqliteStore::open(dir.path(), &entity).unwrap();
-    let current = aelia_core::state_kernel::StateStore::current_state(&store).unwrap();
+    let current = aelia_core::state::kernel::StateStore::current_state(&store).unwrap();
     assert!(current.attention.salience_of("rust") < salience);
     assert_eq!(current.scheduler.last_formed_at, Some(60_010));
     assert_eq!(
@@ -100,7 +100,10 @@ fn durable_goal_review_budget_and_deadline_survive_restart() {
         .unwrap();
     let config = ControllerConfig::new(entity.clone(), 1_000);
     let mut controller = Controller::boot(config.clone(), store, DisabledEngine).unwrap();
-    assert_eq!(controller.tick(10), aelia::controller::TickOutcome::Acted);
+    assert_eq!(
+        controller.tick(10),
+        aelia::runtime::controller::TickOutcome::Acted
+    );
     assert_eq!(
         controller.last_decision().unwrap().evidence_refs,
         vec!["goal:bounded"]
@@ -110,12 +113,12 @@ fn durable_goal_review_budget_and_deadline_survive_restart() {
     let mut controller = Controller::boot_at(config, store, DisabledEngine, 60_010).unwrap();
     assert_eq!(
         controller.tick(60_010),
-        aelia::controller::TickOutcome::Idle
+        aelia::runtime::controller::TickOutcome::Idle
     );
     controller.tick(70_000);
     assert_eq!(
         controller.store().goal("bounded").unwrap().unwrap().state,
-        aelia_core::goals::GoalState::Failed
+        aelia_core::executive::goals::GoalState::Failed
     );
 }
 
@@ -577,7 +580,7 @@ fn drain_cutoff_does_not_commit_queued_observations() {
         })
         .unwrap();
     let head = gateway.controller().store().head().unwrap();
-    let (control, receiver) = aelia::perception_gateway::GatewayControl::channel();
+    let (control, receiver) = aelia::runtime::perception::GatewayControl::channel();
     control
         .drain(Instant::now() + Duration::from_millis(200))
         .unwrap();

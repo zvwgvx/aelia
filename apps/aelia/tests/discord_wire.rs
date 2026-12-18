@@ -1,5 +1,5 @@
-use aelia_infra::platform::discord::{DiscordChannel, DiscordEvent, Field};
-use aelia_infra::platform::discord_wire::{WireError, parse_channel, parse_message_dispatch};
+use aelia_infra::platform::discord::bot::wire::{WireError, parse_channel, parse_message_dispatch};
+use aelia_infra::platform::discord::normalization::{DiscordChannel, DiscordEvent, Field};
 use serde_json::json;
 
 #[test]

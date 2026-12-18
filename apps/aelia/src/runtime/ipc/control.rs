@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod unix {
-    use aelia::perception_gateway::GatewayControl;
+    use crate::runtime::perception::GatewayControl;
     use aelia_core::observability::RuntimeStatus;
     use aelia_domain::{TaskId, TaskState};
     use std::{

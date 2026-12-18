@@ -1,4 +1,4 @@
-use aelia_infra::platform::discord_gateway::{GatewayAction, GatewayError, GatewayState};
+use aelia_infra::platform::discord::bot::gateway::{GatewayAction, GatewayError, GatewayState};
 
 #[test]
 fn heartbeat_requires_ack_and_reconnects_when_it_is_missing() {

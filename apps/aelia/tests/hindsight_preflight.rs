@@ -57,13 +57,11 @@ use aelia_domain::{
     CanonicalCommand, EntityId, MemoryBinding, MemoryReadBudget, ProviderError, Retention,
     valid_perception_id,
 };
-use aelia_infra::provider::{
-    HindsightConfig,
-    hindsight::document_id_for,
-    hindsight_worker::HindsightWorker,
+use aelia_infra::storage::SqliteStore;
+use aelia_infra::{
+    memory::hindsight::{HindsightConfig, document_id_for, worker::HindsightWorker},
     transport::{HttpTransport, ProviderTransport},
 };
-use aelia_infra::storage::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -129,7 +127,7 @@ fn require_env() -> PreflightEnv {
     }
 }
 
-/// Minimal loopback HTTP client mirroring `aelia_infra::provider::transport`
+/// Minimal loopback HTTP client mirroring `aelia_infra::transport`
 /// but with method + status visibility, which the preflight needs (the
 /// production transport is POST-only and hides non-200 detail).
 struct LiveClient {
@@ -515,8 +513,10 @@ fn evaluate_chunks_recall_after_correction_and_coordinator_restart() {
 #[test]
 #[ignore = "live Hindsight: bounded investigation requires the pinned loopback deployment"]
 fn conformance_task_investigation_recovers_both_seal_reports() {
-    use aelia::controller::{Controller, ControllerConfig, DisabledEngine};
-    use aelia_core::investigation::{InvestigationPlan, InvestigationProbe, InvestigationStop};
+    use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+    use aelia_core::memory::investigation::{
+        InvestigationPlan, InvestigationProbe, InvestigationStop,
+    };
     use aelia_domain::{
         ActorId, Audience, CognitionConfig, DecisionOutcome, DecisionReason, ExecutionBudget,
         ParticipationDecision, TaskCommand, TaskOutcome, TaskState,
@@ -625,7 +625,7 @@ fn conformance_task_investigation_recovers_both_seal_reports() {
             },
             max_wall_ms: 3_000,
         },
-        || 100 + aelia::controller::elapsed_us(started) / 1_000,
+        || 100 + aelia::runtime::controller::elapsed_us(started) / 1_000,
     ).unwrap();
     let elapsed = started.elapsed();
     assert_eq!(report.binding, binding);
@@ -673,11 +673,11 @@ fn start_chunks_coordinator(
     binding: &MemoryBinding,
     clock: impl Fn() -> u64 + Send + 'static,
 ) -> (
-    aelia::perception_gateway::GatewayControl,
-    std::thread::JoinHandle<aelia::perception_gateway::ExitReport>,
+    aelia::runtime::perception::GatewayControl,
+    std::thread::JoinHandle<aelia::runtime::perception::ExitReport>,
 ) {
-    use aelia::controller::{Controller, ControllerConfig, DisabledEngine};
-    use aelia::perception_gateway::PerceptionGateway;
+    use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+    use aelia::runtime::perception::PerceptionGateway;
 
     let config = ControllerConfig::new(store.entity().clone(), 1_000);
     let mut gateway =
@@ -699,7 +699,7 @@ fn await_coordinator_index(
     indexed_since: Instant,
 ) -> Duration {
     let (control, runner) = start_chunks_coordinator(store, env, binding, move || {
-        aelia::controller::elapsed_us(clock) / 1_000 + 1
+        aelia::runtime::controller::elapsed_us(clock) / 1_000 + 1
     });
     let until = indexed_since + chunks::INDEX_DEADLINE;
     let settled = loop {
@@ -742,7 +742,7 @@ fn await_coordinator_index(
 #[test]
 #[ignore = "live Hindsight: requires an isolated suspend/resume driver and disposable bank"]
 fn conformance_poll_survives_provider_outage_and_storage_pressure() {
-    use aelia::controller::{ControllerError, LocalSubmission, LocalTurnStatus};
+    use aelia::runtime::controller::{ControllerError, LocalSubmission, LocalTurnStatus};
     use aelia_core::lifecycle::LifecycleState;
     use aelia_domain::{CommitError, Provenance, StorageConfig};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1012,7 +1012,7 @@ fn signal_provider(directory: &std::path::Path, request: &str, acknowledgement: 
 }
 
 fn await_memory_settlements(
-    control: &aelia::perception_gateway::GatewayControl,
+    control: &aelia::runtime::perception::GatewayControl,
     expected_settlements: u64,
 ) -> aelia_core::observability::RuntimeStatus {
     let until = Instant::now() + Duration::from_secs(8);
@@ -1697,7 +1697,9 @@ fn conformance_qwen4_mental_model_refresh_after_restart() {
 #[test]
 #[ignore = "requires pinned DSH, the approved Qwen4 route, and a fresh pinned generative Hindsight deployment"]
 fn conformance_qwen4_native_tool_returns_scoped_memory_in_the_original_turn() {
-    use aelia::controller::{Controller, ControllerConfig, DisabledEngine, TaskMemorySink};
+    use aelia::runtime::controller::{
+        Controller, ControllerConfig, DisabledEngine, TaskMemorySink,
+    };
     use aelia_domain::{
         ActorId, Audience, CapabilitySink, CognitionConfig, DecisionOutcome, DecisionReason,
         EngineCapabilityRequest, EngineMemoryOutcome, EngineMemoryRequest, EngineRequest,
@@ -1705,7 +1707,7 @@ fn conformance_qwen4_native_tool_returns_scoped_memory_in_the_original_turn() {
         TaskOutcome, TaskState,
     };
     use aelia_infra::{
-        provider::session_client::{
+        engine::dsharness::session::{
             DshSessionClient, DshSessionConfig, LIVE_MODEL, LIVE_OUTPUT_TOKENS,
             LIVE_TURN_TIMEOUT_MS,
         },
@@ -1864,7 +1866,7 @@ fn conformance_qwen4_native_tool_returns_scoped_memory_in_the_original_turn() {
             profile_patch: Some(deploy.join("isolation-probe.patch.yml")),
             home: home.path().into(),
             cwd: work.path().into(),
-            provider: aelia_infra::provider::session_client::LIVE_PROVIDER.into(),
+            provider: aelia_infra::engine::dsharness::session::LIVE_PROVIDER.into(),
             model: LIVE_MODEL.into(),
             max_tokens: LIVE_OUTPUT_TOKENS,
             request_timeout_ms: LIVE_TURN_TIMEOUT_MS,

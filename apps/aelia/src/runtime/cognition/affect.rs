@@ -2,7 +2,7 @@ use aelia_domain::{
     AffectSignal, InferenceMessage, InferenceOutput, InferencePort, InferenceRequest,
     InferenceRole, ReasoningEffort, RouteId,
 };
-use aelia_infra::provider::llm_gateway::LlmGateway;
+use aelia_infra::inference::gateway::LlmGateway;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) const MAX_OBSERVATION_BYTES: usize = 4096;
@@ -96,7 +96,7 @@ fn request(model: String, observation: String) -> InferenceRequest {
         messages: vec![
             message(
                 InferenceRole::System,
-                aelia_core::prompt_registry::AFFECT_EVALUATION.rules.into(),
+                aelia_core::context::prompts::AFFECT_EVALUATION.rules.into(),
             ),
             message(InferenceRole::User, observation),
         ],

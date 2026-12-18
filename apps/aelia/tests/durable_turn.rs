@@ -2,7 +2,7 @@ mod support;
 
 #[path = "support/engine.rs"]
 mod engine;
-use aelia::controller::{Controller, ControllerConfig, ControllerError, LocalTurnStatus};
+use aelia::runtime::controller::{Controller, ControllerConfig, ControllerError, LocalTurnStatus};
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{
     DecisionOutcome, EnginePort, EngineRequest, EngineResult, EntityId, ProviderError, TaskState,
@@ -102,7 +102,7 @@ fn durable_local_attempt_is_finished_before_reply_and_not_repeated_after_restart
 
 #[test]
 fn chat_working_context_is_attributed_scoped_and_not_recovered_from_disk() {
-    use aelia::{controller::LocalSubmission, perception_gateway::PerceptionGateway};
+    use aelia::{runtime::controller::LocalSubmission, runtime::perception::PerceptionGateway};
     use std::{
         sync::mpsc,
         time::{Duration, Instant},
@@ -209,6 +209,153 @@ fn chat_working_context_is_attributed_scoped_and_not_recovered_from_disk() {
 }
 
 #[test]
+fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
+    use aelia::runtime::{
+        cognition::decision::{LocalAudience, LocalTopology},
+        controller::LocalSubmission,
+        perception::PerceptionGateway,
+    };
+    use std::{
+        io::Write,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let entity = EntityId::new("aelia");
+    let (seen, prompts) = mpsc::channel();
+    let engine = engine::Fixture(move |request: &EngineRequest| {
+        seen.send(request.prompt.clone()).unwrap();
+        Ok(engine::complete(request, "scope-test reply"))
+    });
+    let (control, runner) =
+        PerceptionGateway::new(controller(SqliteStore::in_memory(&entity).unwrap(), engine))
+            .start(|| 1, |_, _| {})
+            .unwrap();
+    let wait = Duration::from_secs(2);
+    let session = control
+        .attach_terminal()
+        .unwrap()
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    let submit = |line, speaker: &str, addressed: &str, audience, text: &str| {
+        control
+            .submit_nonconfidential_turn(
+                session.terminal,
+                LocalSubmission {
+                    speaker: speaker.into(),
+                    addressed: Some(addressed.into()),
+                    text: text.into(),
+                    request_id: format!("audience:{line}"),
+                },
+                LocalTopology {
+                    audience,
+                    reply_to: None,
+                },
+                Some(line),
+            )
+            .unwrap()
+            .recv_timeout(wait)
+            .unwrap()
+    };
+    let acknowledge = |outcome: aelia::runtime::controller::IngestOutcome| {
+        let claim = control
+            .claim_presentation(
+                outcome.presentation.unwrap().delivery_id,
+                session.terminal,
+                outcome.local_output.unwrap(),
+            )
+            .unwrap()
+            .recv_timeout(wait)
+            .unwrap()
+            .unwrap();
+        let (written, receipt) = claim.render(&mut Vec::new(), |out, text| writeln!(out, "{text}"));
+        written.unwrap();
+        assert!(
+            control
+                .record_presentation(receipt, Some(session.terminal.0))
+                .unwrap()
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+    };
+    let observed = submit(
+        1,
+        "fern",
+        "moss",
+        LocalAudience::Group,
+        "synthetic group marker GR-70",
+    )
+    .unwrap();
+    assert_eq!(observed.decision.outcome, DecisionOutcome::Observe);
+    acknowledge(
+        submit(
+            2,
+            "fern",
+            "aelia",
+            LocalAudience::Direct,
+            "synthetic private marker DR-71",
+        )
+        .unwrap(),
+    );
+    let direct = prompts.recv_timeout(wait).unwrap();
+    assert!(!direct.contains("GR-70"));
+    let peer = submit(
+        3,
+        "reed",
+        "aelia",
+        LocalAudience::Direct,
+        "Question from a different peer",
+    )
+    .unwrap();
+    let peer_prompt = prompts.recv_timeout(wait).unwrap();
+    assert!(!peer_prompt.contains("DR-71") && !peer_prompt.contains("scope-test reply"));
+    acknowledge(peer);
+    let followup = submit(
+        4,
+        "fern",
+        "aelia",
+        LocalAudience::Direct,
+        "Follow-up from the same peer",
+    )
+    .unwrap();
+    let followup_prompt = prompts.recv_timeout(wait).unwrap();
+    assert!(followup_prompt.contains("DR-71") && followup_prompt.contains("scope-test reply"));
+    assert!(!followup_prompt.contains("GR-70") && !followup_prompt.contains("different peer"));
+    acknowledge(followup);
+    let group = submit(
+        5,
+        "moss",
+        "aelia",
+        LocalAudience::Group,
+        "Group follow-up question",
+    )
+    .unwrap();
+    let group_prompt = prompts.recv_timeout(wait).unwrap();
+    assert!(group_prompt.contains("GR-70"));
+    assert!(!group_prompt.contains("DR-71") && !group_prompt.contains("scope-test reply"));
+    acknowledge(group);
+    let unknown = submit(
+        6,
+        "fern",
+        "aelia",
+        LocalAudience::Unknown,
+        "Question with unknown audience",
+    );
+    let unknown_prompt = prompts.recv_timeout(wait).unwrap();
+    assert!(
+        !unknown_prompt.contains("GR-70")
+            && !unknown_prompt.contains("DR-71")
+            && !unknown_prompt.contains("scope-test reply")
+    );
+    assert!(matches!(unknown, Err(ControllerError::InvalidInput)));
+    control.drain(Instant::now() + wait).unwrap();
+    assert!(!runner.join().unwrap().engine_inflight);
+}
+
+#[test]
 fn canonical_admission_preserves_the_requested_primary_budget() {
     let entity = EntityId::new("aelia");
     let mut config = ControllerConfig::new(entity.clone(), 300_000);
@@ -274,8 +421,8 @@ fn canonical_admission_still_refuses_over_budget_before_calling_the_engine() {
 
 #[test]
 fn coordinator_pauses_and_fences_a_running_engine_without_waiting_for_its_reply() {
-    use aelia::controller::LocalSubmission;
-    use aelia::perception_gateway::PerceptionGateway;
+    use aelia::runtime::controller::LocalSubmission;
+    use aelia::runtime::perception::PerceptionGateway;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     let dir = support::private_temp();
@@ -365,8 +512,8 @@ fn coordinator_pauses_and_fences_a_running_engine_without_waiting_for_its_reply(
 
 #[test]
 fn coordinator_commits_local_observation_while_reasoning_is_held() {
-    use aelia::controller::LocalSubmission;
-    use aelia::perception_gateway::PerceptionGateway;
+    use aelia::runtime::controller::LocalSubmission;
+    use aelia::runtime::perception::PerceptionGateway;
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -468,8 +615,8 @@ fn coordinator_commits_local_observation_while_reasoning_is_held() {
 
 #[test]
 fn coordinator_distinguishes_settled_reply_empty_completion_failure_and_uncertainty() {
-    use aelia::controller::LocalSubmission;
-    use aelia::perception_gateway::PerceptionGateway;
+    use aelia::runtime::controller::LocalSubmission;
+    use aelia::runtime::perception::PerceptionGateway;
     use aelia_domain::{AttemptRef, EngineFailure};
     use std::time::{Duration, Instant};
 
@@ -653,8 +800,8 @@ fn coordinator_distinguishes_settled_reply_empty_completion_failure_and_uncertai
 
 #[test]
 fn coordinator_timeout_does_not_count_a_late_completion_or_its_tokens() {
-    use aelia::controller::LocalSubmission;
-    use aelia::perception_gateway::PerceptionGateway;
+    use aelia::runtime::controller::LocalSubmission;
+    use aelia::runtime::perception::PerceptionGateway;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};

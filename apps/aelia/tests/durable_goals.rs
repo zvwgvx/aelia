@@ -1,6 +1,6 @@
 mod support;
 
-use aelia_core::goals::{GoalCommand, GoalError, GoalState};
+use aelia_core::executive::goals::{GoalCommand, GoalError, GoalState};
 use aelia_domain::{CanonicalCommand, EntityId};
 use aelia_infra::storage::{GoalCommitError, SqliteStore};
 

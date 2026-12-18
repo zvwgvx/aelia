@@ -1,8 +1,8 @@
-use crate::serve_control::{bind_private, connect_private};
-use aelia::controller::{
+use super::control::{bind_private, connect_private};
+use crate::runtime::controller::{
     ControllerError, IngestOutcome, LocalSubmission, LocalTurnStatus, elapsed_us,
 };
-use aelia::perception_gateway::{GatewayControl, MAX_LOCAL_TERMINALS, TerminalSession};
+use crate::runtime::perception::{GatewayControl, MAX_LOCAL_TERMINALS, TerminalSession};
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{IngressError, LocalTerminal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,7 +39,7 @@ pub struct Input {
     pub addressed: Option<String>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topology: Option<aelia::cognitive_decision::LocalTopology>,
+    pub topology: Option<crate::runtime::cognition::decision::LocalTopology>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -157,7 +157,7 @@ fn ingress_error(error: IngressError) -> io::Error {
 }
 
 pub struct Endpoint {
-    _socket: crate::serve_control::PrivateSocket,
+    _socket: super::control::PrivateSocket,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }

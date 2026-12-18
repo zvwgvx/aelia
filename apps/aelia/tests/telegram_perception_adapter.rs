@@ -1,10 +1,12 @@
-use aelia_infra::platform::telegram;
-
-use serde_json::json;
-use telegram::{
-    Actor, ChatKind, Disposition, MessageContent, MessageOperation, NormalizeError, PendingAction,
-    PollCheckpoint, PollError, PollingState, ReplayEvidence, Reply, normalize_update,
+use aelia_infra::platform::telegram::{
+    bot::polling::{
+        Disposition, PendingAction, PollCheckpoint, PollError, PollingState, ReplayEvidence,
+    },
+    normalization::{
+        Actor, ChatKind, MessageContent, MessageOperation, NormalizeError, Reply, normalize_update,
+    },
 };
+use serde_json::json;
 
 #[test]
 fn private_message_preserves_account_source_actor_and_empty_text() {

@@ -17,8 +17,8 @@
 mod support;
 
 use aelia_core::cognition::{CognitiveDynamics, ObservationInput};
+use aelia_core::executive::scheduler::{CognitiveScheduler, Opportunity, Scheduler, Trigger};
 use aelia_core::executive::{CognitiveView, Executive, Observation};
-use aelia_core::scheduler::{CognitiveScheduler, Opportunity, Scheduler, Trigger};
 use aelia_domain::{
     ActorId, AffectState, Audience, CognitionConfig, CognitiveState, DecisionOutcome, EntityId,
     Interest, SocialContext,

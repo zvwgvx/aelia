@@ -60,7 +60,7 @@ fn conflicting_same_source_revision_is_rejected_regardless_of_input_order() {
 
 #[test]
 fn route_token_budget_counts_the_rendered_scoped_context_and_refuses_stale_identity() {
-    use aelia_core::prompt_registry::{TokenBudget, Tokenizer};
+    use aelia_core::context::prompts::{TokenBudget, Tokenizer};
     use aelia_domain::{ProviderError, RouteId};
     struct CharacterCounter;
     impl Tokenizer for CharacterCounter {

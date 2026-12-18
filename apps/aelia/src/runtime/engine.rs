@@ -2,10 +2,10 @@ use aelia_domain::{
     AttemptRef, CapabilitySink, EngineCancelStatus, EngineCapabilities, EngineHealth, EnginePort,
     EngineRequest, EngineResult, ProviderError,
 };
-use aelia_infra::provider::llm_gateway::GatewayEndpoint;
-use aelia_infra::provider::session_client::{
+use aelia_infra::engine::dsharness::session::{
     DshSessionClient, DshSessionConfig, LIVE_MODEL, LIVE_PROVIDER, LIVE_TURN_TIMEOUT_MS,
 };
+use aelia_infra::inference::gateway::GatewayEndpoint;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;

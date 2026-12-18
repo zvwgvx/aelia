@@ -2,7 +2,7 @@ mod support;
 
 #[path = "support/engine.rs"]
 mod engine;
-use aelia::controller::{Controller, ControllerConfig, TickOutcome};
+use aelia::runtime::controller::{Controller, ControllerConfig, TickOutcome};
 use aelia_domain::{DecisionOutcome, EntityId};
 use aelia_infra::storage::SqliteStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,7 +60,7 @@ fn controller_uses_configured_scheduler_policy_for_adoption() {
     let dir = support::private_temp();
     let entity = EntityId::new("aelia");
     let store = SqliteStore::open(dir.path(), &entity).unwrap();
-    let mut cognition = aelia::controller::default_cognition_config();
+    let mut cognition = aelia::runtime::controller::default_cognition_config();
     cognition.scheduler_quota = 12;
     cognition.scheduler_max_depth = 10;
     cognition.scheduler_cooldown_ms = 5;
@@ -126,7 +126,7 @@ fn addressed_dialogue_calls_engine_without_an_interest_match() {
 
 #[test]
 fn semantic_dialogue_settles_only_typed_fenced_proposals() {
-    use aelia::controller::LocalTurnStatus;
+    use aelia::runtime::controller::LocalTurnStatus;
     use aelia_domain::{DecisionReason, EngineRequest, TaskState};
 
     for (draft, status, decision, reason, reply, state) in [
@@ -321,7 +321,11 @@ fn timer_tick_forms_one_bounded_intention_and_restart_preserves_cooldown() {
     assert_eq!(controller.tick(10), TickOutcome::Idle);
     let mut store = controller.into_store();
     store
-        .goal_command("pending", 0, aelia_core::goals::GoalCommand::Propose)
+        .goal_command(
+            "pending",
+            0,
+            aelia_core::executive::goals::GoalCommand::Propose,
+        )
         .unwrap();
     let mut controller = Controller::boot(
         ControllerConfig::new(EntityId::new("aelia"), 1_000),

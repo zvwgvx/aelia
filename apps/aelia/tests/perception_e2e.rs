@@ -3,13 +3,14 @@
 mod fixture;
 mod support;
 
-use aelia::perception_gateway::{DiscordIngress, TelegramProgress, TelegramUpdates};
+use aelia::runtime::perception::{DiscordIngress, TelegramProgress, TelegramUpdates};
 use aelia_domain::{
     ActorId, Audience, DecisionOutcome, DecisionReason, IngressReceipt, Platform,
     PlatformDeliveryState, PlatformReceipt,
 };
 use aelia_infra::platform::{
-    discord::DiscordChannel, discord_protocol::ProtocolAction, ingress::DiscordAdmission,
+    discord::bot::protocol::ProtocolAction, discord::normalization::DiscordChannel,
+    ingress::DiscordAdmission,
 };
 use aelia_infra::storage::{DispatchClaim, PlatformSender, SqliteStore};
 use serde_json::json;
@@ -468,12 +469,12 @@ struct PollFixture {
 impl TelegramUpdates for PollFixture {
     fn authenticated_actor(
         &mut self,
-    ) -> Result<Option<i64>, aelia_infra::platform::telegram_transport::TransportError> {
+    ) -> Result<Option<i64>, aelia_infra::platform::telegram::bot::transport::TransportError> {
         Ok(self.actor)
     }
     fn verify_polling(
         &mut self,
-    ) -> Result<(), aelia_infra::platform::telegram_transport::TransportError> {
+    ) -> Result<(), aelia_infra::platform::telegram::bot::transport::TransportError> {
         Ok(())
     }
 
@@ -481,14 +482,16 @@ impl TelegramUpdates for PollFixture {
         &mut self,
         offset: Option<i64>,
         _: u8,
-    ) -> Result<Vec<serde_json::Value>, aelia_infra::platform::telegram_transport::TransportError>
-    {
-        self.requests
-            .send(offset)
-            .map_err(|_| aelia_infra::platform::telegram_transport::TransportError::Network)?;
+    ) -> Result<
+        Vec<serde_json::Value>,
+        aelia_infra::platform::telegram::bot::transport::TransportError,
+    > {
+        self.requests.send(offset).map_err(|_| {
+            aelia_infra::platform::telegram::bot::transport::TransportError::Network
+        })?;
         self.response
             .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| aelia_infra::platform::telegram_transport::TransportError::Network)
+            .map_err(|_| aelia_infra::platform::telegram::bot::transport::TransportError::Network)
     }
 }
 
@@ -675,7 +678,10 @@ fn failed_terminal_in_a_batched_prefix_rolls_back_previous_decisions_and_offset(
     assert_eq!(thread.join().unwrap().completed, 1);
 }
 
-fn settle(gateway: &mut aelia::perception_gateway::PerceptionGateway<fixture::NoEngine>, now: u64) {
+fn settle(
+    gateway: &mut aelia::runtime::perception::PerceptionGateway<fixture::NoEngine>,
+    now: u64,
+) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while gateway.has_inflight_replies() && Instant::now() < deadline {
         gateway.collect_receipts(now);

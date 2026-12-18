@@ -1,4 +1,4 @@
-use aelia_core::goals::{GoalCommand, GoalError, GoalState, reduce};
+use aelia_core::executive::goals::{GoalCommand, GoalError, GoalState, reduce};
 
 #[test]
 fn a_goal_can_be_suspended_and_resumed_without_changing_intent() {

@@ -9,8 +9,8 @@ use aelia_domain::{
     ReplyTarget, TaskCommand, TaskState,
 };
 use aelia_infra::platform::{
-    discord::{DiscordMode, DiscordNormalizer},
-    discord_wire::parse_message_dispatch,
+    discord::bot::wire::parse_message_dispatch,
+    discord::normalization::{DiscordMode, DiscordNormalizer},
     ingress::discord_ingress,
 };
 use aelia_infra::storage::{
@@ -27,7 +27,7 @@ fn turn(
     ParticipationRecord,
     aelia_domain::PerceptionConfig,
 ) {
-    use aelia_infra::platform::discord::DiscordChannel;
+    use aelia_infra::platform::discord::normalization::DiscordChannel;
     let config = fixture::config();
     let mut gateway = fixture::gateway(dir.path(), config.clone());
     let input = fixture::register(&mut gateway, Platform::DiscordBot);
@@ -113,7 +113,7 @@ fn observe_permission_and_cross_account_or_audience_cannot_prepare_delivery() {
 #[test]
 fn group_threads_keep_recipient_audience_and_reply_revision_separate_across_restart() {
     use aelia_domain::{ActorId, AllowedScope, ConversationKind, ReplyReference};
-    use aelia_infra::platform::discord::DiscordChannel;
+    use aelia_infra::platform::discord::normalization::DiscordChannel;
 
     let dir = support::private_temp();
     let mut config = fixture::config();
@@ -245,14 +245,14 @@ fn group_threads_keep_recipient_audience_and_reply_revision_separate_across_rest
     );
     let pending = action(&mut store, &target).unwrap();
     assert_eq!(pending.target, target);
-    let controller = aelia::controller::Controller::boot(
-        aelia::controller::ControllerConfig::new(store.entity().clone(), 1_000)
+    let controller = aelia::runtime::controller::Controller::boot(
+        aelia::runtime::controller::ControllerConfig::new(store.entity().clone(), 1_000)
             .with_perception(config.clone()),
         store,
         fixture::NoEngine,
     )
     .unwrap();
-    let mut gateway = aelia::perception_gateway::PerceptionGateway::new(controller);
+    let mut gateway = aelia::runtime::perception::PerceptionGateway::new(controller);
     let input = fixture::register(&mut gateway, Platform::DiscordBot);
     for duplicate in [addressed, overheard] {
         input.queue(duplicate).unwrap();
@@ -339,7 +339,7 @@ fn standing_reply_limit_binds_the_revision_and_expiry_until_dispatch() {
         parse_message_dispatch(
             "MESSAGE_CREATE",
             &wire,
-            aelia_infra::platform::discord::DiscordChannel::DirectMessage {
+            aelia_infra::platform::discord::normalization::DiscordChannel::DirectMessage {
                 channel_id: "42".into(),
             },
             100,
@@ -359,8 +359,9 @@ fn standing_reply_limit_binds_the_revision_and_expiry_until_dispatch() {
     let mut store = gateway.into_controller().into_store();
     store.limit_reply_grant(&grant, None, 90).unwrap();
     let entity = store.entity().clone();
-    let mut controller = aelia::controller::Controller::boot(
-        aelia::controller::ControllerConfig::new(entity, 1000).with_perception(config.clone()),
+    let mut controller = aelia::runtime::controller::Controller::boot(
+        aelia::runtime::controller::ControllerConfig::new(entity, 1000)
+            .with_perception(config.clone()),
         store,
         fixture::NoEngine,
     )
@@ -519,8 +520,8 @@ fn restart_cancels_prepared_delivery_instead_of_regenerating_draft() {
 
 #[test]
 fn edit_invalidates_deferred_volatile_input_before_revisit() {
-    use aelia::controller::{Controller, ControllerConfig, TickOutcome};
-    use aelia_infra::platform::discord::DiscordChannel;
+    use aelia::runtime::controller::{Controller, ControllerConfig, TickOutcome};
+    use aelia_infra::platform::discord::normalization::DiscordChannel;
     let dir = support::private_temp();
     let policy = fixture::config();
     let entity = aelia_domain::EntityId::new("aelia");
@@ -582,8 +583,8 @@ fn edit_invalidates_deferred_volatile_input_before_revisit() {
 #[test]
 fn discord_and_telegram_http_senders_emit_only_the_claimed_reply_target() {
     use aelia_infra::platform::{
-        discord_rest::DiscordBotReplySender,
-        telegram_transport::{TelegramReplySender, TelegramTransport},
+        discord::bot::rest::DiscordBotReplySender,
+        telegram::bot::transport::{TelegramReplySender, TelegramTransport},
     };
     use aelia_infra::storage::PlatformSender;
     let discord_dir = support::private_temp();
