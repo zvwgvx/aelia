@@ -13,6 +13,9 @@
 //! `grant_refs` (copied from the view — admission is where grants are
 //! consulted; the scheduler never sees them).
 
+pub mod goals;
+pub mod scheduler;
+
 use aelia_domain::{
     CognitionConfig, CognitiveState, DecisionFactor, DecisionOutcome, DecisionReason, EntityId,
     ParticipationDecision, SocialContext,
@@ -112,7 +115,7 @@ impl Executive {
         &self,
         social: &SocialContext,
         entity: &EntityId,
-        assessment: Option<&crate::cognitive_decision::Assessment>,
+        assessment: Option<&crate::cognition::decision::Assessment>,
     ) -> SocialContext {
         let mut effective = social.clone();
         if effective.addressed_entity.is_none()
@@ -131,7 +134,7 @@ impl Executive {
         &self,
         decision: &mut ParticipationDecision,
         social: &aelia_domain::SocialContext,
-        assessment: &crate::cognitive_decision::Assessment,
+        assessment: &crate::cognition::decision::Assessment,
         busy: bool,
         now: u64,
     ) {
@@ -310,7 +313,7 @@ mod tests {
         let (config, state) = fixture();
         let entity = EntityId::new("aelia");
         let speaker = ActorId::new("participant");
-        let mut assessment = crate::cognitive_decision::Assessment {
+        let mut assessment = crate::cognition::decision::Assessment {
             participation: DecisionOutcome::Respond,
             explicit_silence: false,
             addressing: "group".into(),
@@ -322,7 +325,7 @@ mod tests {
             topic: None,
             evidence: vec!["cds-request:synthetic".into()],
         };
-        let run = |target, quiet, busy, assessment: &crate::cognitive_decision::Assessment| {
+        let run = |target, quiet, busy, assessment: &crate::cognition::decision::Assessment| {
             let social = SocialContext {
                 speaker: Some(speaker.clone()),
                 addressed_entity: target,

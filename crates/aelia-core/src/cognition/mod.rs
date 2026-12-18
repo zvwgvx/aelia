@@ -25,6 +25,8 @@
 //! Everything is pure and deterministic: no LLM call, no clock reads
 //! (callers pass `now`, ms epoch), no randomness.
 
+pub mod decision;
+
 pub use aelia_domain::TopicPriority;
 use aelia_domain::{
     AffectActivation, AffectSignal, AffectState, AffectValence, AttentionState, CognitionConfig,

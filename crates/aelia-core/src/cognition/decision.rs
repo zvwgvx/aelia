@@ -4,7 +4,7 @@ use aelia_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const POLICY_REVISION: u32 = 3;
+pub const POLICY_REVISION: u32 = 4;
 
 pub struct Assessment {
     pub participation: DecisionOutcome,
@@ -76,6 +76,11 @@ pub fn questions(topics: &[String]) -> BTreeMap<String, DecisionQuestion> {
                 "Decline a genuine invitation the entity should not take on; do not use for absent invitation or unfamiliar topics.",
             ),
         ]),
+    );
+    add(
+        "explicit_silence",
+        "Does the current speaker explicitly ask the entity not to reply to this turn? Judge the current observation in its language. A request not to answer is different from simply expecting no answer, quoting someone else's request, or asking not to answer later or on another topic. Assess independently of the participation and addressing questions.",
+        Boolean,
     );
     add(
         "addressing",
@@ -178,52 +183,6 @@ fn affect_signal(
         .filter(|signal| signal.strength_percent > 0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emotional_impact_is_independent_of_memory_significance() {
-        let policy = DecisionPolicy::default();
-        let calm = affect_signal(
-            1.941,
-            AffectValence::Positive,
-            AffectActivation::Calming,
-            policy,
-        )
-        .unwrap();
-        assert_eq!(calm.strength_percent, 65);
-        assert_eq!(calm.activation, AffectActivation::Calming);
-        assert!(
-            affect_signal(
-                0.006,
-                AffectValence::Positive,
-                AffectActivation::Neutral,
-                policy
-            )
-            .is_none()
-        );
-        assert!(
-            affect_signal(
-                3.0,
-                AffectValence::Neutral,
-                AffectActivation::Neutral,
-                policy
-            )
-            .is_none()
-        );
-        assert!(
-            affect_signal(
-                f64::NAN,
-                AffectValence::Negative,
-                AffectActivation::Activating,
-                policy
-            )
-            .is_none()
-        );
-    }
-}
-
 impl Assessment {
     pub fn from_response(
         response: DecisionResponse,
@@ -234,18 +193,21 @@ impl Assessment {
             DecisionAnswer::Choice { winner, .. } => Some(winner.as_str()),
             _ => None,
         };
-        let boolean = |id| match response.answers.get(id)? {
-            DecisionAnswer::Boolean { probability_true } => {
-                Some(*probability_true * 100.0 > policy.boolean_acceptance_percent as f64)
-            }
+        let probability_true = |id| match response.answers.get(id)? {
+            DecisionAnswer::Boolean { probability_true } => Some(*probability_true),
             _ => None,
         };
+        let accepts =
+            |probability: f64| probability * 100.0 > policy.boolean_acceptance_percent as f64;
+        let boolean = |id| Some(accepts(probability_true(id)?));
         let score = |id| match response.answers.get(id)? {
             DecisionAnswer::Score { expected, .. } => Some(*expected),
             _ => None,
         };
         let social = winner("social")?;
-        let explicit_silence = social == "silence";
+        let silence_probability = probability_true("explicit_silence")?;
+        let explicit_silence =
+            social == "silence" || (social == "observe" && accepts(silence_probability));
         let participation = match social {
             "respond" => DecisionOutcome::Respond,
             "observe" | "silence" => DecisionOutcome::Observe,
@@ -304,6 +266,7 @@ impl Assessment {
             );
         }
         evidence.extend([
+            format!("cds-explicit-silence:{silence_probability:.6}"),
             format!("cds-addressing:{addressing}"),
             format!("cds-relevance:{relevance:.3}"),
             format!("cds-significance:{significance:.3}"),
@@ -325,5 +288,124 @@ impl Assessment {
             topic,
             evidence,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_silence_refines_observation_without_overriding_participation() {
+        let response = |social: &str, silence: Option<f64>| {
+            let mut answers: BTreeMap<_, _> = questions(&[])
+                .into_iter()
+                .map(|(id, question)| {
+                    let answer = match question.criteria {
+                        DecisionCriteria::Boolean => DecisionAnswer::Boolean {
+                            probability_true: silence
+                                .filter(|_| id == "explicit_silence")
+                                .unwrap_or(0.0),
+                        },
+                        DecisionCriteria::Choice(options) => {
+                            let winner = match id.as_str() {
+                                "social" => social,
+                                "addressing" => "none",
+                                _ => "neutral",
+                            };
+                            DecisionAnswer::Choice {
+                                winner: winner.into(),
+                                probabilities: options
+                                    .into_keys()
+                                    .map(|key| {
+                                        let probability = if key == winner { 1.0 } else { 0.0 };
+                                        (key, probability)
+                                    })
+                                    .collect(),
+                                confidence: None,
+                            }
+                        }
+                        DecisionCriteria::Score(legend) => DecisionAnswer::Score {
+                            expected: 0.0,
+                            probabilities: vec![1.0, 0.0, 0.0, 0.0],
+                            legend,
+                            confidence: None,
+                        },
+                    };
+                    (id, answer)
+                })
+                .collect();
+            if silence.is_none() {
+                answers.remove("explicit_silence");
+            }
+            DecisionResponse {
+                request_id: "synthetic".into(),
+                requested_model: "synthetic".into(),
+                reported_model: "synthetic".into(),
+                reported_provider: None,
+                answers,
+                usage: None,
+                reported_cost: None,
+            }
+        };
+        let assess = |social, silence| {
+            Assessment::from_response(response(social, silence), &[], DecisionPolicy::default())
+        };
+        let observed = assess("observe", Some(0.91)).unwrap();
+        assert_eq!(observed.participation, DecisionOutcome::Observe);
+        assert!(observed.explicit_silence);
+        assert!(
+            observed
+                .evidence
+                .iter()
+                .any(|factor| factor == "cds-explicit-silence:0.910000")
+        );
+        assert!(!assess("observe", Some(0.05)).unwrap().explicit_silence);
+        assert!(assess("silence", Some(0.05)).unwrap().explicit_silence);
+        let reply = assess("respond", Some(0.91)).unwrap();
+        assert_eq!(reply.participation, DecisionOutcome::Respond);
+        assert!(!reply.explicit_silence);
+        assert!(assess("observe", None).is_none());
+    }
+
+    #[test]
+    fn emotional_impact_is_independent_of_memory_significance() {
+        let policy = DecisionPolicy::default();
+        let calm = affect_signal(
+            1.941,
+            AffectValence::Positive,
+            AffectActivation::Calming,
+            policy,
+        )
+        .unwrap();
+        assert_eq!(calm.strength_percent, 65);
+        assert_eq!(calm.activation, AffectActivation::Calming);
+        assert!(
+            affect_signal(
+                0.006,
+                AffectValence::Positive,
+                AffectActivation::Neutral,
+                policy
+            )
+            .is_none()
+        );
+        assert!(
+            affect_signal(
+                3.0,
+                AffectValence::Neutral,
+                AffectActivation::Neutral,
+                policy
+            )
+            .is_none()
+        );
+        assert!(
+            affect_signal(
+                f64::NAN,
+                AffectValence::Negative,
+                AffectActivation::Activating,
+                policy
+            )
+            .is_none()
+        );
     }
 }

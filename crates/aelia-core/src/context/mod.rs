@@ -1,3 +1,5 @@
+pub mod prompts;
+
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,8 +105,8 @@ impl<'a> ContextManifest<'a> {
         input: &str,
         bytes: usize,
         route: aelia_domain::RouteId,
-        tokenizer: &dyn crate::prompt_registry::Tokenizer,
-        budget: crate::prompt_registry::TokenBudget,
+        tokenizer: &dyn crate::context::prompts::Tokenizer,
+        budget: crate::context::prompts::TokenBudget,
     ) -> Result<(String, u64), ContextError> {
         let rendered = self.render(expected_identity, input, bytes)?;
         let tokens = tokenizer

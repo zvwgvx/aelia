@@ -166,7 +166,7 @@ impl CognitiveScheduler {
     }
 
     fn formation_state(&self, scheduler_state: SchedulerState, now: u64) -> Option<SchedulerState> {
-        crate::state_kernel::next_formation(scheduler_state, now, self.dynamics.config())
+        crate::state::kernel::next_formation(scheduler_state, now, self.dynamics.config())
     }
 
     pub fn review_pending_goals(

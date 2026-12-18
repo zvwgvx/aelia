@@ -1,4 +1,4 @@
-use crate::prompt_registry::TokenBudget;
+use crate::context::prompts::TokenBudget;
 use aelia_domain::{AppConfig, Locality, Modality, ProviderError, RouteConfig, RouteId};
 
 pub struct InferenceRouter<'a> {
