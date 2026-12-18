@@ -1,4 +1,4 @@
-use super::discord::{DiscordChannel, DiscordEvent, DiscordMessage, Field};
+use super::super::normalization::{DiscordChannel, DiscordEvent, DiscordMessage, Field};
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]

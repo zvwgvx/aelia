@@ -246,7 +246,7 @@ impl DiscordNormalizer {
         })
     }
 
-    pub(super) fn admission_scope(
+    pub(in crate::platform) fn admission_scope(
         &self,
         channel: &DiscordChannel,
     ) -> Result<aelia_domain::ConversationScope, NormalizeError> {

@@ -1,6 +1,6 @@
 use crate::{
-    provider::{HttpTransport, ProviderTransport},
     storage::{DispatchClaim, PlatformSender},
+    transport::{HttpTransport, ProviderTransport},
 };
 use aelia_domain::{Platform, PlatformReceipt, ProviderError, valid_perception_id};
 use serde_json::json;
@@ -49,7 +49,10 @@ impl DiscordBotReplySender {
             .ok_or(ProviderError::InvalidRequest)
     }
 
-    pub fn channel(&self, id: &str) -> Result<super::discord::DiscordChannel, ProviderError> {
+    pub fn channel(
+        &self,
+        id: &str,
+    ) -> Result<super::super::normalization::DiscordChannel, ProviderError> {
         if !snowflake(id) {
             return Err(ProviderError::InvalidRequest);
         }
@@ -60,7 +63,7 @@ impl DiscordBotReplySender {
         if result.get("id").and_then(serde_json::Value::as_str) != Some(id) {
             return Err(ProviderError::ScopeDenied);
         }
-        super::discord_wire::parse_channel(&result).map_err(|_| ProviderError::InvalidRequest)
+        super::wire::parse_channel(&result).map_err(|_| ProviderError::InvalidRequest)
     }
 
     fn with_endpoint(account: &str, token: &str, endpoint: &str) -> Result<Self, ProviderError> {

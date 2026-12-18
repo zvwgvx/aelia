@@ -37,7 +37,7 @@ impl TelegramTransport {
         if !config.enabled {
             return Err(TransportError::Disabled);
         }
-        let token = crate::provider::transport::resolve_secret(&config.secret_ref)
+        let token = crate::transport::resolve_secret(&config.secret_ref)
             .ok_or(TransportError::InvalidCredential)?;
         Self::new(&token)
     }

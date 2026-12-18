@@ -1,4 +1,4 @@
-use super::discord_gateway::{GatewayAction, GatewayError, GatewayState};
+use super::gateway::{GatewayAction, GatewayError, GatewayState};
 use serde_json::Value;
 
 #[derive(PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl DiscordProtocol {
             .and_then(Value::as_u64)
             .ok_or(ProtocolError::InvalidFrame)?;
         let data = frame.get("d").ok_or(ProtocolError::InvalidFrame)?;
-        if super::queue::value_weight(data, 0).is_none_or(|size| size > 2 * 1024 * 1024) {
+        if crate::platform::queue::value_weight(data, 0).is_none_or(|size| size > 2 * 1024 * 1024) {
             return Err(ProtocolError::InvalidFrame);
         }
         match op {

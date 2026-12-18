@@ -1,7 +1,7 @@
-use super::telegram::{
+use super::polling::{
     Disposition, PendingAction, PollCheckpoint, PollError, PollingState, ReplayEvidence,
 };
-use super::telegram_transport::{TelegramTransport, TransportError};
+use super::transport::{TelegramTransport, TransportError};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,7 +73,7 @@ pub enum AdmissionOutcome {
 pub struct PendingAdmission {
     update: Value,
     queued: bool,
-    correlation: Option<super::ingress::AdmissionCorrelation>,
+    correlation: Option<crate::platform::ingress::AdmissionCorrelation>,
     own_actor_id: Option<i64>,
 }
 
@@ -95,13 +95,13 @@ impl PendingAdmission {
         policy: &aelia_core::perception::PerceptionPolicy<'_>,
         account: &str,
         observed_at: u64,
-        sender: &super::queue::AdmissionSender<super::ingress::AdmittedMessage>,
-    ) -> Result<AdmissionOutcome, super::ingress::IngressError> {
+        sender: &crate::platform::queue::AdmissionSender<crate::platform::ingress::AdmittedMessage>,
+    ) -> Result<AdmissionOutcome, crate::platform::ingress::IngressError> {
         if self.queued {
             return Ok(AdmissionOutcome::AwaitingCompletion);
         }
         let Some(mut message) =
-            super::ingress::telegram_ingress(policy, account, &self.update, observed_at)?
+            crate::platform::ingress::telegram_ingress(policy, account, &self.update, observed_at)?
         else {
             return Ok(AdmissionOutcome::Ignored);
         };
@@ -122,8 +122,10 @@ impl PendingAdmission {
                 self.queued = true;
                 AdmissionOutcome::Queued
             }
-            Err(super::queue::EnqueueError::Full(_)) => AdmissionOutcome::Retry,
-            Err(super::queue::EnqueueError::Disconnected(_)) => AdmissionOutcome::Disconnected,
+            Err(crate::platform::queue::EnqueueError::Full(_)) => AdmissionOutcome::Retry,
+            Err(crate::platform::queue::EnqueueError::Disconnected(_)) => {
+                AdmissionOutcome::Disconnected
+            }
         })
     }
 }
@@ -233,7 +235,7 @@ impl TelegramDriver {
         &mut self,
         policy: &aelia_core::perception::PerceptionPolicy<'_>,
         observed_at: u64,
-        sender: &super::queue::AdmissionSender<super::ingress::AdmittedMessage>,
+        sender: &crate::platform::queue::AdmissionSender<crate::platform::ingress::AdmittedMessage>,
     ) -> Result<AdmissionOutcome, DriverAdmissionError> {
         let PendingAction::Process(id) = self.action else {
             return Err(DriverAdmissionError::Runtime(
@@ -254,10 +256,12 @@ impl TelegramDriver {
                     value.checked_add(1)
                 })
                 .map_err(|_| DriverAdmissionError::Runtime(RuntimeError::InvalidDriverState))?;
-            admission.correlation = Some(super::ingress::AdmissionCorrelation::TelegramAttempt {
-                update_id: id,
-                attempt,
-            });
+            admission.correlation = Some(
+                crate::platform::ingress::AdmissionCorrelation::TelegramAttempt {
+                    update_id: id,
+                    attempt,
+                },
+            );
             self.admission = Some(admission);
         }
         let outcome = self
@@ -323,13 +327,14 @@ impl TelegramDriver {
 
     pub fn commit_attempt(
         &mut self,
-        correlation: &super::ingress::AdmissionCorrelation,
+        correlation: &crate::platform::ingress::AdmissionCorrelation,
         persist: impl FnOnce(
             &PollCheckpoint,
         )
             -> Result<aelia_domain::IngressReceipt, aelia_domain::IngressError>,
     ) -> Result<aelia_domain::IngressReceipt, aelia_domain::IngressError> {
-        let super::ingress::AdmissionCorrelation::TelegramAttempt { update_id, .. } = correlation
+        let crate::platform::ingress::AdmissionCorrelation::TelegramAttempt { update_id, .. } =
+            correlation
         else {
             return Err(aelia_domain::IngressError::Invalid);
         };
@@ -376,7 +381,7 @@ impl TelegramDriver {
 
     pub fn retry_completion(
         &mut self,
-        correlation: &super::ingress::AdmissionCorrelation,
+        correlation: &crate::platform::ingress::AdmissionCorrelation,
     ) -> Result<PendingAction, RuntimeError> {
         if !self.admission.as_ref().is_some_and(|admission| {
             admission.queued && admission.correlation.as_ref() == Some(correlation)
@@ -390,10 +395,11 @@ impl TelegramDriver {
 
     pub fn complete_attempt(
         &mut self,
-        correlation: &super::ingress::AdmissionCorrelation,
+        correlation: &crate::platform::ingress::AdmissionCorrelation,
         persist: impl FnOnce(i64, &PollCheckpoint) -> Result<(), ()>,
     ) -> Result<PendingAction, RuntimeError> {
-        let super::ingress::AdmissionCorrelation::TelegramAttempt { update_id, .. } = correlation
+        let crate::platform::ingress::AdmissionCorrelation::TelegramAttempt { update_id, .. } =
+            correlation
         else {
             return Err(RuntimeError::InvalidDriverState);
         };
@@ -440,7 +446,7 @@ impl TelegramDriver {
 #[derive(Debug)]
 pub enum DriverAdmissionError {
     Runtime(RuntimeError),
-    Ingress(super::ingress::IngressError),
+    Ingress(crate::platform::ingress::IngressError),
 }
 
 #[derive(Clone)]
@@ -529,7 +535,7 @@ impl PollRuntime {
             return Err(PollError::BatchTooLarge.into());
         }
         let bytes = updates.iter().try_fold(0usize, |total, update| {
-            super::queue::value_weight(update, 0)
+            crate::platform::queue::value_weight(update, 0)
                 .map(|weight| total.saturating_add(weight))
                 .filter(|size| *size <= 2 * 1024 * 1024)
         });

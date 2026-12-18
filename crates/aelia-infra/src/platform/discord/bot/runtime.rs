@@ -1,5 +1,5 @@
-use super::discord_protocol::{DiscordProtocol, ProtocolAction, ProtocolError};
-use super::discord_transport::{DiscordTransport, DiscordTransportError};
+use super::protocol::{DiscordProtocol, ProtocolAction, ProtocolError};
+use super::transport::{DiscordTransport, DiscordTransportError};
 use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,15 +29,15 @@ impl PendingDiscordDispatch {
     pub fn admit(
         &mut self,
         policy: &aelia_core::perception::PerceptionPolicy<'_>,
-        normalizer: &super::discord::DiscordNormalizer,
-        channel: super::discord::DiscordChannel,
+        normalizer: &super::super::normalization::DiscordNormalizer,
+        channel: super::super::normalization::DiscordChannel,
         observed_at: u64,
-        sender: &super::queue::AdmissionSender<super::ingress::AdmittedMessage>,
-    ) -> Result<DispatchAdmission, super::ingress::IngressError> {
+        sender: &crate::platform::queue::AdmissionSender<crate::platform::ingress::AdmittedMessage>,
+    ) -> Result<DispatchAdmission, crate::platform::ingress::IngressError> {
         if self.queued {
             return Ok(DispatchAdmission::AwaitingCompletion);
         }
-        let result = super::ingress::enqueue_discord_dispatch(
+        let result = crate::platform::ingress::enqueue_discord_dispatch(
             policy,
             normalizer,
             &self.name,
@@ -47,13 +47,15 @@ impl PendingDiscordDispatch {
             sender,
         )?;
         Ok(match result {
-            super::ingress::DiscordAdmission::Ignored => DispatchAdmission::Ignored,
-            super::ingress::DiscordAdmission::Queued => {
+            crate::platform::ingress::DiscordAdmission::Ignored => DispatchAdmission::Ignored,
+            crate::platform::ingress::DiscordAdmission::Queued => {
                 self.queued = true;
                 DispatchAdmission::Queued
             }
-            super::ingress::DiscordAdmission::Retry => DispatchAdmission::Retry,
-            super::ingress::DiscordAdmission::Disconnected => DispatchAdmission::Disconnected,
+            crate::platform::ingress::DiscordAdmission::Retry => DispatchAdmission::Retry,
+            crate::platform::ingress::DiscordAdmission::Disconnected => {
+                DispatchAdmission::Disconnected
+            }
         })
     }
 }
@@ -123,9 +125,7 @@ impl DiscordRuntime {
             .protocol
             .heartbeat_due(now_ms)
             .or_else(|error| match error {
-                ProtocolError::Gateway(super::discord_gateway::GatewayError::NotConnected) => {
-                    Ok(None)
-                }
+                ProtocolError::Gateway(super::gateway::GatewayError::NotConnected) => Ok(None),
                 _ => Err(error),
             })
             .map_err(RuntimeError::Protocol)?

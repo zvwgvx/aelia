@@ -1,6 +1,6 @@
-use super::discord;
+use super::discord::normalization as discord;
 use super::queue::{AdmissionSender, EnqueueError};
-use super::telegram::{self, ChatKind, Reply};
+use super::telegram::normalization::{self as telegram, ChatKind, Reply};
 use aelia_core::perception::{IngressDecision, PerceptionPolicy};
 use aelia_domain::{
     ActorId, ConversationKind, ConversationScope, MessageContent, MessageEvent, MessageOperation,
@@ -32,7 +32,7 @@ pub enum IngressError {
     Normalize(telegram::NormalizeError),
     InvalidScope,
     Discord(discord::NormalizeError),
-    DiscordWire(super::discord_wire::WireError),
+    DiscordWire(super::discord::bot::wire::WireError),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub fn enqueue_discord_dispatch(
         return Ok(DiscordAdmission::Ignored);
     }
     let Some(message) =
-        super::discord_wire::parse_message_dispatch(name, payload, channel, observed_at)
+        super::discord::bot::wire::parse_message_dispatch(name, payload, channel, observed_at)
             .map_err(IngressError::DiscordWire)?
     else {
         return Ok(DiscordAdmission::Ignored);
