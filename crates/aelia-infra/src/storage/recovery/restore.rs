@@ -1,19 +1,19 @@
-use super::{
+use crate::storage::{
     CheckpointKind, CheckpointManifest, RestoreError, SqliteStore,
-    beliefs::{canonical_evidence_source, projections_consistent},
-    checkpoints::{
+    memory::beliefs::{canonical_evidence_source, projections_consistent},
+    memory::retention::{apply_suppression, redact_dependent_beliefs},
+    perception::participation::append_event,
+    recovery::checkpoints::{
         check_history, copy_to_staging, hash_file, inspect_manifest, open_database,
         upgrade_archive, verified_checkpoint,
     },
-    participation::append_event,
-    retention::{apply_suppression, redact_dependent_beliefs},
 };
 use aelia_domain::{CommitError, EntityId};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, types::ValueRef};
 use std::path::Path;
 
 const RETAINED_RECOVERY_EVENT: &str = "recovery.retained";
-pub(super) const RETAINED_RECOVERY_KEY: &str = "aelia:internal:retained-restore";
+pub(in crate::storage) const RETAINED_RECOVERY_KEY: &str = "aelia:internal:retained-restore";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedRestoreReport {
@@ -76,8 +76,12 @@ impl SqliteStore {
                     state_revision=excluded.state_revision,identity_revision=excluded.identity_revision",
                 params![RETAINED_RECOVERY_KEY, sequence])
                 .map_err(integrity)?;
-            tx.pragma_update(None, "application_id", super::sqlite::APPLICATION_ID)
-                .map_err(integrity)?;
+            tx.pragma_update(
+                None,
+                "application_id",
+                crate::storage::sqlite::APPLICATION_ID,
+            )
+            .map_err(integrity)?;
             tx.commit().map_err(integrity)?;
             target.execute_batch("VACUUM").map_err(integrity)?;
         }
@@ -85,7 +89,7 @@ impl SqliteStore {
             &stage,
             hash_file(&stage)?,
             CheckpointKind::RetainedLocal,
-            super::sqlite::APPLICATION_ID,
+            crate::storage::sqlite::APPLICATION_ID,
         )?;
         stage.install()?;
         drop(ledger);
@@ -224,7 +228,9 @@ fn apply_ledger(
             redact_dependent_beliefs(target, source)?;
         } else {
             let base = if apply_suppression(target, source, generation)? {
-                Some(super::beliefs::advance_belief_state(target)?)
+                Some(crate::storage::memory::beliefs::advance_belief_state(
+                    target,
+                )?)
             } else {
                 None
             };
@@ -244,7 +250,7 @@ fn apply_ledger(
     Ok(())
 }
 
-pub(super) fn validate_beliefs(target: &Connection) -> Result<(), RestoreError> {
+pub(in crate::storage) fn validate_beliefs(target: &Connection) -> Result<(), RestoreError> {
     if !projections_consistent(target).map_err(integrity)? {
         return Err(RestoreError::Integrity);
     }

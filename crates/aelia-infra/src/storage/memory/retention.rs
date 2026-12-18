@@ -1,6 +1,6 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    perception::{ensure_unpaused, signed},
+    perception::ingress::{ensure_unpaused, signed},
     pressure::WRITE_HEADROOM_BYTES,
     sqlite::{duplicate_request, legacy_fingerprint},
 };
@@ -15,7 +15,7 @@ pub enum DeletionProgress {
 }
 
 impl SqliteStore {
-    pub(super) fn commit_correction(
+    pub(in crate::storage) fn commit_correction(
         &self,
         command: &CanonicalCommand,
     ) -> Result<CommitOutcome, CommitError> {
@@ -93,7 +93,7 @@ impl SqliteStore {
         Ok(outcome)
     }
 
-    pub(super) fn commit_presentation_experience(
+    pub(in crate::storage) fn commit_presentation_experience(
         &self,
         command: &CanonicalCommand,
     ) -> Result<CommitOutcome, CommitError> {
@@ -107,7 +107,7 @@ impl SqliteStore {
             return Err(CommitError::InvalidInput);
         };
         if rendered_text.trim().is_empty()
-            || rendered_text.len() > super::LocalPresentationDraft::MAX_TEXT_BYTES
+            || rendered_text.len() > crate::storage::LocalPresentationDraft::MAX_TEXT_BYTES
             || purpose.trim() != purpose
             || !(1..=128).contains(&purpose.len())
             || !purpose
@@ -131,7 +131,7 @@ impl SqliteStore {
             return Ok(duplicate);
         }
         ensure_unpaused(&tx)?;
-        let (receipt, attempt) = super::presentation::approve_receipted_text(
+        let (receipt, attempt) = crate::storage::perception::presentation::approve_receipted_text(
             &tx,
             *delivery,
             &self.entity,
@@ -139,8 +139,12 @@ impl SqliteStore {
         )?;
         let write_bytes = WRITE_HEADROOM_BYTES.saturating_add(text.len() as u64);
         self.admit_storage(3, write_bytes)?;
-        let sequence =
-            super::participation::append_event(&tx, &self.entity, "experience.recorded", None)?;
+        let sequence = crate::storage::perception::participation::append_event(
+            &tx,
+            &self.entity,
+            "experience.recorded",
+            None,
+        )?;
         let sequence_sql = signed(sequence)?;
         let receipt_ref = format!("{}:{receipt}", self.entity.as_str());
         tx.execute("UPDATE events SET source='local-presentation-experience',source_kind='approved_renderer_experience',
@@ -166,8 +170,8 @@ impl SqliteStore {
                 [],
                 |row| {
                     Ok((
-                        super::sqlite::nonnegative(row, 0)?,
-                        super::sqlite::nonnegative(row, 1)?,
+                        crate::storage::sqlite::nonnegative(row, 0)?,
+                        crate::storage::sqlite::nonnegative(row, 1)?,
                     ))
                 },
             )
@@ -243,7 +247,7 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn suppress_in_transaction(
+pub(in crate::storage) fn suppress_in_transaction(
     tx: &Connection,
     entity: &aelia_domain::EntityId,
     source: i64,
@@ -263,7 +267,7 @@ pub(super) fn suppress_in_transaction(
     }
     let generation = next_deletion_generation(tx)?;
     let state_base = if apply_suppression(tx, source, generation)? {
-        Some(super::beliefs::advance_belief_state(tx)?)
+        Some(crate::storage::memory::beliefs::advance_belief_state(tx)?)
     } else {
         None
     };
@@ -291,7 +295,7 @@ fn next_deletion_generation(tx: &Connection) -> Result<i64, CommitError> {
     generation.checked_add(1).ok_or(CommitError::Unavailable)
 }
 
-pub(super) fn apply_suppression(
+pub(in crate::storage) fn apply_suppression(
     tx: &Connection,
     source: i64,
     generation: i64,
@@ -315,7 +319,10 @@ pub(super) fn apply_suppression(
     redact_dependent_beliefs(tx, source)
 }
 
-pub(super) fn redact_dependent_beliefs(tx: &Connection, source: i64) -> Result<bool, CommitError> {
+pub(in crate::storage) fn redact_dependent_beliefs(
+    tx: &Connection,
+    source: i64,
+) -> Result<bool, CommitError> {
     tx.execute("UPDATE belief_revisions SET proposition=NULL WHERE proposition IS NOT NULL AND EXISTS(
         SELECT 1 FROM json_each(evidence_json) item
         WHERE json_extract(item.value,'$.source_id')=(SELECT coalesce(portable_source_id,event_id) FROM events WHERE sequence=?1)
@@ -327,7 +334,7 @@ pub(super) fn redact_dependent_beliefs(tx: &Connection, source: i64) -> Result<b
         WHERE b.claim<>'' AND NOT {} AND EXISTS(
             SELECT 1 FROM json_each(b.evidence_json) item
             WHERE json_extract(item.value,'$.source_id')=(SELECT coalesce(portable_source_id,event_id) FROM events WHERE sequence=?1)))",
-        super::beliefs::IMPORT_INVALIDATED), [source], |row| row.get(0)).map_err(db_error)?;
+        crate::storage::memory::beliefs::IMPORT_INVALIDATED), [source], |row| row.get(0)).map_err(db_error)?;
     tx.execute("UPDATE adopted_beliefs SET claim='' WHERE claim<>'' AND EXISTS(
             SELECT 1 FROM json_each(adopted_beliefs.evidence_json) item
             WHERE json_extract(item.value,'$.source_id')=(SELECT coalesce(portable_source_id,event_id) FROM events WHERE sequence=?1)

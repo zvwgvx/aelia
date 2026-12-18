@@ -1,4 +1,4 @@
-use super::SqliteStore;
+use crate::storage::SqliteStore;
 use aelia_domain::{
     CheckpointTransition, CommitError, IngressReceipt, Platform, ReplayStatus, SourceAccount,
     SourceCheckpoint, valid_perception_id,
@@ -100,10 +100,10 @@ impl SqliteStore {
         {
             return Ok(());
         }
-        self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)?;
+        self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         write_checkpoint(&self.conn, transition, receipt, None)?;
         if let Some(tx) = tx {
-            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+            self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
             tx.commit().map_err(db_error)?;
         }
         Ok(())
@@ -152,7 +152,7 @@ fn replay_status(
     })
 }
 
-pub(super) fn write_checkpoint(
+pub(in crate::storage) fn write_checkpoint(
     conn: &Connection,
     transition: &CheckpointTransition,
     receipt: IngressReceipt,
@@ -291,7 +291,7 @@ fn read_checkpoint(
         .transpose()
 }
 
-pub(super) fn ensure_unpaused(conn: &Connection) -> Result<(), CommitError> {
+pub(in crate::storage) fn ensure_unpaused(conn: &Connection) -> Result<(), CommitError> {
     let paused: bool = conn
         .prepare_cached("SELECT paused FROM controller_control WHERE singleton=1")
         .map_err(db_error)?
@@ -304,11 +304,11 @@ pub(super) fn ensure_unpaused(conn: &Connection) -> Result<(), CommitError> {
     }
 }
 
-pub(super) fn signed(value: u64) -> Result<i64, CommitError> {
+pub(in crate::storage) fn signed(value: u64) -> Result<i64, CommitError> {
     i64::try_from(value).map_err(|_| CommitError::InvalidInput)
 }
 
-pub(super) fn db_error(error: rusqlite::Error) -> CommitError {
+pub(in crate::storage) fn db_error(error: rusqlite::Error) -> CommitError {
     match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
             CommitError::Busy

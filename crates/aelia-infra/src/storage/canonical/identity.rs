@@ -1,4 +1,4 @@
-use super::SqliteStore;
+use crate::storage::SqliteStore;
 use aelia_core::identity::{IdentityPolicy, IdentitySnapshot, Proposal, ProposalError, Tone};
 use aelia_domain::{
     EntityId, FieldClass, IdentityProjection, PersonaField, PersonaReview, PersonaRevisionProposal,
@@ -255,8 +255,9 @@ fn write_field(
         [rev],
     )
     .map_err(unavailable)?;
-    let event = super::participation::append_event(tx, current.entity(), kind, None)
-        .map_err(unavailable)?;
+    let event =
+        crate::storage::perception::participation::append_event(tx, current.entity(), kind, None)
+            .map_err(unavailable)?;
     tx.execute(
         "INSERT INTO identity_revisions VALUES(?1,?2,?3,?4)",
         params![
@@ -281,7 +282,7 @@ fn write_field(
     Ok(revision)
 }
 
-pub(super) fn read_projection(
+pub(in crate::storage) fn read_projection(
     conn: &Connection,
     entity: &EntityId,
 ) -> Result<IdentityProjection, IdentityCommitError> {

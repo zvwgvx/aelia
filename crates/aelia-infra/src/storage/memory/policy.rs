@@ -1,7 +1,7 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    outbox::validate_provider_binding,
-    perception::{db_error, ensure_unpaused, signed},
+    memory::outbox::validate_provider_binding,
+    perception::ingress::{db_error, ensure_unpaused, signed},
 };
 use aelia_domain::{CommitError, MemoryBinding, MemoryOperationStatus, valid_perception_id};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -121,14 +121,14 @@ impl SqliteStore {
         }
         self.admit_storage(
             u64::from(existing.is_none()),
-            super::pressure::WRITE_HEADROOM_BYTES,
+            crate::storage::pressure::WRITE_HEADROOM_BYTES,
         )?;
         tx.execute("INSERT INTO memory_model_refreshes VALUES(?1,?2,?3,'submitting',NULL,?4,?4,1)
             ON CONFLICT(bank,model) DO UPDATE SET bank_revision=excluded.bank_revision,state='submitting',operation_ref=NULL,
             last_started_ms=excluded.last_started_ms,updated_at_ms=excluded.updated_at_ms,refresh_count=refresh_count+1",
             params![binding.bank,model,signed(binding.revision)?,signed(now)?],
         ).map_err(db_error)?;
-        self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+        self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         tx.commit().map_err(db_error)?;
         Ok(ModelRefresh {
             bank: binding.bank.clone(),

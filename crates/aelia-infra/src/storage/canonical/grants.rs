@@ -1,7 +1,7 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    participation::append_event,
-    perception::{db_error, signed},
+    perception::ingress::{db_error, signed},
+    perception::participation::append_event,
 };
 use aelia_domain::{CommitError, ConversationScope, ReplyGrant};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -56,7 +56,7 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn read_reply_grant(
+pub(in crate::storage) fn read_reply_grant(
     conn: &Connection,
     scope: &ConversationScope,
 ) -> Result<Option<ReplyGrant>, CommitError> {

@@ -1,9 +1,10 @@
-use super::{
-    ActionGateway, DeliveryError, SqliteStore, participation,
-    perception::{ensure_unpaused, signed},
+use crate::storage::{
+    ActionGateway, DeliveryError, SqliteStore,
+    canonical::tasks,
+    perception::ingress::{ensure_unpaused, signed},
+    perception::participation,
     pressure::WRITE_HEADROOM_BYTES,
     sqlite::nonnegative,
-    tasks,
 };
 use aelia_core::action_gateway::local_reply_authorized;
 use aelia_domain::{
@@ -268,7 +269,7 @@ impl ActionGateway<'_> {
             if !decision.needs_reasoning {
                 return Err(DeliveryError::Denied);
             }
-            super::state::adopt_semantic_state(
+            crate::storage::canonical::state::adopt_semantic_state(
                 &tx,
                 entity,
                 row.attempt,
@@ -278,10 +279,10 @@ impl ActionGateway<'_> {
                 now,
             )
             .map_err(|error| match error {
-                aelia_core::state_kernel::StateKernelError::Busy => {
+                aelia_core::state::kernel::StateKernelError::Busy => {
                     DeliveryError::Store(CommitError::Busy)
                 }
-                aelia_core::state_kernel::StateKernelError::Unavailable => {
+                aelia_core::state::kernel::StateKernelError::Unavailable => {
                     DeliveryError::Store(CommitError::Unavailable)
                 }
                 _ => DeliveryError::Stale,
@@ -561,7 +562,7 @@ fn output_digest(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
-pub(super) fn approve_receipted_text(
+pub(in crate::storage) fn approve_receipted_text(
     conn: &Connection,
     id: DeliveryId,
     entity: &EntityId,
@@ -579,7 +580,7 @@ pub(super) fn approve_receipted_text(
            AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.source_sequence=e.sequence)",
         params![signed(id.0)?, entity.as_str()],
         |row| Ok((nonnegative(row, 0)?, row.get::<_, [u8; 32]>(1)?, nonnegative(row, 2)?, nonnegative(row, 3)?, nonnegative(row, 4)?)),
-    ).optional().map_err(super::perception::db_error)?.ok_or(CommitError::InvalidInput)?;
+    ).optional().map_err(crate::storage::perception::ingress::db_error)?.ok_or(CommitError::InvalidInput)?;
     if digest != output_digest(text) {
         return Err(CommitError::InvalidInput);
     }

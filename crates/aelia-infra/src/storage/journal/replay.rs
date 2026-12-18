@@ -1,6 +1,6 @@
-use super::{
+use crate::storage::{
     RestoreError, SqliteStore,
-    checkpoints::{
+    recovery::checkpoints::{
         CheckpointKind, copy_to_staging, open_database, upgrade_archive, verified_checkpoint,
     },
 };
@@ -131,7 +131,7 @@ impl SqliteStore {
                 };
                 if *receipt_state != after
                     || *receipt_identity != identity
-                    || digest.as_slice() != super::sqlite::legacy_fingerprint(&command)
+                    || digest.as_slice() != crate::storage::sqlite::legacy_fingerprint(&command)
                 {
                     return Err(RestoreError::Integrity);
                 }

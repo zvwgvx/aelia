@@ -1,4 +1,4 @@
-use super::{SqliteStore, sqlite::nonnegative};
+use crate::storage::{SqliteStore, sqlite::nonnegative};
 use aelia_core::observability::{
     CanonicalMetrics, DecisionMetrics, EngineUsageMetrics, MemoryDiagnostics,
 };
@@ -96,7 +96,7 @@ impl SqliteStore {
             SELECT queued_retains,leased_retains,retrying_retains,oldest_retain,delete_backlog,uncertain_jobs,dead_letter_jobs,
                    current_projections,latest,active,last_observed.observed_indexed_at_ms,last_observed.enqueued_at_ms
             FROM work CROSS JOIN projections CROSS JOIN quarantine LEFT JOIN last_observed ON TRUE",
-            [super::restore::RETAINED_RECOVERY_KEY],
+            [crate::storage::recovery::restore::RETAINED_RECOVERY_KEY],
             |row| {
                 let optional = |column| {
                     row.get::<_, Option<i64>>(column)?.map(|value| {

@@ -1,4 +1,4 @@
-use super::SqliteStore;
+use crate::storage::SqliteStore;
 use aelia_domain::{CommitError, EntityId};
 use rusqlite::{Connection, OpenFlags, backup::Backup};
 use serde_json::Value;
@@ -35,7 +35,7 @@ pub enum CheckpointKind {
 impl CheckpointKind {
     fn application_id(self) -> i64 {
         match self {
-            Self::ContentFree => super::sqlite::APPLICATION_ID,
+            Self::ContentFree => crate::storage::sqlite::APPLICATION_ID,
             Self::RetainedLocal => RETAINED_APPLICATION_ID,
         }
     }
@@ -117,7 +117,7 @@ impl SqliteStore {
             return Err(RestoreError::JournalGap);
         }
         let stage = copy_to_staging(&source, destination, &manifest.sha256)?;
-        if manifest.schema_version < super::sqlite::SCHEMA_VERSION as u64 {
+        if manifest.schema_version < crate::storage::sqlite::SCHEMA_VERSION as u64 {
             let mut target = open_database(&stage, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             target
                 .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")
@@ -133,10 +133,10 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn verified_checkpoint(
+pub(in crate::storage) fn verified_checkpoint(
     checkpoint: &Path,
 ) -> Result<(PathBuf, CheckpointManifest), RestoreError> {
-    super::private_dir::verify(checkpoint)?;
+    crate::storage::private_dir::verify(checkpoint)?;
     let expected = read_manifest(&checkpoint.join(MANIFEST))?;
     for name in [
         "canonical.sqlite3-wal",
@@ -165,14 +165,14 @@ pub(super) fn verified_checkpoint(
     Ok((source, actual))
 }
 
-pub(super) fn upgrade_archive(
+pub(in crate::storage) fn upgrade_archive(
     conn: &Connection,
     manifest: &CheckpointManifest,
 ) -> Result<(), RestoreError> {
     let version =
         i64::try_from(manifest.schema_version).map_err(|_| RestoreError::InvalidManifest)?;
-    super::sqlite::upgrade_recent_schema(conn, version)?;
-    super::sqlite::verify_revision_alignment(conn)?;
+    crate::storage::sqlite::upgrade_recent_schema(conn, version)?;
+    crate::storage::sqlite::verify_revision_alignment(conn)?;
     if conn
         .prepare("PRAGMA foreign_key_check")
         .and_then(|mut statement| statement.exists([]))
@@ -183,7 +183,7 @@ pub(super) fn upgrade_archive(
     Ok(())
 }
 
-pub(super) fn copy_to_staging(
+pub(in crate::storage) fn copy_to_staging(
     source: &Path,
     destination: &Path,
     checksum: &str,
@@ -200,7 +200,7 @@ pub(super) fn copy_to_staging(
     Ok(stage)
 }
 
-pub(super) struct StagedDatabase {
+pub(in crate::storage) struct StagedDatabase {
     destination: PathBuf,
     path: PathBuf,
     installed: bool,
@@ -209,7 +209,7 @@ pub(super) struct StagedDatabase {
 
 impl StagedDatabase {
     fn new(destination: &Path) -> Result<Self, CommitError> {
-        super::private_dir::ensure(destination, false)?;
+        crate::storage::private_dir::ensure(destination, false)?;
         let lock = SqliteStore::lock_writer(&destination.join("canonical-writer.lock"))?;
         if fs::symlink_metadata(destination.join("canonical.sqlite3")).is_ok() {
             return Err(CommitError::WrongDatabase);
@@ -235,7 +235,7 @@ impl StagedDatabase {
             .map_err(|_| CommitError::Unavailable)
     }
 
-    pub(super) fn install(mut self) -> Result<(), CommitError> {
+    pub(in crate::storage) fn install(mut self) -> Result<(), CommitError> {
         fs::File::open(&self.path)
             .and_then(|file| file.sync_all())
             .map_err(|_| CommitError::Unavailable)?;
@@ -324,7 +324,10 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn check_history(conn: &Connection, kind: CheckpointKind) -> Result<(), RestoreError> {
+pub(in crate::storage) fn check_history(
+    conn: &Connection,
+    kind: CheckpointKind,
+) -> Result<(), RestoreError> {
     let platform: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM participation WHERE message_json IS NOT NULL)
         OR EXISTS(SELECT 1 FROM events WHERE conversation_platform IS NOT NULL OR visibility<>'local')
         OR EXISTS(SELECT 1 FROM source_checkpoints) OR EXISTS(SELECT 1 FROM source_terminals)
@@ -350,7 +353,7 @@ pub(super) fn check_history(conn: &Connection, kind: CheckpointKind) -> Result<(
     Ok(())
 }
 
-pub(super) fn hash_file(path: &Path) -> Result<String, RestoreError> {
+pub(in crate::storage) fn hash_file(path: &Path) -> Result<String, RestoreError> {
     let meta = fs::symlink_metadata(path).map_err(|_| RestoreError::Integrity)?;
     if !meta.is_file() {
         return Err(RestoreError::Integrity);
@@ -410,7 +413,7 @@ fn read_manifest(path: &Path) -> Result<CheckpointManifest, RestoreError> {
             _ => return Err(RestoreError::InvalidManifest),
         },
     };
-    if !(MIN_ARCHIVE_SCHEMA as u64..=super::sqlite::SCHEMA_VERSION as u64)
+    if !(MIN_ARCHIVE_SCHEMA as u64..=crate::storage::sqlite::SCHEMA_VERSION as u64)
         .contains(&manifest.schema_version)
         || manifest.reducer_version != 1
     {
@@ -419,7 +422,10 @@ fn read_manifest(path: &Path) -> Result<CheckpointManifest, RestoreError> {
     Ok(manifest)
 }
 
-pub(super) fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection, RestoreError> {
+pub(in crate::storage) fn open_database(
+    path: &Path,
+    flags: OpenFlags,
+) -> Result<Connection, RestoreError> {
     let parent = path.parent().ok_or(RestoreError::Integrity)?;
     let name = path.file_name().ok_or(RestoreError::Integrity)?;
     let absolute = fs::canonicalize(parent)
@@ -429,7 +435,7 @@ pub(super) fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection,
         .map_err(|_| RestoreError::Integrity)
 }
 
-pub(super) fn inspect_manifest(
+pub(in crate::storage) fn inspect_manifest(
     path: &Path,
     sha256: String,
     kind: CheckpointKind,
@@ -442,7 +448,7 @@ pub(super) fn inspect_manifest(
     let application: i64 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .map_err(|_| RestoreError::Integrity)?;
-    if !(MIN_ARCHIVE_SCHEMA..=super::sqlite::SCHEMA_VERSION).contains(&schema)
+    if !(MIN_ARCHIVE_SCHEMA..=crate::storage::sqlite::SCHEMA_VERSION).contains(&schema)
         || application != expected_application
     {
         return Err(RestoreError::InvalidManifest);
@@ -459,8 +465,10 @@ pub(super) fn inspect_manifest(
         return Err(RestoreError::Integrity);
     }
     check_history(&conn, kind)?;
-    if kind == CheckpointKind::RetainedLocal && schema >= super::sqlite::BELIEF_HISTORY_SCHEMA {
-        super::restore::validate_beliefs(&conn)?;
+    if kind == CheckpointKind::RetainedLocal
+        && schema >= crate::storage::sqlite::BELIEF_HISTORY_SCHEMA
+    {
+        crate::storage::recovery::restore::validate_beliefs(&conn)?;
     }
     let (id,sequence,state,identity,cognitive): (String,i64,i64,i64,i64) = conn.query_row(
         "SELECT h.entity_id,h.sequence,h.state_revision,h.identity_revision,c.revision FROM canonical_head h JOIN cognitive_state c ON c.singleton=h.singleton
@@ -480,7 +488,8 @@ pub(super) fn inspect_manifest(
         return Err(RestoreError::Integrity);
     }
     let entity = EntityId::new(id);
-    super::identity::read_projection(&conn, &entity).map_err(|_| RestoreError::Integrity)?;
+    crate::storage::canonical::identity::read_projection(&conn, &entity)
+        .map_err(|_| RestoreError::Integrity)?;
     let number = |value| u64::try_from(value).map_err(|_| RestoreError::Integrity);
     Ok(CheckpointManifest {
         entity,
@@ -513,7 +522,7 @@ mod tests {
                 .as_nanos();
             let path = std::env::temp_dir()
                 .join(format!("aelia-checkpoint-{}-{stamp}", std::process::id()));
-            super::super::private_dir::ensure(&path, false).unwrap();
+            crate::storage::private_dir::ensure(&path, false).unwrap();
             Self(path)
         }
     }
@@ -579,7 +588,7 @@ mod tests {
         assert_eq!(
             raw.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            super::super::sqlite::SCHEMA_VERSION
+            crate::storage::sqlite::SCHEMA_VERSION
         );
         let replayed = fixture.0.join("replayed");
         assert_eq!(

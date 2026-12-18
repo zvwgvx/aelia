@@ -1,9 +1,9 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    perception::db_error,
+    perception::ingress::db_error,
     sqlite::{BUSY_TIMEOUT, nonnegative, verify_revision_alignment},
 };
-use aelia_core::{observability::StorageMetrics, state_kernel::StateStore};
+use aelia_core::{observability::StorageMetrics, state::kernel::StateStore};
 use aelia_domain::{CommitError, StorageConfig};
 use rusqlite::Connection;
 use std::{cell::Cell, time::Duration};

@@ -1,6 +1,6 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    perception::{db_error, ensure_unpaused, signed},
+    perception::ingress::{db_error, ensure_unpaused, signed},
 };
 use aelia_domain::{CommitError, MemoryBinding, MemoryOperationStatus, Provenance};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -212,7 +212,7 @@ impl SqliteStore {
             "memory_delete" => MemoryWorkKind::Delete,
             _ if operation_ref.is_some() => MemoryWorkKind::Poll,
             _ if state == "leased" => {
-                operation_ref = Some(crate::provider::HindsightConfig::operation_id_for(
+                operation_ref = Some(crate::memory::hindsight::HindsightConfig::operation_id_for(
                     &binding.bank,
                     &provenance,
                 ));
@@ -259,7 +259,7 @@ impl SqliteStore {
             params![attempt, token, signed(expiry)?, source_revision, revision, operation_ref, sequence, destination]).map_err(db_error)?;
         match kind {
             MemoryWorkKind::Submit => {
-                self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?
+                self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?
             }
             MemoryWorkKind::Poll | MemoryWorkKind::Delete => self.check_reconciliation_claim()?,
         }
@@ -404,7 +404,7 @@ impl SqliteStore {
                 "succeeded"
             }
             MemoryJobResult::Uncertain if job.kind == MemoryWorkKind::Submit => {
-                op = Some(crate::provider::HindsightConfig::operation_id_for(
+                op = Some(crate::memory::hindsight::HindsightConfig::operation_id_for(
                     &job.provenance.scope,
                     &job.provenance,
                 ));
@@ -483,13 +483,13 @@ impl SqliteStore {
 fn provider_blocked(conn: &Connection) -> Result<bool, CommitError> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM command_results WHERE request_key=?1)",
-        [super::restore::RETAINED_RECOVERY_KEY],
+        [crate::storage::recovery::restore::RETAINED_RECOVERY_KEY],
         |row| row.get(0),
     )
     .map_err(db_error)
 }
 
-pub(super) fn validate_provider_binding(
+pub(in crate::storage) fn validate_provider_binding(
     conn: &Connection,
     binding: &MemoryBinding,
 ) -> Result<(), CommitError> {
@@ -500,7 +500,7 @@ pub(super) fn validate_provider_binding(
     Ok(())
 }
 
-pub(super) fn evidence_current(
+pub(in crate::storage) fn evidence_current(
     conn: &Connection,
     binding: &MemoryBinding,
     provenance: &Provenance,
@@ -526,7 +526,7 @@ fn scope_key(binding: &MemoryBinding) -> Result<String, CommitError> {
     serde_json::to_string(&binding.conversation).map_err(|_| CommitError::InvalidInput)
 }
 
-pub(super) fn validate_binding(
+pub(in crate::storage) fn validate_binding(
     conn: &Connection,
     binding: &MemoryBinding,
 ) -> Result<(), CommitError> {
@@ -555,7 +555,7 @@ fn write_link(conn: &Connection, job: &MemoryJob, state: &str) -> Result<(), Com
     Ok(())
 }
 
-pub(super) fn enqueue_provider_delete(
+pub(in crate::storage) fn enqueue_provider_delete(
     conn: &Connection,
     sequence: i64,
     provenance: &Provenance,

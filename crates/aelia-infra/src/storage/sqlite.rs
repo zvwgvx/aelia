@@ -1,4 +1,4 @@
-use super::pressure::{StoragePressure, WRITE_HEADROOM_BYTES};
+use crate::storage::pressure::{StoragePressure, WRITE_HEADROOM_BYTES};
 use aelia_core::ports::canonical::CanonicalStore;
 use aelia_domain::{
     CanonicalCommand, CanonicalHead, CommitError, CommitOutcome, CommitStatus, EntityId,
@@ -57,7 +57,7 @@ pub struct SqliteStore {
     pub(super) writer_lock: Option<File>,
     pub(super) state_dir: Option<std::path::PathBuf>,
     pub(super) pressure: Option<StoragePressure>,
-    pub(super) participation_timing: Option<super::ParticipationTiming>,
+    pub(super) participation_timing: Option<crate::storage::ParticipationTiming>,
     pub(super) ingress_prefix: Option<bool>,
 }
 
@@ -149,7 +149,7 @@ impl SqliteStore {
         }
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
-            .map_err(super::perception::db_error)?;
+            .map_err(crate::storage::perception::ingress::db_error)?;
         self.ingress_prefix = Some(false);
         Ok(())
     }
@@ -166,7 +166,7 @@ impl SqliteStore {
                 } else {
                     "ROLLBACK"
                 })
-                .map_err(super::perception::db_error)?;
+                .map_err(crate::storage::perception::ingress::db_error)?;
         }
         self.ingress_prefix = None;
         if commit && failed {
@@ -489,7 +489,9 @@ impl SqliteStore {
     }
 
     pub fn commit(&mut self, command: &CanonicalCommand) -> Result<CommitOutcome, CommitError> {
-        if !valid_id(command.key()) || command.key() == super::restore::RETAINED_RECOVERY_KEY {
+        if !valid_id(command.key())
+            || command.key() == crate::storage::recovery::restore::RETAINED_RECOVERY_KEY
+        {
             return Err(CommitError::InvalidInput);
         }
         // Full-envelope validation happens before any transaction: a missing
@@ -537,7 +539,9 @@ impl SqliteStore {
         if !matches!(command, CanonicalCommand::SetState { .. }) {
             return self.commit(command);
         }
-        if !valid_id(command.key()) || command.key() == super::restore::RETAINED_RECOVERY_KEY {
+        if !valid_id(command.key())
+            || command.key() == crate::storage::recovery::restore::RETAINED_RECOVERY_KEY
+        {
             return Err(CommitError::InvalidInput);
         }
         self.commit_durable(command, true)

@@ -1,7 +1,8 @@
-use super::{
-    SqliteStore, TaskCommitError, participation,
-    perception::{db_error, ensure_unpaused, signed},
-    tasks,
+use crate::storage::{
+    SqliteStore, TaskCommitError,
+    canonical::tasks,
+    perception::ingress::{db_error, ensure_unpaused, signed},
+    perception::participation,
 };
 use aelia_core::action_gateway::reply_authorized;
 use aelia_core::tasks::TransitionError;
@@ -65,7 +66,7 @@ pub trait PlatformSender {
 }
 
 pub struct ActionGateway<'a> {
-    pub(super) store: &'a mut SqliteStore,
+    pub(in crate::storage) store: &'a mut SqliteStore,
     policy: &'a PerceptionConfig,
 }
 
@@ -88,7 +89,7 @@ impl<'a> ActionGateway<'a> {
         ensure_unpaused(&tx)?;
         let (decision, message, policy_revision) = participation_record(&tx, decision_id)?;
         let deadline = decision.expiry.ok_or(DeliveryError::Denied)?;
-        let grant = super::grants::read_reply_grant(&tx, &target.scope)?;
+        let grant = crate::storage::canonical::grants::read_reply_grant(&tx, &target.scope)?;
         if grant
             .as_ref()
             .is_some_and(|grant| !grant.allows(&target.scope, policy_revision, now))
@@ -116,7 +117,7 @@ impl<'a> ActionGateway<'a> {
             return Ok(existing.intent);
         }
         self.store
-            .admit_storage(5, super::pressure::WRITE_HEADROOM_BYTES)?;
+            .admit_storage(5, crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         let TaskOutcome::Admitted(task) = tasks::task_in_transaction(
             &tx,
             &entity,
@@ -190,7 +191,7 @@ impl<'a> ActionGateway<'a> {
             },
         )??;
         self.store
-            .check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+            .check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         tx.commit()?;
         Ok(intent)
     }
@@ -210,7 +211,8 @@ impl<'a> ActionGateway<'a> {
         let current = tasks::read_task(&tx, row.intent.task())?.ok_or(DeliveryError::Stale)?;
         let current_decision =
             current_decision(&tx, &row.intent.target.scope, &row.intent.decision_id)?;
-        let grant = super::grants::read_reply_grant(&tx, &row.intent.target.scope)?;
+        let grant =
+            crate::storage::canonical::grants::read_reply_grant(&tx, &row.intent.target.scope)?;
         if grant.as_ref().map(|grant| grant.revision) != row.intent.grant_revision
             || grant.as_ref().is_some_and(|grant| {
                 !grant.allows(&row.intent.target.scope, row.intent.policy_revision, now)
@@ -234,10 +236,10 @@ impl<'a> ActionGateway<'a> {
             return Err(DeliveryError::Stale);
         }
         self.store
-            .admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)?;
+            .admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         transition(&tx, &entity, &row, State::Dispatched, None)?;
         self.store
-            .check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+            .check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         tx.commit()?;
         Ok(DispatchClaim { intent: row.intent })
     }

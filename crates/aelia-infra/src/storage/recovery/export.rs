@@ -1,12 +1,12 @@
-use super::{
+use crate::storage::{
     SqliteStore,
-    beliefs::{
+    memory::beliefs::{
         BeliefRevision, IMPORT_INVALIDATED, append_belief_event, canonical_belief_source,
         ensure_current_projection, read_belief, read_revision,
     },
-    outbox,
-    participation::append_event,
-    perception::{db_error, signed},
+    memory::outbox,
+    perception::ingress::{db_error, signed},
+    perception::participation::append_event,
     pressure::WRITE_HEADROOM_BYTES,
 };
 use aelia_domain::{
@@ -523,7 +523,7 @@ impl SqliteStore {
         };
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        super::perception::ensure_unpaused(&tx)?;
+        crate::storage::perception::ingress::ensure_unpaused(&tx)?;
         outbox::validate_binding(&tx, &package.binding)?;
         let write_bytes = if self.pressure.is_some() {
             WRITE_HEADROOM_BYTES
@@ -675,7 +675,7 @@ fn current_history_tip(
     id: &str,
 ) -> Result<Option<u64>, CommitError> {
     let tip = conn.query_row("SELECT revision FROM adopted_beliefs WHERE belief_id=?1 AND bank=?2 AND bank_revision=?3",
-        params![id, binding.bank, signed(binding.revision)?], |r| super::sqlite::nonnegative(r,0))
+        params![id, binding.bank, signed(binding.revision)?], |r| crate::storage::sqlite::nonnegative(r,0))
         .optional().map_err(db_error)?;
     if tip.is_some() {
         ensure_current_projection(conn, id)?;
@@ -708,7 +708,7 @@ fn checked_history<'a>(
             expected = statement
                 .query_map(
                     params![id, signed(package.binding.revision)?, (MAX_ROWS + 1) as i64],
-                    |r| super::sqlite::nonnegative(r, 0),
+                    |r| crate::storage::sqlite::nonnegative(r, 0),
                 )
                 .map_err(db_error)?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -788,7 +788,7 @@ fn reconcile_prior_imports(
             .query_row(params![origin, id], |r| r.get::<_, bool>(0))
             .map_err(db_error)?
         {
-            super::retention::suppress_in_transaction(target, entity, sequence)?;
+            crate::storage::memory::retention::suppress_in_transaction(target, entity, sequence)?;
             changed = true;
         }
     }
@@ -814,8 +814,8 @@ fn reconcile_imported_adoptions(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                super::sqlite::nonnegative(r, 2)?,
-                super::sqlite::nonnegative(r, 3)?,
+                crate::storage::sqlite::nonnegative(r, 2)?,
+                crate::storage::sqlite::nonnegative(r, 3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
@@ -961,7 +961,7 @@ fn suppress_imported_copy(
         AND e.conversation_account IS NULL AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL",
         params![source,lineage],|r|r.get(0)).optional().map_err(db_error)?;
     if let Some(sequence) = sequence {
-        super::retention::suppress_in_transaction(conn, entity, sequence)?;
+        crate::storage::memory::retention::suppress_in_transaction(conn, entity, sequence)?;
     }
     Ok(())
 }
@@ -1033,9 +1033,9 @@ fn import_revision(
             [id],
             |r| {
                 Ok((
-                    super::sqlite::nonnegative(r, 0)?,
+                    crate::storage::sqlite::nonnegative(r, 0)?,
                     r.get::<_, String>(1)?,
-                    super::sqlite::nonnegative(r, 2)?,
+                    crate::storage::sqlite::nonnegative(r, 2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                 ))

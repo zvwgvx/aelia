@@ -1,8 +1,9 @@
-use super::{
-    SqliteStore, participation,
-    perception::{db_error, ensure_unpaused, signed},
+use crate::storage::{
+    SqliteStore,
+    perception::ingress::{db_error, ensure_unpaused, signed},
+    perception::participation,
 };
-use aelia_core::beliefs::{PriorBelief, confidence, validate_update};
+use aelia_core::memory::beliefs::{PriorBelief, confidence, validate_update};
 use aelia_domain::{
     BeliefConfidence, BeliefConfidenceMethod, BeliefReason, BeliefReview, BeliefStatus,
     BeliefUpdate, BeliefValidity, CommitError, ConversationScope, MemoryBinding, Provenance,
@@ -156,13 +157,13 @@ impl SqliteStore {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(db_error)?;
         ensure_unpaused(&tx)?;
-        super::outbox::validate_binding(&tx, binding)?;
+        crate::storage::memory::outbox::validate_binding(&tx, binding)?;
         if reflection {
-            super::outbox::validate_provider_binding(&tx, binding)?;
+            crate::storage::memory::outbox::validate_provider_binding(&tx, binding)?;
         }
         let mut task_context_ref = None;
         if let Some(attempt) = attempt {
-            let task = super::tasks::read_task(&tx, attempt.task_id)
+            let task = crate::storage::canonical::tasks::read_task(&tx, attempt.task_id)
                 .map_err(|_| CommitError::Unavailable)?
                 .ok_or(CommitError::InvalidInput)?;
             if task.state != aelia_domain::TaskState::Running
@@ -256,7 +257,7 @@ impl SqliteStore {
         if validated.status() != BeliefStatus::Retracted {
             for source in dependencies.clone() {
                 let current = if reflection {
-                    super::outbox::evidence_current(&tx, binding, source)?
+                    crate::storage::memory::outbox::evidence_current(&tx, binding, source)?
                 } else {
                     canonical_evidence_source(
                         &tx,
@@ -286,7 +287,7 @@ impl SqliteStore {
         };
         let encoded = serde_json::to_string(&metadata).map_err(|_| CommitError::InvalidInput)?;
         let text = validated.proposition();
-        let write_bytes = super::pressure::WRITE_HEADROOM_BYTES.saturating_add(
+        let write_bytes = crate::storage::pressure::WRITE_HEADROOM_BYTES.saturating_add(
             (text.map_or(0, str::len) + evidence.len() + counter.len() + encoded.len()) as u64 * 3,
         );
         self.admit_storage(2 + u64::from(actual == 0), write_bytes)?;
@@ -339,7 +340,7 @@ impl SqliteStore {
         binding: &MemoryBinding,
         id: &str,
     ) -> Result<Option<AdoptedBelief>, CommitError> {
-        super::outbox::validate_binding(&self.conn, binding)?;
+        crate::storage::memory::outbox::validate_binding(&self.conn, binding)?;
         let row = read_belief(&self.conn, binding, id)?;
         if let Some(belief) = &row {
             for source in &belief.evidence {
@@ -357,7 +358,7 @@ impl SqliteStore {
         id: &str,
         revision: u64,
     ) -> Result<Option<BeliefRevision>, CommitError> {
-        super::outbox::validate_binding(&self.conn, binding)?;
+        crate::storage::memory::outbox::validate_binding(&self.conn, binding)?;
         let Some(mut row) = read_revision(&self.conn, &binding.bank, id, revision)? else {
             return Ok(None);
         };
@@ -406,7 +407,7 @@ pub struct BeliefAdoption<'a> {
     pub max_bytes: usize,
 }
 
-pub(super) fn append_belief_event(
+pub(in crate::storage) fn append_belief_event(
     conn: &Connection,
     entity: &aelia_domain::EntityId,
     binding: &MemoryBinding,
@@ -424,7 +425,7 @@ pub(super) fn append_belief_event(
     Ok(sequence)
 }
 
-pub(super) fn advance_belief_state(conn: &Connection) -> Result<i64, CommitError> {
+pub(in crate::storage) fn advance_belief_state(conn: &Connection) -> Result<i64, CommitError> {
     let base: i64 = conn.query_row(
         "SELECT h.state_revision FROM canonical_head h JOIN cognitive_state c ON c.singleton=h.singleton AND c.revision=h.state_revision WHERE h.singleton=1",
         [], |row| row.get(0),
@@ -443,18 +444,18 @@ pub(super) fn advance_belief_state(conn: &Connection) -> Result<i64, CommitError
     Ok(base)
 }
 
-pub(super) fn canonical_belief_source(
+pub(in crate::storage) fn canonical_belief_source(
     conn: &Connection,
     binding: &MemoryBinding,
     source: &Provenance,
 ) -> Result<bool, CommitError> {
-    if super::outbox::evidence_current(conn, binding, source)? {
+    if crate::storage::memory::outbox::evidence_current(conn, binding, source)? {
         return Ok(true);
     }
     canonical_evidence_source(conn, &binding.bank, binding.conversation.as_ref(), source)
 }
 
-pub(super) fn canonical_evidence_source(
+pub(in crate::storage) fn canonical_evidence_source(
     conn: &Connection,
     bank: &str,
     scope: Option<&ConversationScope>,
@@ -477,7 +478,7 @@ pub(super) fn canonical_evidence_source(
     ).map_err(db_error)
 }
 
-pub(super) fn read_revision(
+pub(in crate::storage) fn read_revision(
     conn: &Connection,
     bank: &str,
     id: &str,
@@ -487,7 +488,7 @@ pub(super) fn read_revision(
         "SELECT r.event_sequence,r.bank_revision,r.status,r.proposition,r.evidence_json,r.contradicting_json,r.metadata_json
         FROM belief_revisions r JOIN adopted_beliefs b USING(belief_id) WHERE b.bank=?1 AND r.belief_id=?2 AND r.revision=?3",
         params![bank,id,signed(revision)?],
-        |r| Ok((super::sqlite::nonnegative(r,0)?,super::sqlite::nonnegative(r,1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)),
+        |r| Ok((crate::storage::sqlite::nonnegative(r,0)?,crate::storage::sqlite::nonnegative(r,1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)),
     ).optional().map_err(db_error)?;
     row.map(
         |(
@@ -540,12 +541,15 @@ const PROJECTION_MATCH: &str = "r.bank_revision=b.bank_revision AND r.event_sequ
     AND NOT EXISTS(SELECT 1 FROM belief_revisions later WHERE later.belief_id=b.belief_id AND later.revision>b.revision)";
 const PROJECTION_JOIN: &str =
     "FROM adopted_beliefs b LEFT JOIN belief_revisions r USING(belief_id,revision)";
-pub(super) const IMPORT_INVALIDATED: &str = "EXISTS(SELECT 1 FROM events i
+pub(in crate::storage) const IMPORT_INVALIDATED: &str = "EXISTS(SELECT 1 FROM events i
     WHERE i.portable_source_id='@belief-invalidated:'||b.event_sequence
       AND i.kind='belief.import_invalidated' AND i.causation_id=(
           SELECT event_id FROM events WHERE sequence=b.event_sequence))";
 
-pub(super) fn ensure_current_projection(conn: &Connection, id: &str) -> Result<(), CommitError> {
+pub(in crate::storage) fn ensure_current_projection(
+    conn: &Connection,
+    id: &str,
+) -> Result<(), CommitError> {
     let consistent = conn
         .query_row(
             &format!("SELECT ({PROJECTION_MATCH}) IS TRUE {PROJECTION_JOIN} WHERE b.belief_id=?1"),
@@ -559,7 +563,7 @@ pub(super) fn ensure_current_projection(conn: &Connection, id: &str) -> Result<(
     Ok(())
 }
 
-pub(super) fn projections_consistent(conn: &Connection) -> Result<bool, CommitError> {
+pub(in crate::storage) fn projections_consistent(conn: &Connection) -> Result<bool, CommitError> {
     conn.query_row(
         &format!(
             "SELECT NOT EXISTS(SELECT 1 {PROJECTION_JOIN} WHERE ({PROJECTION_MATCH}) IS NOT TRUE)"
@@ -570,7 +574,7 @@ pub(super) fn projections_consistent(conn: &Connection) -> Result<bool, CommitEr
     .map_err(db_error)
 }
 
-pub(super) fn read_belief(
+pub(in crate::storage) fn read_belief(
     conn: &Connection,
     binding: &MemoryBinding,
     id: &str,
@@ -585,8 +589,8 @@ pub(super) fn read_belief(
             params![id, binding.bank, signed(binding.revision)?],
             |r| {
                 Ok((
-                    super::sqlite::nonnegative(r, 0)?,
-                    super::sqlite::nonnegative(r, 1)?,
+                    crate::storage::sqlite::nonnegative(r, 0)?,
+                    crate::storage::sqlite::nonnegative(r, 1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, bool>(4)?,

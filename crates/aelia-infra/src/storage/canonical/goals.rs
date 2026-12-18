@@ -1,5 +1,5 @@
-use super::SqliteStore;
-use aelia_core::goals::{GoalCommand, GoalError, GoalState, reduce};
+use crate::storage::SqliteStore;
+use aelia_core::executive::goals::{GoalCommand, GoalError, GoalState, reduce};
 use aelia_domain::CommitError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -45,7 +45,7 @@ impl SqliteStore {
         }
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(unavailable)?;
-        self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+        self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)
             .map_err(admission_error)?;
         if let Some(evidence) = spec.criterion_sequence
             && !evidence_allowed(&tx, i64::try_from(evidence).map_err(unavailable)?)?
@@ -56,7 +56,7 @@ impl SqliteStore {
         tx.execute("UPDATE goals SET initiator=?1,priority=?2,deadline_ms=?3,criterion_sequence=?4,review_budget=?5 WHERE goal_id=?6",
             params![spec.initiator,spec.priority,spec.deadline_ms.map(i64::try_from).transpose().map_err(unavailable)?,
                 spec.criterion_sequence.map(i64::try_from).transpose().map_err(unavailable)?,spec.review_budget,id]).map_err(unavailable)?;
-        self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+        self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)
             .map_err(admission_error)?;
         tx.commit().map_err(unavailable)?;
         Ok(outcome)
@@ -97,12 +97,12 @@ impl SqliteStore {
             .map_err(unavailable)?;
         let new_work = matches!(command, GoalCommand::Propose | GoalCommand::Activate { .. });
         if new_work {
-            self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+            self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(admission_error)?;
         }
         let outcome = apply_goal(&tx, &self.entity, goal_id, expected_revision, command)?;
         if new_work {
-            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+            self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(admission_error)?;
         }
         tx.commit().map_err(unavailable)?;

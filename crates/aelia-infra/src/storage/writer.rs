@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use super::SqliteStore;
+use crate::storage::SqliteStore;
 
 type Reply<T> = Receiver<Result<T, CommitError>>;
 

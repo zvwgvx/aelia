@@ -1,6 +1,8 @@
-use super::{SqliteStore, TaskCommitError, perception, state, tasks};
+use crate::storage::{
+    SqliteStore, TaskCommitError, canonical::state, canonical::tasks, perception::ingress,
+};
 use aelia_core::{
-    state_kernel::{StateKernel, StateKernelError},
+    state::kernel::{StateKernel, StateKernelError},
     tasks::TransitionError,
 };
 use aelia_domain::{
@@ -8,7 +10,7 @@ use aelia_domain::{
     MessageMetadata, ParticipationDecision, StateProposal, TaskCommand, TaskId, TaskOutcome,
     valid_perception_id,
 };
-use perception::{db_error, signed};
+use ingress::{db_error, signed};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,7 @@ pub struct ParticipationTiming {
 pub struct ParticipationCommit<'a> {
     pub decision: &'a ParticipationDecision,
     pub proposal: Option<&'a StateProposal>,
-    pub snapshot: &'a super::StateSnapshot,
+    pub snapshot: &'a crate::storage::StateSnapshot,
     pub cognition: &'a CognitionConfig,
     pub now_ms: u64,
     pub source_key: Option<&'a str>,
@@ -278,17 +280,17 @@ impl SqliteStore {
         };
         let began = Instant::now();
         let conn = &self.conn;
-        perception::ensure_unpaused(conn)?;
+        ingress::ensure_unpaused(conn)?;
         if let Some(key) = command.source_key
             && let Some(existing) = find_source(conn, key)?
         {
             let task = tasks::read_task_for_decision(conn, &existing.decision.decision_id)?
                 .map(|record| record.id);
             if let Some(checkpoint) = command.checkpoint {
-                self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)?;
-                perception::write_checkpoint(conn, checkpoint, IngressReceipt::Duplicate, None)?;
+                self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
+                ingress::write_checkpoint(conn, checkpoint, IngressReceipt::Duplicate, None)?;
                 if tx.is_some() {
-                    self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+                    self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
                 }
             }
             if let Some(tx) = tx {
@@ -313,7 +315,7 @@ impl SqliteStore {
             } else {
                 0
             };
-        self.admit_storage(records, super::pressure::WRITE_HEADROOM_BYTES)?;
+        self.admit_storage(records, crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
         if let Some(goal) = command.reviewed_goal {
             if decision.outcome != DecisionOutcome::Act
                 || command.proposal.is_none_or(|proposal| {
@@ -430,7 +432,7 @@ impl SqliteStore {
             None
         };
         if let Some(checkpoint) = command.checkpoint {
-            perception::write_checkpoint(
+            ingress::write_checkpoint(
                 conn,
                 checkpoint,
                 IngressReceipt::AcceptedTransient,
@@ -439,7 +441,7 @@ impl SqliteStore {
         }
         let before_commit = Instant::now();
         let commit = if let Some(tx) = tx {
-            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)?;
+            self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)?;
             tx.commit()?;
             before_commit.elapsed()
         } else {
@@ -482,7 +484,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ParticipationRecord> {
     })
 }
 
-pub(super) fn append_event(
+pub(in crate::storage) fn append_event(
     conn: &Connection,
     entity: &EntityId,
     kind: &str,

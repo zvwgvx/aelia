@@ -1,4 +1,4 @@
-use super::SqliteStore;
+use crate::storage::SqliteStore;
 use aelia_core::tasks::{Executive, TransitionError};
 use aelia_domain::{
     CommitError, DeliveryId, ExecutionBudget, TaskCommand, TaskContext, TaskId, TaskOutcome,
@@ -14,7 +14,7 @@ pub enum TaskCommitError {
 
 impl From<rusqlite::Error> for TaskCommitError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::Store(super::perception::db_error(error))
+        Self::Store(crate::storage::perception::ingress::db_error(error))
     }
 }
 
@@ -62,12 +62,12 @@ impl SqliteStore {
         );
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if new_work {
-            self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+            self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(TaskCommitError::Store)?;
         }
         let outcome = task_in_transaction(&tx, &self.entity, command)?;
         if new_work && outcome.is_ok() {
-            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+            self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(TaskCommitError::Store)?;
         }
         tx.commit()?;
@@ -120,7 +120,8 @@ impl SqliteStore {
         total_tokens: Option<u64>,
         decision: &aelia_domain::ParticipationDecision,
         attention: Option<(&aelia_domain::StateProposal, &aelia_domain::CognitionConfig)>,
-    ) -> Result<super::participation::ParticipationRecord, TaskCommitError> {
+    ) -> Result<crate::storage::perception::participation::ParticipationRecord, TaskCommitError>
+    {
         use aelia_domain::{DecisionOutcome, DecisionReason};
         if !matches!(
             (decision.outcome, decision.reason),
@@ -150,7 +151,8 @@ impl SqliteStore {
         {
             return Err(TransitionError::StaleAttempt.into());
         }
-        super::perception::ensure_unpaused(&tx).map_err(TaskCommitError::Store)?;
+        crate::storage::perception::ingress::ensure_unpaused(&tx)
+            .map_err(TaskCommitError::Store)?;
         let settled = settle_engine_in_transaction(
             &tx,
             &self.entity,
@@ -164,9 +166,9 @@ impl SqliteStore {
             return Err(error.into());
         }
         if let Some((proposal, cognition)) = attention {
-            self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+            self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(TaskCommitError::Store)?;
-            super::state::adopt_semantic_state(
+            crate::storage::canonical::state::adopt_semantic_state(
                 &tx,
                 &self.entity,
                 attempt,
@@ -176,20 +178,24 @@ impl SqliteStore {
                 now,
             )
             .map_err(|error| match error {
-                aelia_core::state_kernel::StateKernelError::Busy => {
+                aelia_core::state::kernel::StateKernelError::Busy => {
                     TaskCommitError::Store(CommitError::Busy)
                 }
-                aelia_core::state_kernel::StateKernelError::Unavailable => {
+                aelia_core::state::kernel::StateKernelError::Unavailable => {
                     TaskCommitError::Store(CommitError::Unavailable)
                 }
                 _ => TaskCommitError::Transition(TransitionError::StaleAttempt),
             })?;
-            self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+            self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)
                 .map_err(TaskCommitError::Store)?;
         }
-        let sequence =
-            super::participation::append_event(&tx, &self.entity, "participation.decided", None)
-                .map_err(TaskCommitError::Store)?;
+        let sequence = crate::storage::perception::participation::append_event(
+            &tx,
+            &self.entity,
+            "participation.decided",
+            None,
+        )
+        .map_err(TaskCommitError::Store)?;
         let mut decision = decision.clone();
         let admitted = std::mem::replace(
             &mut decision.decision_id,
@@ -203,11 +209,13 @@ impl SqliteStore {
             params![decision.decision_id, signed(sequence)?, encoded],
         )?;
         tx.commit()?;
-        Ok(super::participation::ParticipationRecord {
-            sequence,
-            decision,
-            message: None,
-        })
+        Ok(
+            crate::storage::perception::participation::ParticipationRecord {
+                sequence,
+                decision,
+                message: None,
+            },
+        )
     }
 
     pub fn engine_usage(
@@ -273,7 +281,7 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn read_task(
+pub(in crate::storage) fn read_task(
     conn: &rusqlite::Connection,
     id: TaskId,
 ) -> Result<Option<TaskRecord>, TaskCommitError> {
@@ -286,7 +294,7 @@ pub(super) fn read_task(
         .optional()?)
 }
 
-pub(super) fn read_task_for_decision(
+pub(in crate::storage) fn read_task_for_decision(
     conn: &rusqlite::Connection,
     decision: &str,
 ) -> Result<Option<TaskRecord>, TaskCommitError> {
@@ -295,7 +303,7 @@ pub(super) fn read_task_for_decision(
         .optional()?)
 }
 
-pub(super) fn settle_engine_in_transaction(
+pub(in crate::storage) fn settle_engine_in_transaction(
     tx: &rusqlite::Connection,
     entity: &aelia_domain::EntityId,
     attempt: aelia_domain::AttemptRef,
@@ -325,7 +333,7 @@ pub(super) fn settle_engine_in_transaction(
     Ok(outcome)
 }
 
-pub(super) fn task_in_transaction(
+pub(in crate::storage) fn task_in_transaction(
     tx: &rusqlite::Connection,
     entity: &aelia_domain::EntityId,
     command: TaskCommand,
@@ -394,7 +402,8 @@ fn transition_inputs(
 ) -> Result<(Vec<TaskRecord>, u64, Option<TaskContext>), TaskCommitError> {
     let (task, select_running) = match command {
         TaskCommand::Admit { decision, .. } | TaskCommand::AdmitBounded { decision, .. } => {
-            super::perception::ensure_unpaused(tx).map_err(TaskCommitError::Store)?;
+            crate::storage::perception::ingress::ensure_unpaused(tx)
+                .map_err(TaskCommitError::Store)?;
             let previous = read_task_for_decision(tx, decision)?;
             let budget = match command {
                 TaskCommand::AdmitBounded { budget, .. } => Some(*budget),
@@ -445,7 +454,8 @@ fn transition_inputs(
             return Ok((rows, 0, None));
         }
         TaskCommand::Claim { task, .. } => {
-            super::perception::ensure_unpaused(tx).map_err(TaskCommitError::Store)?;
+            crate::storage::perception::ingress::ensure_unpaused(tx)
+                .map_err(TaskCommitError::Store)?;
             if let Some(context) = read_task(tx, *task)?.and_then(|record| record.context) {
                 let (state, identity): (i64, i64) = tx.query_row(
                     "SELECT state_revision,identity_revision FROM canonical_head WHERE singleton=1",
@@ -519,7 +529,7 @@ fn usage(
             queued: number(row, 0)?, running: number(row, 1)?, waiting_delivery: number(row, 2)?, outstanding_jobs: number(row, 3)?,
             store_ready: true, engine_ready,
         }),
-    ).map_err(super::perception::db_error)
+    ).map_err(crate::storage::perception::ingress::db_error)
 }
 
 fn signed(value: u64) -> Result<i64, TaskCommitError> {

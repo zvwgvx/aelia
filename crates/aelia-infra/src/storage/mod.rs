@@ -1,45 +1,35 @@
-mod beliefs;
-mod checkpoints;
-mod envelope;
-mod export;
-mod gateway;
-mod goals;
-mod grants;
-mod identity;
-mod memory_policy;
-mod outbox;
-mod participation;
+mod canonical;
+mod journal;
+mod memory;
 mod perception;
-mod presentation;
 mod pressure;
 mod private_dir;
-mod replay;
-mod restore;
-mod retention;
+mod recovery;
 mod sqlite;
-mod state;
 
-pub use beliefs::{AdoptedBelief, BeliefAdoption, BeliefChange, BeliefRevision};
-pub use checkpoints::{CheckpointKind, CheckpointManifest, RestoreError};
-pub use export::{ExportPackage, ImportReport};
-pub use gateway::{ActionGateway, DeliveryError, DispatchClaim, PlatformSender, target_for};
-pub use goals::{GoalCommitError, GoalHead, GoalSpec};
-pub use identity::IdentityCommitError;
-pub use memory_policy::{ModelRefresh, ModelRefreshState};
-pub use outbox::{MemoryJob, MemoryJobResult, MemoryWorkKind};
-pub use participation::{
+pub use canonical::goals::{GoalCommitError, GoalHead, GoalSpec};
+pub use canonical::identity::IdentityCommitError;
+pub use memory::beliefs::{AdoptedBelief, BeliefAdoption, BeliefChange, BeliefRevision};
+pub use memory::outbox::{MemoryJob, MemoryJobResult, MemoryWorkKind};
+pub use memory::policy::{ModelRefresh, ModelRefreshState};
+pub use memory::retention::DeletionProgress;
+pub use perception::delivery::{
+    ActionGateway, DeliveryError, DispatchClaim, PlatformSender, target_for,
+};
+pub use perception::ingress::SourceRecovery;
+pub use perception::participation::{
     ParticipationCommit, ParticipationError, ParticipationOutcome, ParticipationRecord,
     ParticipationTiming, message_source_key,
 };
-pub use perception::SourceRecovery;
-pub use presentation::{LocalDispatchClaim, LocalPresentationDraft, LocalRenderCompletion};
-pub use restore::RetainedRestoreReport;
-pub use retention::DeletionProgress;
-mod tasks;
-mod telemetry;
+pub use perception::presentation::{
+    LocalDispatchClaim, LocalPresentationDraft, LocalRenderCompletion,
+};
+pub use recovery::checkpoints::{CheckpointKind, CheckpointManifest, RestoreError};
+pub use recovery::export::{ExportPackage, ImportReport};
+pub use recovery::restore::RetainedRestoreReport;
 mod writer;
 
+pub use canonical::state::StateSnapshot;
+pub use canonical::tasks::{EngineAttemptDiagnostic, TaskCommitError};
 pub use sqlite::SqliteStore;
-pub use state::StateSnapshot;
-pub use tasks::{EngineAttemptDiagnostic, TaskCommitError};
 pub use writer::CanonicalWriter;

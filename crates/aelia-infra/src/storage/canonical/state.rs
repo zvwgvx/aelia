@@ -19,8 +19,8 @@
 //! existed decode with cold-start defaults (`None` window, anchor 0 →
 //! `updated_at` fallback in the dynamics).
 
-use super::SqliteStore;
-use aelia_core::state_kernel::{StateKernelError, StateStore, ValidatedAdoption};
+use crate::storage::SqliteStore;
+use aelia_core::state::kernel::{StateKernelError, StateStore, ValidatedAdoption};
 use aelia_domain::{
     AffectState, AttentionState, CognitiveState, ProposalOrigin, SchedulerState, StateProposal,
 };
@@ -37,7 +37,7 @@ impl StateSnapshot {
     pub fn state(&self) -> &CognitiveState {
         &self.state
     }
-    pub(super) fn belongs_to(&self, store: &SqliteStore) -> bool {
+    pub(in crate::storage) fn belongs_to(&self, store: &SqliteStore) -> bool {
         self.entity == store.entity
             && std::sync::Arc::ptr_eq(&self.store_identity, &store.store_identity)
     }
@@ -68,7 +68,7 @@ impl StateStore for SqliteStore {
         if current != *adoption.base() {
             return Ok(None);
         }
-        self.admit_storage(1, super::pressure::WRITE_HEADROOM_BYTES)
+        self.admit_storage(1, crate::storage::pressure::WRITE_HEADROOM_BYTES)
             .map_err(admission_error)?;
         let sequence = adopt_in_transaction(
             &tx,
@@ -77,7 +77,7 @@ impl StateStore for SqliteStore {
             adoption.proposal(),
             adoption.commit_now(),
         )?;
-        self.check_storage_commit(super::pressure::WRITE_HEADROOM_BYTES)
+        self.check_storage_commit(crate::storage::pressure::WRITE_HEADROOM_BYTES)
             .map_err(admission_error)?;
         tx.commit().map_err(unavailable)?;
         Ok(sequence)
@@ -94,7 +94,7 @@ impl StateStore for SqliteStore {
     }
 }
 
-pub(super) fn adopt_in_transaction(
+pub(in crate::storage) fn adopt_in_transaction(
     tx: &Connection,
     entity: &aelia_domain::EntityId,
     after: &CognitiveState,
@@ -161,7 +161,7 @@ pub(super) fn adopt_in_transaction(
     Ok(Some(u64::try_from(sequence).map_err(unavailable)?))
 }
 
-pub(super) fn adopt_semantic_state(
+pub(in crate::storage) fn adopt_semantic_state(
     tx: &Connection,
     entity: &aelia_domain::EntityId,
     attempt: aelia_domain::AttemptRef,
@@ -181,7 +181,8 @@ pub(super) fn adopt_semantic_state(
         return Err(StateKernelError::InvalidProposal);
     }
     let current = read_state(tx)?.ok_or(StateKernelError::Unavailable)?;
-    let after = aelia_core::state_kernel::StateKernel::project(&current, proposal, now, cognition)?;
+    let after =
+        aelia_core::state::kernel::StateKernel::project(&current, proposal, now, cognition)?;
     let sequence = adopt_in_transaction(tx, entity, &after, proposal, now)?
         .ok_or(StateKernelError::Unavailable)?;
     let changed = tx.execute(
@@ -197,7 +198,9 @@ pub(super) fn adopt_semantic_state(
     Ok(())
 }
 
-pub(super) fn read_state(conn: &Connection) -> Result<Option<CognitiveState>, StateKernelError> {
+pub(in crate::storage) fn read_state(
+    conn: &Connection,
+) -> Result<Option<CognitiveState>, StateKernelError> {
     let row = conn
         .prepare_cached(
             "SELECT c.revision,c.updated_at,c.payload,h.state_revision FROM cognitive_state c CROSS JOIN canonical_head h WHERE c.singleton=1 AND h.singleton=1",
