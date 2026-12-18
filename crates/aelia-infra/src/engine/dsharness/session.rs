@@ -1,10 +1,11 @@
+use bridge::BridgeTurn;
+
+mod bridge;
+
 use aelia_domain::{
-    AttemptRef, CapabilityKind, CapabilitySink, ENGINE_MEMORY_MAX_CALLS as MAX_MEMORY_CALLS,
-    ENGINE_MEMORY_MAX_QUERY_BYTES as MAX_MEMORY_QUERY_BYTES,
-    ENGINE_MEMORY_MAX_RESULT_BYTES as MAX_MEMORY_RESULT_BYTES, EngineCancelStatus,
-    EngineCapabilities, EngineCapabilityRequest, EngineFailure, EngineHealth, EngineMemoryOutcome,
-    EngineMemoryRequest, EnginePort, EngineRequest, EngineResult, MediationRequest, MediationSink,
-    MemoryReadBudget, ProviderError, SecretRef, valid_perception_id,
+    AttemptRef, CapabilityKind, CapabilitySink, EngineCancelStatus, EngineCapabilities,
+    EngineCapabilityRequest, EngineFailure, EngineHealth, EnginePort, EngineRequest, EngineResult,
+    MediationRequest, MediationSink, ProviderError, SecretRef,
 };
 use serde_json::{Value, json};
 use std::{
@@ -45,8 +46,8 @@ const MAX_DSH_TIMEOUT_MS: u64 = 900_000;
 
 fn probe_gateway(
     secret: &SecretRef,
-) -> Result<(super::llm_gateway::GatewayEndpoint, String), ProviderError> {
-    use super::llm_gateway::{
+) -> Result<(crate::inference::gateway::GatewayEndpoint, String), ProviderError> {
+    use crate::inference::gateway::{
         GatewayEndpoint, GatewayIngress, LlmGateway, OpenAiRoute, ephemeral_caller_key,
     };
     use aelia_domain::{InferenceCaller, Locality, ReasoningEffort, RouteConfig, RouteId};
@@ -102,29 +103,6 @@ pub struct DshSessionClient {
     live_bridge: bool,
 }
 
-const MEMORY_TOOL: &str = "aelia_memory_investigate";
-const MAX_MEMORY_WAIT: Duration = Duration::from_secs(25);
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MemoryToolArguments {
-    query: String,
-}
-
-#[derive(Default)]
-struct BridgeTurn {
-    pending: Option<BridgeCall>,
-    used_calls: Vec<String>,
-    used_requests: Vec<String>,
-}
-
-struct BridgeCall {
-    call_id: String,
-    step: u64,
-    query: String,
-    result: Option<Value>,
-}
-
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_TURN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TURN_FRAMES: usize = 512;
@@ -164,168 +142,6 @@ fn wire_line(reader: &mut impl BufRead, output: &mut Vec<u8>) -> std::io::Result
             return Ok(true);
         }
     }
-}
-
-impl BridgeTurn {
-    fn observe_tool(&mut self, event: &Value, kind: &str) -> Result<(), ProviderError> {
-        let invalid = ProviderError::UnmediatedRequest;
-        let step = event
-            .pointer("/data/step")
-            .and_then(Value::as_u64)
-            .ok_or(invalid.clone())?;
-        match kind {
-            "tool/call" => {
-                let id = event
-                    .pointer("/data/callId")
-                    .and_then(Value::as_str)
-                    .filter(|id| valid_perception_id(id))
-                    .ok_or(invalid.clone())?;
-                if event.pointer("/data/name").and_then(Value::as_str) != Some(MEMORY_TOOL)
-                    || self.pending.is_some()
-                    || self.used_calls.iter().any(|used| used == id)
-                    || self.used_calls.len() >= MAX_MEMORY_CALLS
-                {
-                    return Err(invalid);
-                }
-                let query = event
-                    .pointer("/data/arguments")
-                    .and_then(Value::as_str)
-                    .filter(|args| args.len() <= MAX_MEMORY_QUERY_BYTES * 6 + 64)
-                    .and_then(|args| serde_json::from_str::<MemoryToolArguments>(args).ok())
-                    .map(|args| args.query)
-                    .filter(|query| {
-                        !query.trim().is_empty() && query.len() <= MAX_MEMORY_QUERY_BYTES
-                    })
-                    .ok_or(invalid)?;
-                self.used_calls.push(id.into());
-                self.pending = Some(BridgeCall {
-                    call_id: id.into(),
-                    step,
-                    query,
-                    result: None,
-                });
-                Ok(())
-            }
-            "tool/result" => {
-                let call = self.pending.take().ok_or(invalid.clone())?;
-                let message = event.pointer("/data/message").ok_or(invalid.clone())?;
-                if call.step != step
-                    || message.get("toolCallId").and_then(Value::as_str) != Some(&call.call_id)
-                    || message
-                        .get("isError")
-                        .is_some_and(|error| error.as_bool() != Some(false))
-                {
-                    return Err(invalid);
-                }
-                let [content] = message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .ok_or(invalid.clone())?
-                else {
-                    return Err(invalid);
-                };
-                let result = content
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .filter(|text| text.len() <= MAX_MEMORY_RESULT_BYTES)
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
-                if content.get("type").and_then(Value::as_str) != Some("text")
-                    || result.is_none()
-                    || result != call.result
-                {
-                    return Err(invalid);
-                }
-                Ok(())
-            }
-            _ => Err(invalid),
-        }
-    }
-
-    fn accept_request(
-        &mut self,
-        frame: &Value,
-        request: &EngineRequest,
-        current_session: Option<&str>,
-        active: Option<AttemptRef>,
-    ) -> Result<(String, EngineMemoryRequest), ProviderError> {
-        let invalid = ProviderError::UnmediatedRequest;
-        let id = frame
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| valid_perception_id(id))
-            .ok_or(invalid.clone())?;
-        let call = self.pending.as_ref().ok_or(invalid.clone())?;
-        let params = frame
-            .get("params")
-            .and_then(Value::as_object)
-            .ok_or(invalid.clone())?;
-        if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || frame.get("method").and_then(Value::as_str) != Some("aelia/memory-investigate")
-            || params.len() != 3
-            || current_session != Some(request.session_id.as_str())
-            || active != Some(request.attempt)
-            || params.get("sessionId").and_then(Value::as_str) != current_session
-            || params.get("callId").and_then(Value::as_str) != Some(call.call_id.as_str())
-            || params.get("query").and_then(Value::as_str) != Some(call.query.as_str())
-            || call.result.is_some()
-            || self.used_requests.iter().any(|used| used == id)
-        {
-            return Err(invalid);
-        }
-        self.used_requests.push(id.into());
-        Ok((
-            id.into(),
-            EngineMemoryRequest {
-                attempt: request.attempt,
-                session_id: request.session_id.clone(),
-                call_id: call.call_id.clone(),
-                query: call.query.clone(),
-            },
-        ))
-    }
-}
-
-fn memory_result(outcome: EngineMemoryOutcome) -> Value {
-    let mut evidence = Vec::new();
-    let status = match outcome {
-        EngineMemoryOutcome::Evidence(items) => {
-            if items.is_empty() || items.len() > MemoryReadBudget::MAX_ITEMS {
-                return memory_result(EngineMemoryOutcome::Unavailable);
-            }
-            let mut remaining = MAX_MEMORY_RESULT_BYTES;
-            for item in items {
-                let source = item.provenance;
-                let Some(next) = remaining.checked_sub(item.text.len()) else {
-                    return memory_result(EngineMemoryOutcome::BudgetExhausted);
-                };
-                if item.text.trim().is_empty()
-                    || !valid_perception_id(&source.source_id)
-                    || !valid_perception_id(&source.scope)
-                    || source.source_revision == 0
-                {
-                    return memory_result(EngineMemoryOutcome::Unavailable);
-                }
-                remaining = next;
-                evidence.push(json!({"text": item.text, "provenance": {
-                    "source_id": source.source_id, "source_revision": source.source_revision.to_string(),
-                    "deletion_generation": source.deletion_generation.to_string(), "scope": source.scope,
-                }}));
-            }
-            "evidence"
-        }
-        EngineMemoryOutcome::Empty => "empty",
-        EngineMemoryOutcome::Denied => "denied",
-        EngineMemoryOutcome::Unavailable => "unavailable",
-        EngineMemoryOutcome::StaleAttempt => "stale_attempt",
-        EngineMemoryOutcome::Deadline => "deadline",
-        EngineMemoryOutcome::BudgetExhausted => "budget_exhausted",
-    };
-    let result = json!({"status": status, "evidence": evidence});
-    if result.to_string().len() > MAX_MEMORY_RESULT_BYTES {
-        return memory_result(EngineMemoryOutcome::BudgetExhausted);
-    }
-    result
 }
 
 fn request_deadline(
@@ -547,7 +363,7 @@ impl DshSessionClient {
     fn spawn_pinned_live(
         config: DshSessionConfig,
         bridge_patch: Option<&std::path::Path>,
-        endpoint: &super::llm_gateway::GatewayEndpoint,
+        endpoint: &crate::inference::gateway::GatewayEndpoint,
         caller_key: &str,
     ) -> Result<Self, ProviderError> {
         Self::validate_probe(&config)?;
@@ -614,9 +430,10 @@ impl DshSessionClient {
                 .as_ref()
                 .and_then(|path| std::fs::read(path).ok())
                 .as_deref()
-                != Some(include_bytes!(
-                    "../../../../deploy/dsh/isolation-probe.patch.yml"
-                ))
+                != Some(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../deploy/dsh/isolation-probe.patch.yml"
+                )))
         {
             return Err(ProviderError::InvalidRequest);
         }
@@ -651,13 +468,17 @@ impl DshSessionClient {
         if let Some(patch) = bridge_patch
             && (!patch.is_absolute()
                 || std::fs::read(patch).ok().as_deref()
-                    != Some(include_bytes!(
-                        "../../../../deploy/dsh/mediation-probe.patch.yml"
-                    ))
+                    != Some(include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../deploy/dsh/mediation-probe.patch.yml"
+                    )))
                 || std::fs::read(patch.with_file_name("memory-bridge.mjs"))
                     .ok()
                     .as_deref()
-                    != Some(include_bytes!("../../../../deploy/dsh/memory-bridge.mjs")))
+                    != Some(include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../deploy/dsh/memory-bridge.mjs"
+                    ))))
         {
             return Err(ProviderError::InvalidRequest);
         }
@@ -703,7 +524,10 @@ impl DshSessionClient {
                 .as_ref()
                 .ok_or(ProviderError::InvalidRequest)?
                 .with_file_name("qwen4.patch.yml");
-            let template = include_str!("../../../../deploy/dsh/qwen4.patch.yml");
+            let template = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../deploy/dsh/qwen4.patch.yml"
+            ));
             if std::fs::read(&patch).ok().as_deref() != Some(template.as_bytes()) {
                 return Err(ProviderError::InvalidRequest);
             }
@@ -844,7 +668,7 @@ impl DshSessionClient {
     pub fn spawn_live(
         config: DshSessionConfig,
         bridge_patch: &std::path::Path,
-        endpoint: &super::llm_gateway::GatewayEndpoint,
+        endpoint: &crate::inference::gateway::GatewayEndpoint,
         caller_key: &str,
     ) -> Result<Self, ProviderError> {
         Self::spawn_pinned_live(config, Some(bridge_patch), endpoint, caller_key)
@@ -972,49 +796,6 @@ impl DshSessionClient {
         }
     }
 
-    fn answer_memory_request(
-        &mut self,
-        frame: &Value,
-        request: &EngineRequest,
-        deadline: Instant,
-        bridge: &mut BridgeTurn,
-        capabilities: &mut Option<&mut dyn CapabilitySink>,
-    ) -> Result<(), ProviderError> {
-        let (id, memory) = bridge.accept_request(
-            frame,
-            request,
-            self.current_session.as_deref(),
-            self.last_attempt,
-        )?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let remaining = remaining.min(MAX_MEMORY_WAIT);
-        if remaining.is_zero() {
-            return Err(ProviderError::Ambiguous);
-        }
-        let started = Instant::now();
-        let outcome = capabilities
-            .as_deref_mut()
-            .map_or(EngineMemoryOutcome::Denied, |sink| {
-                sink.investigate(memory, remaining)
-            });
-        if Instant::now() >= deadline {
-            return Err(ProviderError::Ambiguous);
-        }
-        let result = memory_result(if started.elapsed() >= remaining {
-            EngineMemoryOutcome::Deadline
-        } else {
-            outcome
-        });
-        self.send(&json!({"jsonrpc":"2.0","id":id,"result":result}))
-            .map_err(|_| ProviderError::Ambiguous)?;
-        bridge
-            .pending
-            .as_mut()
-            .ok_or(ProviderError::UnmediatedRequest)?
-            .result = Some(result);
-        Ok(())
-    }
-
     fn request_with_events(
         &mut self,
         request: &EngineRequest,
@@ -1125,7 +906,7 @@ impl DshSessionClient {
                         if tool_event {
                             bridge.observe_tool(event, kind)?;
                         }
-                        if kind == "turn/end" && bridge.pending.is_some() {
+                        if kind == "turn/end" && bridge.has_pending_call() {
                             return Err(ProviderError::UnmediatedRequest);
                         }
                         if matches!(kind, "assistant/message" | "turn/end") {
@@ -1486,214 +1267,5 @@ impl DshSessionClient {
 impl Drop for DshSessionClient {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod bridge_tests {
-    use super::*;
-    use aelia_domain::{EntityId, TaskId};
-
-    fn request() -> EngineRequest {
-        EngineRequest {
-            attempt: AttemptRef {
-                task_id: TaskId(5),
-                attempt_id: 2,
-                fence: 3,
-            },
-            entity: EntityId::new("fixture"),
-            session_id: "bridge-session".into(),
-            system_prompt: Some("test rules".into()),
-            prompt: "test".into(),
-            context_ref: "bridge:2".into(),
-            identity_revision: 2,
-            state_revision: 2,
-            deadline_unix_ms: u64::MAX,
-            max_output_tokens: 256,
-        }
-    }
-
-    fn call(id: &str, name: &str, arguments: &str) -> Value {
-        json!({"data":{"turn":1,"step":1,"callId":id,"name":name,"arguments":arguments}})
-    }
-
-    fn callback(id: &str, call_id: &str) -> Value {
-        json!({"jsonrpc":"2.0","id":id,"method":"aelia/memory-investigate","params":{
-            "callId":call_id,"sessionId":"bridge-session","query":"recall"
-        }})
-    }
-
-    fn observed(bridge: &mut BridgeTurn, id: &str) -> Result<(), ProviderError> {
-        bridge.observe_tool(&call(id, MEMORY_TOOL, r#"{"query":"recall"}"#), "tool/call")
-    }
-
-    fn result(id: &str, step: u64, result: &Value) -> Value {
-        json!({"data":{"turn":1,"step":step,"message":{"toolCallId":id,"content":[{
-            "type":"text","text":result.to_string()
-        }]}}})
-    }
-
-    #[test]
-    fn memory_bridge_requires_exact_callback_and_task_fence() {
-        let request = request();
-        let mut bridge = BridgeTurn::default();
-        let expected = callback("rpc-1", "call-1");
-        let active = Some(request.attempt);
-        let sid = Some(request.session_id.as_str());
-        assert_eq!(
-            bridge
-                .accept_request(&expected, &request, sid, active)
-                .err(),
-            Some(ProviderError::UnmediatedRequest)
-        );
-        observed(&mut bridge, "call-1").unwrap();
-        for (path, value) in [
-            ("/method", json!("approval/request")),
-            ("/id", json!(1)),
-            ("/params/sessionId", json!("other-session")),
-            ("/params/callId", json!("other-call")),
-            ("/params/query", json!("different query")),
-            (
-                "/params",
-                json!({"callId":"call-1","sessionId":"bridge-session","query":"recall","bank":"other"}),
-            ),
-        ] {
-            let mut wrong = expected.clone();
-            *wrong.pointer_mut(path).unwrap() = value;
-            assert_eq!(
-                bridge.accept_request(&wrong, &request, sid, active).err(),
-                Some(ProviderError::UnmediatedRequest),
-                "{path}"
-            );
-        }
-        for stale in [
-            None,
-            Some(AttemptRef {
-                fence: 4,
-                ..request.attempt
-            }),
-            Some(AttemptRef {
-                attempt_id: 1,
-                ..request.attempt
-            }),
-        ] {
-            assert_eq!(
-                bridge.accept_request(&expected, &request, sid, stale).err(),
-                Some(ProviderError::UnmediatedRequest)
-            );
-        }
-        assert_eq!(
-            bridge
-                .accept_request(&expected, &request, Some("old-session"), active)
-                .err(),
-            Some(ProviderError::UnmediatedRequest)
-        );
-        let (id, admitted) = bridge
-            .accept_request(&expected, &request, sid, active)
-            .unwrap();
-        assert_eq!(id, "rpc-1");
-        assert_eq!(admitted.attempt, request.attempt);
-        assert_eq!(admitted.session_id, request.session_id);
-        assert_eq!(admitted.call_id, "call-1");
-        assert_eq!(admitted.query, "recall");
-        assert_eq!(
-            bridge
-                .accept_request(&expected, &request, sid, active)
-                .err(),
-            Some(ProviderError::UnmediatedRequest)
-        );
-        let denial = memory_result(EngineMemoryOutcome::Denied);
-        bridge.pending.as_mut().unwrap().result = Some(denial.clone());
-        assert_eq!(
-            bridge
-                .accept_request(&callback("rpc-2", "call-1"), &request, sid, active)
-                .err(),
-            Some(ProviderError::UnmediatedRequest)
-        );
-        bridge
-            .observe_tool(&result("call-1", 1, &denial), "tool/result")
-            .unwrap();
-        assert_eq!(
-            observed(&mut bridge, "call-1"),
-            Err(ProviderError::UnmediatedRequest)
-        );
-        observed(&mut bridge, "call-2").unwrap();
-        assert_eq!(
-            bridge
-                .accept_request(&callback("rpc-1", "call-2"), &request, sid, active)
-                .err(),
-            Some(ProviderError::UnmediatedRequest)
-        );
-    }
-
-    #[test]
-    fn memory_bridge_refuses_unexpected_tools_and_argument_or_call_overflow() {
-        let mut bridge = BridgeTurn::default();
-        let oversized = json!({"query":"é".repeat(MAX_MEMORY_QUERY_BYTES / 2 + 1)}).to_string();
-        for (name, args) in [
-            ("bash", r#"{"query":"recall"}"#),
-            (MEMORY_TOOL, r#"{"query":"recall","scope":"other"}"#),
-            (MEMORY_TOOL, r#"{"query":"a","query":"b"}"#),
-            (MEMORY_TOOL, r#"{"query":"  "}"#),
-            (MEMORY_TOOL, oversized.as_str()),
-        ] {
-            assert_eq!(
-                bridge.observe_tool(&call("call-1", name, args), "tool/call"),
-                Err(ProviderError::UnmediatedRequest)
-            );
-            assert!(bridge.pending.is_none());
-        }
-        let empty = memory_result(EngineMemoryOutcome::Empty);
-        for index in 0..MAX_MEMORY_CALLS {
-            let id = format!("call-{index}");
-            observed(&mut bridge, &id).unwrap();
-            assert_eq!(
-                observed(&mut bridge, "parallel-call"),
-                Err(ProviderError::UnmediatedRequest)
-            );
-            bridge.pending.as_mut().unwrap().result = Some(empty.clone());
-            bridge
-                .observe_tool(&result(&id, 1, &empty), "tool/result")
-                .unwrap();
-        }
-        assert_eq!(
-            observed(&mut bridge, "too-many"),
-            Err(ProviderError::UnmediatedRequest)
-        );
-    }
-
-    #[test]
-    fn memory_bridge_rejects_late_missing_or_mismatched_native_results() {
-        let denial = memory_result(EngineMemoryOutcome::Denied);
-        let mut failed = result("call-1", 1, &denial);
-        failed["data"]["message"]["isError"] = json!(true);
-        for wrong in [
-            result("old-call", 1, &denial),
-            result("call-1", 2, &denial),
-            result("call-1", 1, &memory_result(EngineMemoryOutcome::Empty)),
-            failed,
-        ] {
-            let mut bridge = BridgeTurn::default();
-            assert_eq!(
-                bridge.observe_tool(&wrong, "tool/result"),
-                Err(ProviderError::UnmediatedRequest)
-            );
-            observed(&mut bridge, "call-1").unwrap();
-            bridge.pending.as_mut().unwrap().result = Some(denial.clone());
-            assert_eq!(
-                bridge.observe_tool(&wrong, "tool/result"),
-                Err(ProviderError::UnmediatedRequest)
-            );
-            assert_eq!(
-                bridge.observe_tool(&result("call-1", 1, &denial), "tool/result"),
-                Err(ProviderError::UnmediatedRequest)
-            );
-        }
-        let mut bridge = BridgeTurn::default();
-        observed(&mut bridge, "call-1").unwrap();
-        assert_eq!(
-            bridge.observe_tool(&result("call-1", 1, &denial), "tool/result"),
-            Err(ProviderError::UnmediatedRequest)
-        );
     }
 }

@@ -1,21 +1,31 @@
-use super::*;
+use super::{DecisionTokenizer, EXTENDED_DECISION_TOKENS, INITIAL_DECISION_TOKENS};
 use aelia_domain::{
-    DecisionAnswer, DecisionCriteria, DecisionPort, DecisionRequest, DecisionResponse,
-    SYSTEM_ONE_MODEL, valid_perception_id,
+    DecisionAnswer, DecisionCriteria, DecisionRequest, DecisionResponse, InferenceFailure,
+    InferenceFailureKind as Kind, InferenceUsage, RouteId, SYSTEM_ONE_MODEL, valid_perception_id,
 };
-use serde::de::{MapAccess, Visitor};
+use hyper::body::Bytes;
+use serde::{
+    Deserialize,
+    de::{MapAccess, Visitor},
+};
+use serde_json::json;
+use std::collections::BTreeMap;
 
 const TOLERANCE: f64 = 1e-5;
-const MAX_DECISION_BYTES: usize = 2 * 1024 * 1024;
-const PROVIDER_FRAMING_RESERVE: usize = 1024;
+pub(in crate::inference) const MAX_DECISION_BYTES: usize = 2 * 1024 * 1024;
+pub(in crate::inference) const PROVIDER_FRAMING_RESERVE: usize = 1024;
 
 #[derive(Clone)]
 pub struct DecisionContextBudget {
     tokenizer: DecisionTokenizer,
-    limit: usize,
+    pub(in crate::inference) limit: usize,
 }
 
 impl DecisionContextBudget {
+    pub(in crate::inference) fn new(tokenizer: DecisionTokenizer, limit: usize) -> Self {
+        Self { tokenizer, limit }
+    }
+
     pub fn initial(&self) -> usize {
         self.limit.min(INITIAL_DECISION_TOKENS)
     }
@@ -27,175 +37,34 @@ impl DecisionContextBudget {
     pub fn text_tokens(&self, text: &str) -> Result<usize, InferenceFailure> {
         self.tokenizer
             .count(text)
-            .map_err(|detail| failure(Kind::InvalidRequest, detail))
+            .map_err(|detail| InferenceFailure {
+                kind: Kind::InvalidRequest,
+                detail,
+                upstream_status: None,
+                may_have_executed: false,
+            })
     }
 
     pub fn request_tokens(&self, request: &DecisionRequest) -> Result<usize, InferenceFailure> {
         self.wire_tokens(&encode(request)?)
     }
 
-    fn wire_tokens(&self, wire: &[u8]) -> Result<usize, InferenceFailure> {
+    pub(in crate::inference) fn wire_tokens(&self, wire: &[u8]) -> Result<usize, InferenceFailure> {
         let encoded = std::str::from_utf8(wire).map_err(|_| invalid_request())?;
         Ok(self.text_tokens(encoded)? + PROVIDER_FRAMING_RESERVE)
     }
 }
 
-pub(super) fn route(
-    config: &RouteConfig,
-    tokenizer: DecisionTokenizer,
-    allow_remote: bool,
-) -> Result<Route, String> {
-    let invalid = || "cognitive.decision requires the bounded System One model route".to_owned();
-    let base = config.base_url.as_deref().ok_or_else(invalid)?;
-    let mut endpoint = Url::parse(base).map_err(|_| invalid())?;
-    let loopback = endpoint.host_str().is_some_and(|host| {
-        host.trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !config.is_enabled()
-        || config.model.as_deref() != Some(SYSTEM_ONE_MODEL)
-        || config.streaming
-        || config.max_output_tokens.is_some()
-        || config.fallback_route.is_some()
-        || config.context_tokens.is_some_and(|limit| {
-            !(INITIAL_DECISION_TOKENS as u64..=DECISION_MODEL_CEILING as u64).contains(&limit)
-        })
-        || config.deadline_ms == 0
-        || !(1..=MAX_CONNECTIONS as u64).contains(&config.concurrency)
-        || config.modalities.iter().any(|mode| *mode != Modality::Text)
-        || endpoint.host().is_none()
-        || !matches!(endpoint.scheme(), "http" | "https")
-        || endpoint.password().is_some()
-        || !endpoint.username().is_empty()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-        || endpoint.path().trim_end_matches('/') != "/v1"
-        || (!loopback && (config.locality != Locality::Remote || !allow_remote))
-        || super::super::transport::resolve_secret(&config.secret_ref).is_none()
-    {
-        return Err(invalid());
-    }
-    endpoint.set_path("/v1/systemone");
-    Ok(Route {
-        id: RouteId::CognitiveDecision,
-        endpoint,
-        model: SYSTEM_ONE_MODEL.into(),
-        config: config.clone(),
-        reasoning: ReasoningEffort::None,
-        developer_role: false,
-        decision_budget: Some(DecisionContextBudget {
-            tokenizer,
-            limit: config
-                .context_tokens
-                .map_or(DECISION_MODEL_CEILING, |limit| limit as usize),
-        }),
-        slots: Arc::new(Semaphore::new(config.concurrency as usize)),
-        rejected: Default::default(),
-    })
-}
-
-impl DecisionPort for LlmGateway {
-    async fn decide(
-        &self,
-        request: DecisionRequest,
-        deadline: Instant,
-        cancelled: impl std::future::Future<Output = ()> + Send,
-    ) -> Result<DecisionResponse, InferenceFailure> {
-        let route = self
-            .routes
-            .get(&request.route)
-            .filter(|route| route.id == RouteId::CognitiveDecision)
-            .ok_or_else(|| failure(Kind::UnconfiguredRoute, "decision route unavailable"))?;
-        let mut trace = Trace::new(InferenceCaller::Cognition, route);
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(route.config.deadline_ms));
-        let mut result = if timeout.is_zero() {
-            Err(failure(Kind::Timeout, "decision deadline expired"))
-        } else {
-            tokio::select! {
-                biased;
-                () = cancelled => Err(failure(Kind::Cancelled, "decision cancelled")),
-                response = tokio::time::timeout(timeout, exchange(self, route, &request, &mut trace)) => {
-                    response.unwrap_or_else(|_| Err(failure(Kind::Timeout, "decision deadline expired")))
-                }
-            }
-        };
-        if let Err(error) = &mut result {
-            error.may_have_executed |=
-                trace.dispatched && matches!(error.kind, Kind::Timeout | Kind::Cancelled);
-        }
-        if let Ok(response) = &result {
-            trace.usage = response.usage;
-            trace.reported_cost = response.reported_cost;
-        }
-        trace.end(
-            result
-                .as_ref()
-                .err()
-                .map_or("ok", |error| label(error.kind)),
-        );
-        result
+pub(in crate::inference) fn invalid_request() -> InferenceFailure {
+    InferenceFailure {
+        kind: Kind::InvalidRequest,
+        detail: "invalid or oversized decision request",
+        upstream_status: None,
+        may_have_executed: false,
     }
 }
 
-async fn exchange(
-    gateway: &LlmGateway,
-    route: &Route,
-    request: &DecisionRequest,
-    trace: &mut Trace,
-) -> Result<DecisionResponse, InferenceFailure> {
-    let budget = route.decision_budget.as_ref().ok_or_else(invalid_request)?;
-    let payload = encode(request)?;
-    let tokens = budget.wire_tokens(&payload)?;
-    trace.decision_wire_tokens = Some(tokens - PROVIDER_FRAMING_RESERVE);
-    if tokens > budget.limit {
-        return Err(failure(
-            Kind::InvalidRequest,
-            "decision request exceeds model token ceiling",
-        ));
-    }
-    let _permit = route
-        .slots
-        .try_acquire()
-        .map_err(|_| failure(Kind::Busy, "decision route busy"))?;
-    let response = gateway.send(route, payload, trace).await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(classify_status(
-            status,
-            &collect(response, 16 * 1024).await.unwrap_or_default(),
-        ));
-    }
-    if response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| v.split(';').next() != Some("application/json"))
-    {
-        return Err(invalid_response());
-    }
-    decode(request, &collect(response, MAX_DECISION_BYTES).await?)
-}
-
-impl LlmGateway {
-    pub fn decision_context_budget(&self) -> Option<DecisionContextBudget> {
-        self.routes
-            .get(&RouteId::CognitiveDecision)?
-            .decision_budget
-            .clone()
-    }
-}
-
-fn invalid_request() -> InferenceFailure {
-    failure(
-        Kind::InvalidRequest,
-        "invalid or oversized decision request",
-    )
-}
-
-fn encode(request: &DecisionRequest) -> Result<Bytes, InferenceFailure> {
+pub(in crate::inference) fn encode(request: &DecisionRequest) -> Result<Bytes, InferenceFailure> {
     let invalid = invalid_request;
     if request.route != RouteId::CognitiveDecision
         || request.model != SYSTEM_ONE_MODEL
@@ -251,11 +120,13 @@ fn encode(request: &DecisionRequest) -> Result<Bytes, InferenceFailure> {
     Ok(bytes.into())
 }
 
-fn invalid_response() -> InferenceFailure {
-    after_dispatch(
-        Kind::InvalidResponse,
-        "invalid or incomplete System One answer",
-    )
+pub(in crate::inference) fn invalid_response() -> InferenceFailure {
+    InferenceFailure {
+        kind: Kind::InvalidResponse,
+        detail: "invalid or incomplete System One answer",
+        upstream_status: None,
+        may_have_executed: true,
+    }
 }
 
 struct UniqueMap<T>(BTreeMap<String, T>);
@@ -327,7 +198,10 @@ fn distribution(values: &BTreeMap<String, f64>) -> bool {
         && (values.values().sum::<f64>() - 1.0).abs() <= TOLERANCE
 }
 
-fn decode(request: &DecisionRequest, bytes: &[u8]) -> Result<DecisionResponse, InferenceFailure> {
+pub(in crate::inference) fn decode(
+    request: &DecisionRequest,
+    bytes: &[u8],
+) -> Result<DecisionResponse, InferenceFailure> {
     let WireResponse {
         id,
         model,
@@ -464,7 +338,10 @@ fn decode(request: &DecisionRequest, bytes: &[u8]) -> Result<DecisionResponse, I
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aelia_domain::DecisionQuestion;
+    use crate::inference::gateway::LlmGateway;
+    use aelia_domain::{DecisionPort, DecisionQuestion, Locality, RouteConfig};
+    use serde_json::Value;
+    use std::time::{Duration, Instant};
 
     fn request() -> DecisionRequest {
         DecisionRequest {
@@ -523,7 +400,7 @@ mod tests {
         )
         .unwrap_or_else(|_| panic!("invalid live config"));
         let primary = config.engine.route(RouteId::AgentPrimary);
-        let origin = crate::provider::session_client::LIVE_GATEWAY;
+        let origin = crate::engine::dsharness::session::LIVE_GATEWAY;
         assert!(primary.base_url.as_deref() == Some(origin));
         let route = RouteConfig {
             enabled: true,

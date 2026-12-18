@@ -1,5 +1,6 @@
-use super::{HindsightConfig, ProviderTransport};
+use super::HindsightConfig;
 use crate::storage::{MemoryJob, MemoryJobResult, MemoryWorkKind, SqliteStore};
+use crate::transport::ProviderTransport;
 use aelia_core::ports::memory::MemoryKernel;
 use aelia_domain::{
     CommitError, MemoryBinding, MemoryReadBudget, ProviderError, RecalledEvidence,

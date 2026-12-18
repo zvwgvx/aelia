@@ -1,4 +1,7 @@
 use super::*;
+use aelia_domain::{
+    InferenceMessage, InferenceOutput, InferencePort, InferenceRequest, InferenceRole,
+};
 use std::sync::Mutex;
 
 const MODEL: &str = "test-model";
@@ -50,6 +53,13 @@ impl Fixture {
                                             seen.store(true, Ordering::Relaxed);
                                             std::future::pending::<()>().await;
                                             unreachable!();
+                                        }
+                                        Some("stalled stream") => {
+                                            use futures_util::StreamExt;
+                                            let frames = futures_util::stream::once(async {
+                                                Ok(hyper::body::Frame::data(Bytes::from_static(b": ready\n\n")))
+                                            }).chain(futures_util::stream::pending());
+                                            reply(StatusCode::OK, "text/event-stream", http_body_util::StreamBody::new(frames).boxed_unsync())
                                         }
                                         Some("refusal") => reply(StatusCode::UNPROCESSABLE_ENTITY, "application/json", full(Bytes::from_static(b"{\"error\":{\"message\":\"input rejected by content safety screening\",\"private\":\"not to log\"}}"))),
                                         Some("rate limit") => {
@@ -286,6 +296,62 @@ async fn exact_wire_roundtrip_and_lane_authority() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, payload);
     assert_eq!(got[0].1, "Bearer provider-secret-for-loopback-test");
+}
+
+#[tokio::test]
+async fn relay_distinguishes_a_pre_header_timeout_from_an_interrupted_sse_body() {
+    let fixture = Fixture::start();
+    let base = format!("http://{}/v1", fixture.upstream.address);
+    let (agent, _key) = provider_config(&base, 8192, true);
+    let gateway = LlmGateway::new([profile(RouteId::AgentPrimary, &agent)], false).unwrap();
+    let endpoint = GatewayEndpoint::start(
+        gateway,
+        0,
+        vec![
+            GatewayIngress::new(
+                InferenceCaller::Dsharness,
+                RouteId::AgentPrimary,
+                AGENT_KEY.into(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let url = format!(
+        "{}/chat/completions",
+        endpoint.base_url(InferenceCaller::Dsharness)
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let submit =
+        |text: &str| {
+            client
+            .post(&url)
+            .bearer_auth(AGENT_KEY)
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({"model": MODEL, "reasoning_effort": "high", "max_completion_tokens": 8192,
+                "messages": [{"role": "user", "content": text}], "stream": true}).to_string())
+            .send()
+        };
+    let timeout = submit("timeout").await.unwrap();
+    assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body: Value = serde_json::from_str(&timeout.text().await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "timeout");
+    assert_eq!(body["error"]["upstream_status"], Value::Null);
+    assert_eq!(body["error"]["may_have_executed"], true);
+
+    let mut streamed = submit("stalled stream").await.unwrap();
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(streamed.headers()[CONTENT_TYPE], "text/event-stream");
+    assert_eq!(streamed.chunk().await.unwrap().unwrap(), ": ready\n\n");
+    let interrupted = streamed.chunk().await.unwrap_err();
+    assert!(
+        !interrupted.is_timeout(),
+        "the relay should close the incomplete body before the client deadline"
+    );
+    assert_eq!(fixture.got.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

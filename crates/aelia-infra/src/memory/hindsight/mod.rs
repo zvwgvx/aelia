@@ -1,4 +1,6 @@
-use super::transport::{DeleteTransportError, ProviderTransport, resolve_secret};
+pub mod worker;
+
+use crate::transport::{DeleteTransportError, ProviderTransport, resolve_secret};
 use aelia_domain::{
     Capabilities, MemoryOperationOutcome, MemoryOperationStatus, MemoryReadBudget, Provenance,
     ProviderError, ProviderKind, RecalledEvidence, ReflectedEvidence, SecretRef,
@@ -321,7 +323,7 @@ impl HindsightConfig {
         self.delete_exact_document(transport, bank, source, false)
     }
 
-    pub(super) fn delete_exact_document(
+    fn delete_exact_document(
         &self,
         transport: &dyn ProviderTransport,
         bank: &str,
@@ -485,7 +487,7 @@ impl HindsightConfig {
         )
     }
 
-    pub(super) fn recall_with_budget(
+    fn recall_with_budget(
         &self,
         transport: &dyn ProviderTransport,
         bank: &str,
@@ -640,7 +642,7 @@ impl HindsightConfig {
             .ok_or(ProviderError::ProvenanceMissing)
     }
 
-    pub(super) fn read_mental_model(
+    fn read_mental_model(
         &self,
         transport: &dyn ProviderTransport,
         bank: &str,

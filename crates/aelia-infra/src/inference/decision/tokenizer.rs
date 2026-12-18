@@ -39,7 +39,7 @@ impl DecisionTokenizer {
     }
 
     #[cfg(test)]
-    pub(super) fn fixture() -> Self {
+    pub(in crate::inference) fn fixture() -> Self {
         let model = tokenizers::models::wordlevel::WordLevel::builder()
             .vocab([("[UNK]".into(), 0)].into_iter().collect())
             .unk_token("[UNK]".into())

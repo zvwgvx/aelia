@@ -1,4 +1,4 @@
-use super::transport::{HttpTransport, ProviderTransport, resolve_secret};
+use crate::transport::{HttpTransport, ProviderTransport, resolve_secret};
 use aelia_domain::{
     Capabilities, InferenceRoute, ProviderError, ProviderKind, ProviderRequest, ProviderResult,
     SecretRef,
