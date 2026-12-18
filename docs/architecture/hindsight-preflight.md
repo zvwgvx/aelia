@@ -58,7 +58,7 @@ Consequences for AELIA, recorded as the G-H1 isolation decision:
    AELIA's `HindsightConfig::retain_with_transport` already refuses when
    `provenance.scope != bank` or the configured bank differs, and recall
    rejects results whose `metadata.scope` differs from the requested bank
-   (`crates/aelia-infra/src/provider/hindsight.rs`).
+   (`crates/aelia-infra/src/memory/hindsight/mod.rs`).
 4. **Schema/tenant-per-scope requires a custom `TenantExtension`** (or a
    separate deployment/credential per scope). Until such an extension is
    deployed and probed, the decision is: **one bank per AELIA scope, one
