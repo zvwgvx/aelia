@@ -15,9 +15,9 @@ use aelia_domain::{
     ActorId, AttemptRef, Audience, CanonicalCommand, CapabilitySink, CognitionConfig,
     DecisionOutcome, DecisionReason, EngineCancelStatus, EngineCapabilities, EngineHealth,
     EngineMemoryOutcome, EngineMemoryRequest, EnginePort, EngineRequest, EngineResult, EntityId,
-    ExecutionBudget, MemoryBinding, MemoryOperationStatus, MemoryReadBudget, ParticipationDecision,
-    Provenance, ProviderError, RecalledEvidence, ReflectionProposal, Retention, TaskCommand,
-    TaskOutcome, TaskState,
+    ExecutionBudget, MemoryBinding, MemoryOperationStatus, MemoryReadBudget, MemorySourceTime,
+    ParticipationDecision, Provenance, ProviderError, RecalledEvidence, ReflectionProposal,
+    Retention, TaskCommand, TaskOutcome, TaskState,
 };
 use aelia_infra::storage::{MemoryJobResult, ParticipationCommit, SqliteStore};
 use std::cell::Cell;
@@ -387,6 +387,15 @@ fn mediated_recall_preserves_current_lineage_and_shares_attempt_budget() {
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].provenance, expected.provenance);
     assert_eq!(result[0].text, expected.text);
+    let source_time = result[0].time;
+    assert!(source_time.recorded_at_ms.is_some_and(|ms| ms > 2));
+    assert_eq!(
+        source_time,
+        MemorySourceTime {
+            recorded_at_ms: source_time.recorded_at_ms,
+            ..MemorySourceTime::default()
+        }
+    );
     assert!(matches!(
         sink.investigate(callback(attempt, "call-1"), limit),
         EngineMemoryOutcome::Denied
@@ -403,6 +412,56 @@ fn mediated_recall_preserves_current_lineage_and_shares_attempt_budget() {
     assert_eq!(reads.len(), 2);
     assert!(reads.iter().all(|budget| budget.max_recall_tokens == 8_192));
     assert_eq!(reads[1].max_items, reads[0].max_items - 1);
+}
+
+#[test]
+fn mediated_recall_charges_canonical_time_against_the_shared_byte_budget() {
+    let (controller, attempt, evidence) = running_investigation(true);
+    let request = bridge_request(&controller, attempt);
+    let binding = binding();
+    let measure = |entry: &RecalledEvidence| {
+        let canonical = controller
+            .store()
+            .current_memory_source(&binding, &entry.provenance)
+            .unwrap()
+            .unwrap();
+        canonical.approved_text.len()
+            + entry.provenance.source_id.len()
+            + canonical.time.render().unwrap().len()
+    };
+    let first_bytes = measure(&evidence[0]);
+    let second_bytes = measure(&evidence[1]);
+    let total = first_bytes + second_bytes - 1;
+    let (sent, reads) = std::sync::mpsc::channel();
+    let mut sink = TaskMemorySink::new(
+        controller,
+        ReadFixture(move |_: &str, budget: MemoryReadBudget, _: Duration| {
+            let call = usize::from(budget.max_bytes < total);
+            sent.send(budget.max_bytes).unwrap();
+            Ok(vec![evidence[call].clone()])
+        }),
+        binding,
+        &request,
+        MemoryReadBudget {
+            max_bytes: total,
+            ..MemoryReadBudget::EXTENDED
+        },
+        || 100,
+    )
+    .unwrap();
+    let timeout = Duration::from_millis(50);
+    assert!(matches!(
+        sink.investigate(callback(attempt, "call-1"), timeout),
+        EngineMemoryOutcome::Evidence(items) if items.len() == 1 && items[0].text == "Rafa reported intact"
+    ));
+    assert!(matches!(
+        sink.investigate(callback(attempt, "call-2"), timeout),
+        EngineMemoryOutcome::Empty
+    ));
+    assert_eq!(
+        reads.try_iter().collect::<Vec<_>>(),
+        [total, second_bytes - 1]
+    );
 }
 
 #[test]

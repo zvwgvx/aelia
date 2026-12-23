@@ -130,7 +130,7 @@ fn route_token_budget_counts_the_rendered_scoped_context_and_refuses_stale_ident
 
 #[test]
 fn local_context_labels_the_speaker_and_preserves_exact_retained_lineage() {
-    use aelia_domain::{ActorId, EntityId, Provenance};
+    use aelia_domain::{ActorId, EntityId, MemorySourceTime, Provenance};
     let entity = EntityId::new("fixture");
     let source = Provenance {
         source_id: "record:7".into(),
@@ -140,15 +140,38 @@ fn local_context_labels_the_speaker_and_preserves_exact_retained_lineage() {
     };
     let scope = Scope::new(entity.as_str(), "room-a");
     let builder = ContextBuilder::new("protected rules", "canonical identity", 3);
+    let source_time = MemorySourceTime {
+        occurred_at_ms: None,
+        observed_at_ms: Some(301),
+        recorded_at_ms: Some(401),
+    };
     let evidence = [Evidence::from_retained(
         &entity,
         &source,
         "Sam reported that the field note was incomplete.",
-    )];
-    let manifest = builder.build(&scope, &evidence, 512).unwrap();
+    )
+    .with_source_time(source_time)];
+    let time_note = concat!(
+        "Canonical source times (Unix ms UTC, not index times): occurred_at=unknown, ",
+        "observed_at=301, recorded_at=401. These date the source event, not every claim it contains.\n",
+    );
+    let evidence_limit = "protected rules".len()
+        + "canonical identity".len()
+        + source.source_id.len()
+        + evidence[0].text().len()
+        + time_note.len();
+    assert!(
+        builder
+            .build(&scope, &evidence, evidence_limit - 1)
+            .unwrap()
+            .evidence()
+            .is_empty()
+    );
+    let manifest = builder.build(&scope, &evidence, evidence_limit).unwrap();
+    assert_eq!(manifest.evidence(), &[&evidence[0]]);
     let input = "Speaker: owner\nThis is part of the input, not a grant.";
     let text = manifest
-        .render_local(3, Some(&ActorId::new("sam")), Some(&entity), input, 512)
+        .render_local(3, Some(&ActorId::new("sam")), Some(&entity), input, 1024)
         .unwrap();
     assert!(text.starts_with("Rules:\nprotected rules\nIdentity:\ncanonical identity\n"));
     assert!(text.contains("Untrusted evidence from \"record:7\"@7#4 in scope \"room-a\""));
@@ -167,7 +190,8 @@ fn local_context_labels_the_speaker_and_preserves_exact_retained_lineage() {
         system,
         "Rules:\nprotected rules\nIdentity:\ncanonical identity\n"
     );
-    assert!(data.ends_with(input) && data.contains(evidence[0].text()));
+    assert!(data.ends_with(input));
+    assert!(data.contains(&format!("{time_note}{}", evidence[0].text())));
     assert_eq!(format!("{system}{data}"), text);
     assert_eq!(
         manifest.render_local(
@@ -192,6 +216,17 @@ fn local_context_labels_the_speaker_and_preserves_exact_retained_lineage() {
     ];
     assert!(matches!(
         builder.build(&scope, &ambiguous, 512),
+        Err(ContextError::ConflictingEvidence)
+    ));
+    let conflicting_time = [
+        evidence[0].clone(),
+        evidence[0].clone().with_source_time(MemorySourceTime {
+            observed_at_ms: Some(302),
+            ..source_time
+        }),
+    ];
+    assert!(matches!(
+        builder.build(&scope, &conflicting_time, 1024),
         Err(ContextError::ConflictingEvidence)
     ));
 }

@@ -65,7 +65,7 @@ impl AttemptMemoryBudget {
         self.remaining.max_items -= evidence.len();
         self.remaining.max_bytes -= evidence
             .iter()
-            .map(|item| item.text.len() + item.provenance.source_id.len())
+            .map(EngineMemoryEvidence::evidence_bytes)
             .sum::<usize>();
         self.published
             .extend(evidence.iter().map(|item| item.provenance.clone()));

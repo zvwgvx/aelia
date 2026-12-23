@@ -165,7 +165,12 @@ fn memory_result(outcome: EngineMemoryOutcome) -> Value {
             let mut remaining = MAX_MEMORY_RESULT_BYTES;
             for item in items {
                 let source = item.provenance;
-                let Some(next) = remaining.checked_sub(item.text.len()) else {
+                let time = item.time.render();
+                let Some(next) = remaining.checked_sub(
+                    item.text
+                        .len()
+                        .saturating_add(time.as_ref().map_or(0, String::len)),
+                ) else {
                     return memory_result(EngineMemoryOutcome::BudgetExhausted);
                 };
                 if item.text.trim().is_empty()
@@ -176,7 +181,13 @@ fn memory_result(outcome: EngineMemoryOutcome) -> Value {
                     return memory_result(EngineMemoryOutcome::Unavailable);
                 }
                 remaining = next;
-                evidence.push(json!({"text": item.text, "provenance": {
+                let text = if let Some(mut time) = time {
+                    time.push_str(&item.text);
+                    time
+                } else {
+                    item.text
+                };
+                evidence.push(json!({"text": text, "provenance": {
                     "source_id": source.source_id, "source_revision": source.source_revision.to_string(),
                     "deletion_generation": source.deletion_generation.to_string(), "scope": source.scope,
                 }}));
@@ -245,7 +256,54 @@ impl DshSessionClient {
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
-    use aelia_domain::{EntityId, TaskId};
+    use aelia_domain::{EngineMemoryEvidence, EntityId, MemorySourceTime, Provenance, TaskId};
+
+    #[test]
+    fn memory_result_preserves_the_wire_shape_and_budgets_canonical_source_time() {
+        let mut item = EngineMemoryEvidence {
+            text: "Irin reported the latch was closed.".into(),
+            provenance: Provenance {
+                source_id: "fixture:17".into(),
+                source_revision: 17,
+                deletion_generation: 3,
+                scope: "fixture-bank".into(),
+            },
+            time: MemorySourceTime::default(),
+        };
+        let encode = |item| memory_result(EngineMemoryOutcome::Evidence(vec![item]));
+        let mut expected = json!({"status":"evidence","evidence":[{
+            "text":"Irin reported the latch was closed.",
+            "provenance":{
+                "source_id":"fixture:17","source_revision":"17","deletion_generation":"3",
+                "scope":"fixture-bank",
+            }
+        }]});
+        assert_eq!(encode(item.clone()), expected);
+        let overhead = expected.to_string().len() - item.text.len();
+        let time = MemorySourceTime {
+            occurred_at_ms: Some(501),
+            observed_at_ms: None,
+            recorded_at_ms: Some(509),
+        };
+        item.time = time;
+        expected["evidence"][0]["text"] = json!(concat!(
+            "Canonical source times (Unix ms UTC, not index times): occurred_at=501, ",
+            "observed_at=unknown, recorded_at=509. These date the source event, not every claim it contains.\n",
+            "Irin reported the latch was closed."
+        ));
+        assert_eq!(encode(item.clone()), expected);
+        item.text = "x".repeat(MAX_MEMORY_RESULT_BYTES - overhead);
+        item.time = MemorySourceTime::default();
+        assert_eq!(
+            encode(item.clone()).to_string().len(),
+            MAX_MEMORY_RESULT_BYTES
+        );
+        item.time = time;
+        assert_eq!(
+            encode(item),
+            json!({"status":"budget_exhausted","evidence":[]})
+        );
+    }
 
     fn request() -> EngineRequest {
         EngineRequest {

@@ -65,8 +65,9 @@ impl SqliteStore {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).map_err(db_error)?;
         tx.execute("INSERT INTO events(sequence,event_id,schema_version,kind,source,scope,state_revision,identity_revision,
-            approved_text,entity_id,retention_class,memory_eligible,content_history,provenance_ref,causation_id)
-            VALUES (?1,?2,1,'experience.recorded','core','local',?3,?4,?5,?6,?7,?8,1,?9,?9)",
+            approved_text,entity_id,retention_class,memory_eligible,content_history,provenance_ref,causation_id,ingested_at_ms)
+            VALUES (?1,?2,1,'experience.recorded','core','local',?3,?4,?5,?6,?7,?8,1,?9,?9,
+                CAST(round(unixepoch('subsec')*1000) AS INTEGER))",
             params![sequence, format!("{}:{sequence}", self.entity.as_str()), state_revision, identity_revision,
                 text, self.entity.as_str(), if indexed { "index_eligible" } else { "journal" }, indexed, source_id],
         ).map_err(db_error)?;
@@ -150,7 +151,8 @@ impl SqliteStore {
         tx.execute("UPDATE events SET source='local-presentation-experience',source_kind='approved_renderer_experience',
             approved_text=?1,retention_class='index_eligible',memory_eligible=1,content_history=1,
             provenance_ref=?2,causation_id=?2,verification='renderer_text_verified',task_ref=?3,task_attempt_ref=?4,
-            context_ref=(SELECT context_ref FROM events WHERE sequence=?5) WHERE sequence=?6",
+            (context_ref,observed_at)=(SELECT context_ref,observed_at FROM events WHERE sequence=?5),
+            ingested_at_ms=CAST(round(unixepoch('subsec')*1000) AS INTEGER) WHERE sequence=?6",
             params![text, receipt_ref, format!("task:{}", attempt.task_id.0),
                 format!("{}:{}:{}", attempt.task_id.0, attempt.attempt_id, attempt.fence), signed(receipt)?, sequence_sql],
         ).map_err(db_error)?;

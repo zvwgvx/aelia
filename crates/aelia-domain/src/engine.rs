@@ -181,6 +181,16 @@ pub struct EngineMemoryRequest {
 pub struct EngineMemoryEvidence {
     pub text: String,
     pub provenance: crate::Provenance,
+    pub time: crate::MemorySourceTime,
+}
+
+impl EngineMemoryEvidence {
+    pub fn evidence_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(self.provenance.source_id.len())
+            .saturating_add(self.time.render().map_or(0, |time| time.len()))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

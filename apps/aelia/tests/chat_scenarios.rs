@@ -276,6 +276,18 @@ fn chat_flush_records_one_canonical_local_receipt_without_retaining_the_reply() 
         (provenance, revision, generation),
         (format!("aelia:{receipt}"), source, 0)
     );
+    let (occurred, observed, recorded, acknowledged): (Option<i64>, Option<i64>, i64, i64) = conn
+        .query_row(
+            "SELECT e.occurred_at,e.observed_at,e.ingested_at_ms,r.observed_at
+             FROM events e JOIN events r ON r.sequence=?2 AND r.kind='presentation.acknowledged'
+             WHERE e.sequence=?1",
+            [source, receipt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(occurred, None);
+    assert_eq!(observed, Some(acknowledged));
+    assert!(acknowledged > 0 && recorded >= acknowledged);
     assert_eq!(
         conn.query_row(
             "SELECT count(*) FROM outbox WHERE destination='memory'",

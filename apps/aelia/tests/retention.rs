@@ -105,14 +105,21 @@ fn correction_replaces_a_local_source_once_without_expanding_retention() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let link: (String, String, bool) = conn
+    let link: (String, String, bool, Option<i64>, Option<i64>, i64) = conn
         .query_row(
-            "SELECT provenance_ref, retention_class, memory_eligible FROM events WHERE sequence=?1",
+            "SELECT provenance_ref,retention_class,memory_eligible,occurred_at,observed_at,ingested_at_ms
+             FROM events WHERE sequence=?1",
             [new as i64],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .unwrap();
-    assert_eq!(link, (format!("aelia:{old}"), "journal".into(), false));
+    let (provenance, class, eligible, occurred, observed, recorded) = link;
+    assert_eq!(
+        (provenance, class, eligible),
+        (format!("aelia:{old}"), "journal".into(), false)
+    );
+    assert_eq!((occurred, observed), (None, None));
+    assert!(recorded > 0);
 }
 
 #[test]

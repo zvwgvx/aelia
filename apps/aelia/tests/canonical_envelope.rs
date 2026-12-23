@@ -3,9 +3,10 @@ mod support;
 use aelia_core::ports::canonical::CanonicalStore;
 use aelia_domain::{
     CanonicalCommand, CommitError, CommitStatus, EntityId, EventDraft, EventPayload,
-    EventProvenance, EventScope, EventSource, OutboxJobSpec, RetentionClass, SourceEventIdentity,
+    EventProvenance, EventScope, EventSource, MemoryBinding, MemoryOperationStatus,
+    MemorySourceTime, OutboxJobSpec, RetentionClass, SourceEventIdentity,
 };
-use aelia_infra::storage::SqliteStore;
+use aelia_infra::storage::{MemoryJobResult, SqliteStore};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -120,31 +121,98 @@ fn duplicate_commit_returns_original_sequence_without_second_outbox_row() {
 #[test]
 fn retained_retry_ignores_local_timestamps_and_keeps_the_original_receipt() {
     let dir = TestDir::new();
-    let mut store = store(&dir);
+    let entity = EntityId::new("aelia");
+    let mut store = SqliteStore::open(&dir.0, &entity).unwrap();
+    let binding = MemoryBinding {
+        bank: "canonical-fixture-bank".into(),
+        conversation: None,
+        revision: 1,
+    };
+    store.bind_memory(&binding).unwrap();
     let command = experience_command(
         "timestamped",
-        "approved fixture",
+        "Irin reported the latch was closed.",
         RetentionClass::IndexEligible,
         "mem-timestamped",
     );
-    let first = store.commit(command.clone()).unwrap();
+    let first = store.commit(&command).unwrap();
     let mut retry = command;
     if let CanonicalCommand::Envelope { draft, .. } = &mut retry {
         draft.observed_at += 100;
         draft.ingested_at += 100;
     }
-    let duplicate = store.commit(retry).unwrap();
+    let duplicate = store.commit(&retry).unwrap();
     assert_eq!(duplicate.status, CommitStatus::Duplicate);
     assert_eq!(duplicate.sequence, first.sequence);
-    let conn = inspector(&dir);
-    let row: (i64, i64) = conn
-        .query_row(
-            "SELECT observed_at, (SELECT count(*) FROM outbox) FROM events",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+    assert_eq!(store.head().unwrap().pending_jobs, 1);
+    let job = store
+        .claim_memory_job(&binding, 8_000, 100)
+        .unwrap()
+        .unwrap();
+    let source = job.provenance().clone();
+    assert_eq!(Some(source.source_revision), first.sequence);
+    assert!(
+        store
+            .current_memory_source(&binding, &source)
+            .unwrap()
+            .is_none()
+    );
+    store
+        .finish_memory_job(
+            job,
+            MemoryJobResult::Retain {
+                operation_ref: "timestamped-operation".into(),
+                status: MemoryOperationStatus::Completed,
+            },
+            8_001,
         )
         .unwrap();
-    assert_eq!(row, (1_001, 1));
+    drop(store);
+    let mut store = SqliteStore::open(&dir.0, &entity).unwrap();
+    let evidence = store
+        .current_memory_source(&binding, &source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evidence.approved_text,
+        "Irin reported the latch was closed."
+    );
+    assert_eq!(
+        evidence.time,
+        MemorySourceTime {
+            occurred_at_ms: Some(1_000),
+            observed_at_ms: Some(1_001),
+            recorded_at_ms: Some(1_002),
+        }
+    );
+    for noncurrent in [
+        aelia_domain::Provenance {
+            scope: "other".into(),
+            ..source.clone()
+        },
+        aelia_domain::Provenance {
+            source_revision: source.source_revision + 1,
+            ..source.clone()
+        },
+        aelia_domain::Provenance {
+            deletion_generation: 1,
+            ..source.clone()
+        },
+    ] {
+        assert!(
+            store
+                .current_memory_source(&binding, &noncurrent)
+                .unwrap()
+                .is_none()
+        );
+    }
+    store.suppress_source(first.sequence.unwrap()).unwrap();
+    assert!(
+        store
+            .current_memory_source(&binding, &source)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

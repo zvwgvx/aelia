@@ -129,10 +129,14 @@ fn owner_reflect_memory(args: impl Iterator<Item = std::ffi::OsString>) -> ExitC
             .evidence
             .iter()
             .map(|source| {
-                let text = store
-                    .current_memory_source_text(&binding, source)?
+                let canonical = store
+                    .current_memory_source(&binding, source)?
                     .ok_or(CommitError::Unavailable)?;
-                Ok(serde_json::json!({ "provenance": source, "approved_text": text }))
+                Ok(serde_json::json!({
+                    "provenance": source,
+                    "approved_text": canonical.approved_text,
+                    "source_time": canonical.time,
+                }))
             })
             .collect::<Result<Vec<_>, CommitError>>()?;
         let output = serde_json::json!({

@@ -80,6 +80,7 @@ impl<E: EnginePort> Controller<E> {
                     &item.provenance,
                     &item.text,
                 )
+                .with_source_time(item.time)
             })
             .collect())
     }
@@ -138,28 +139,30 @@ impl<E: EnginePort> Controller<E> {
             {
                 continue;
             }
-            let Some(text) = self
+            let Some(current) = self
                 .store
-                .current_memory_source_text(binding, &source)
+                .current_memory_source(binding, &source)
                 .map_err(|_| ProviderError::Unavailable)?
             else {
                 continue;
             };
-            let size = text.len().saturating_add(source.source_id.len());
+            let item = aelia_domain::EngineMemoryEvidence {
+                text: current.approved_text,
+                provenance: source,
+                time: current.time,
+            };
+            let size = item.evidence_bytes();
             if size > available
                 || !seen.insert((
-                    source.source_id.clone(),
-                    source.source_revision,
-                    source.deletion_generation,
+                    item.provenance.source_id.clone(),
+                    item.provenance.source_revision,
+                    item.provenance.deletion_generation,
                 ))
             {
                 continue;
             }
             available -= size;
-            evidence.push(aelia_domain::EngineMemoryEvidence {
-                text,
-                provenance: source,
-            });
+            evidence.push(item);
         }
         Ok(evidence)
     }

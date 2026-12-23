@@ -2,7 +2,10 @@ use crate::storage::{
     SqliteStore,
     perception::ingress::{db_error, ensure_unpaused, signed},
 };
-use aelia_domain::{CommitError, MemoryBinding, MemoryOperationStatus, Provenance};
+use aelia_domain::{
+    CommitError, CurrentMemorySource, MemoryBinding, MemoryOperationStatus, MemorySourceTime,
+    Provenance,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
@@ -459,13 +462,26 @@ impl SqliteStore {
         binding: &MemoryBinding,
         provenance: &Provenance,
     ) -> Result<Option<String>, CommitError> {
+        Ok(self
+            .current_memory_source(binding, provenance)?
+            .map(|source| source.approved_text))
+    }
+
+    pub fn current_memory_source(
+        &self,
+        binding: &MemoryBinding,
+        provenance: &Provenance,
+    ) -> Result<Option<CurrentMemorySource>, CommitError> {
         validate_binding(&self.conn, binding)?;
         if provenance.scope != binding.bank || provider_blocked(&self.conn)? {
             return Ok(None);
         }
         self.conn
             .query_row(
-                concat!("SELECT e.approved_text ", current_evidence_scope!()),
+                concat!(
+                    "SELECT e.approved_text,e.occurred_at,e.observed_at,e.ingested_at_ms ",
+                    current_evidence_scope!()
+                ),
                 params![
                     binding.bank,
                     signed(binding.revision)?,
@@ -473,7 +489,25 @@ impl SqliteStore {
                     signed(provenance.source_revision)?,
                     signed(provenance.deletion_generation)?
                 ],
-                |row| row.get(0),
+                |row| {
+                    let time = |index| {
+                        row.get::<_, Option<i64>>(index)?
+                            .map(|value| {
+                                u64::try_from(value).map_err(|_| {
+                                    rusqlite::Error::IntegralValueOutOfRange(index, value)
+                                })
+                            })
+                            .transpose()
+                    };
+                    Ok(CurrentMemorySource {
+                        approved_text: row.get(0)?,
+                        time: MemorySourceTime {
+                            occurred_at_ms: time(1)?,
+                            observed_at_ms: time(2)?,
+                            recorded_at_ms: time(3)?,
+                        },
+                    })
+                },
             )
             .optional()
             .map_err(db_error)

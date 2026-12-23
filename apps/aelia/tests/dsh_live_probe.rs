@@ -365,7 +365,7 @@ fn pinned_bridge_fixture(
 ) -> (EngineResult, Vec<aelia_domain::EngineMemoryRequest>) {
     use aelia_domain::{
         CapabilitySink, EngineCapabilityRequest, EngineMemoryEvidence, EngineMemoryOutcome,
-        EngineMemoryRequest, Provenance,
+        EngineMemoryRequest, MemorySourceTime, Provenance,
     };
     use serde_json::{Value, json};
     use std::{
@@ -393,6 +393,11 @@ fn pinned_bridge_fixture(
             }
             EngineMemoryOutcome::Evidence(vec![EngineMemoryEvidence {
                 text: "Fixture witness reported cabinet H42.".into(),
+                time: MemorySourceTime {
+                    occurred_at_ms: None,
+                    observed_at_ms: Some(301),
+                    recorded_at_ms: Some(401),
+                },
                 provenance: Provenance {
                     source_id: "fixture:3".into(),
                     source_revision: 3,
@@ -479,7 +484,11 @@ fn pinned_bridge_fixture(
                 assert_eq!(
                     result,
                     json!({"status":"evidence","evidence":[{
-                        "text":"Fixture witness reported cabinet H42.",
+                        "text":concat!(
+                            "Canonical source times (Unix ms UTC, not index times): occurred_at=unknown, ",
+                            "observed_at=301, recorded_at=401. These date the source event, not every claim it contains.\n",
+                            "Fixture witness reported cabinet H42."
+                        ),
                         "provenance":{"source_id":"fixture:3","source_revision":"3","deletion_generation":"0","scope":"fixture-scope"}
                     }]})
                 );

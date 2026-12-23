@@ -22,6 +22,7 @@ pub struct Evidence {
     source_id: String,
     revision: u64,
     deletion_generation: Option<u64>,
+    source_time: aelia_domain::MemorySourceTime,
     scope: Scope,
     text: String,
 }
@@ -32,6 +33,7 @@ impl Evidence {
             source_id: source_id.into(),
             revision,
             deletion_generation: None,
+            source_time: aelia_domain::MemorySourceTime::default(),
             scope,
             text: text.into(),
         }
@@ -45,10 +47,16 @@ impl Evidence {
             source_id: source.source_id.clone(),
             revision: source.source_revision,
             deletion_generation: Some(source.deletion_generation),
+            source_time: aelia_domain::MemorySourceTime::default(),
             scope: Scope::new(entity.as_str(), &source.scope),
             text: text.into(),
         }
     }
+    pub fn with_source_time(mut self, source_time: aelia_domain::MemorySourceTime) -> Self {
+        self.source_time = source_time;
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -203,8 +211,12 @@ impl<'a> ContextManifest<'a> {
                 )
                 .map_err(|_| ContextError::RequestBudgetExceeded)?;
             }
-            write!(prompt, " ({} bytes):\n{}\n", item.text.len(), item.text)
+            writeln!(prompt, " ({} bytes):", item.text.len())
                 .map_err(|_| ContextError::RequestBudgetExceeded)?;
+            if let Some(time) = item.source_time.render() {
+                prompt.push_str(&time);
+            }
+            writeln!(prompt, "{}", item.text).map_err(|_| ContextError::RequestBudgetExceeded)?;
         }
         let label = |id: Option<&str>| -> Cow<'static, str> {
             id.map_or(Cow::Borrowed("unknown"), |id| Cow::Owned(format!("{id:?}")))
@@ -285,12 +297,11 @@ impl<'a> ContextBuilder<'a> {
             .checked_sub(self.rules.len().saturating_add(self.identity.len()))
             .ok_or(ContextError::PrivilegedBudgetExceeded)?;
         let mut latest = HashMap::<&str, u64>::new();
-        let mut by_revision = HashMap::<(&str, u64), (&str, Option<u64>)>::new();
+        let mut by_revision = HashMap::<(&str, u64), &Evidence>::new();
         for item in evidence.iter().filter(|item| &item.scope == scope) {
-            let content = (item.text.as_str(), item.deletion_generation);
             if by_revision
-                .insert((&item.source_id, item.revision), content)
-                .is_some_and(|old| old != content)
+                .insert((&item.source_id, item.revision), item)
+                .is_some_and(|old| old != item)
             {
                 return Err(ContextError::ConflictingEvidence);
             }
@@ -305,7 +316,11 @@ impl<'a> ContextBuilder<'a> {
             if latest.get(item.source_id.as_str()) == Some(&item.revision)
                 && seen.insert(&item.source_id)
             {
-                let size = item.source_id.len().saturating_add(item.text.len());
+                let size = item
+                    .source_id
+                    .len()
+                    .saturating_add(item.text.len())
+                    .saturating_add(item.source_time.render().map_or(0, |time| time.len()));
                 if size <= remaining {
                     remaining -= size;
                     selected.push(item);

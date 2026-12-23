@@ -634,7 +634,7 @@ impl SqliteStore {
             }
         };
         let event_id = format!("{}:{sequence}", self.entity.as_str());
-        tx.execute("INSERT INTO events(sequence, event_id, schema_version, kind, source, scope, state_revision, identity_revision, base_state_revision, state_value, approved_text, entity_id, retention_class, memory_eligible, content_history) VALUES (?1, ?2, 1, ?3, ?4, 'local', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", params![sequence, event_id, kind, source, result_revision, identity_revision, base, value, approved_text, self.entity.as_str(), if job == Some("memory") { "index_eligible" } else { "journal" }, job == Some("memory"), approved_text.is_some()]).map_err(unavailable)?;
+        tx.execute("INSERT INTO events(sequence, event_id, schema_version, kind, source, scope, state_revision, identity_revision, base_state_revision, state_value, approved_text, entity_id, retention_class, memory_eligible, content_history, ingested_at_ms) VALUES (?1, ?2, 1, ?3, ?4, 'local', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, CASE WHEN ?13 THEN CAST(round(unixepoch('subsec')*1000) AS INTEGER) END)", params![sequence, event_id, kind, source, result_revision, identity_revision, base, value, approved_text, self.entity.as_str(), if job == Some("memory") { "index_eligible" } else { "journal" }, job == Some("memory"), approved_text.is_some()]).map_err(unavailable)?;
         tx.execute(
             "INSERT INTO command_results(request_key, digest, sequence, state_revision, identity_revision) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![command.key(), &digest[..], sequence, result_revision, identity_revision],

@@ -518,8 +518,10 @@ fn conformance_task_investigation_recovers_both_seal_reports() {
         InvestigationPlan, InvestigationProbe, InvestigationStop,
     };
     use aelia_domain::{
-        ActorId, Audience, CognitionConfig, DecisionOutcome, DecisionReason, ExecutionBudget,
-        ParticipationDecision, TaskCommand, TaskOutcome, TaskState,
+        ActorId, Audience, CognitionConfig, DecisionOutcome, DecisionReason, EngineMemoryRequest,
+        EventDraft, EventPayload, EventProvenance, EventScope, EventSource, ExecutionBudget,
+        MemorySourceTime, OutboxJobSpec, ParticipationDecision, RetentionClass,
+        SourceEventIdentity, TaskCommand, TaskOutcome, TaskState,
     };
     use aelia_infra::storage::ParticipationCommit;
 
@@ -531,19 +533,74 @@ fn conformance_task_investigation_recovers_both_seal_reports() {
     let mut store = open_store();
     store.bind_memory(&binding).unwrap();
     let binding = worker.sync_bank_policy(&mut store, &binding).unwrap();
-    let expected: Vec<_> = ["rafa-report", "lei-report"]
-        .into_iter()
-        .map(|key| {
-            let source = chunks::SOURCES
-                .iter()
-                .find(|source| source.key == key)
-                .unwrap();
-            let sequence = record_eligible(&mut store, source.key, source.text);
-            (sequence, source.required_text)
-        })
-        .collect();
+    let expected: Vec<_> = [
+        ("rafa-report", Some(1_800_000_000_000), 10),
+        ("lei-report", None, 20),
+    ]
+    .into_iter()
+    .map(|(key, occurred_at, offset)| {
+        let source = chunks::SOURCES
+            .iter()
+            .find(|source| source.key == key)
+            .unwrap();
+        let observed_at = 1_800_000_000_000 + offset;
+        let ingested_at = observed_at + 1;
+        let sequence = store
+            .commit(&CanonicalCommand::Envelope {
+                key: key.into(),
+                draft: Box::new(EventDraft {
+                    schema_version: 1,
+                    event_id: format!("{}:{key}", entity.as_str()),
+                    entity_id: entity.clone(),
+                    kind: "experience.recorded".into(),
+                    base_state_revision: None,
+                    task_ref: None,
+                    task_attempt_ref: None,
+                    context_ref: None,
+                    occurred_at,
+                    observed_at,
+                    ingested_at,
+                    source: EventSource {
+                        adapter_id: "synthetic-report".into(),
+                        actor_id: None,
+                        actor_type: "system".into(),
+                        source_kind: "fixture".into(),
+                    },
+                    source_identity: SourceEventIdentity::Unavailable,
+                    correlation_id: None,
+                    causation_id: None,
+                    provenance: EventProvenance {
+                        source_ref: key.into(),
+                        verification: "reported".into(),
+                    },
+                    scope: EventScope {
+                        visibility: "local".into(),
+                        conversation: None,
+                        retention_class: RetentionClass::IndexEligible,
+                        memory_eligible: true,
+                    },
+                    payload: EventPayload::Experience {
+                        text: source.text.into(),
+                    },
+                }),
+                jobs: vec![OutboxJobSpec::new("memory", key)],
+            })
+            .unwrap()
+            .sequence
+            .unwrap();
+        (
+            sequence,
+            source,
+            MemorySourceTime {
+                occurred_at_ms: occurred_at,
+                observed_at_ms: Some(observed_at),
+                recorded_at_ms: Some(ingested_at),
+            },
+        )
+    })
+    .collect();
     let indexing = Instant::now();
-    await_coordinator_index(store, &env, &binding, indexing, indexing);
+    let indexed = await_coordinator_index(store, &env, &binding, indexing, indexing);
 
     let mut store = open_store();
     let snapshot = store.state_snapshot().unwrap();
@@ -642,19 +699,50 @@ fn conformance_task_investigation_recovers_both_seal_reports() {
         ]
     );
     assert_eq!(report.evidence.len(), expected.len());
-    for (item, (sequence, text)) in report.evidence.iter().zip(expected) {
+    for (item, (sequence, source, _)) in report.evidence.iter().zip(&expected) {
         assert_eq!(item.bank_id, binding.bank);
         assert_eq!(item.provenance.scope, binding.bank);
         assert_eq!(
             item.provenance.source_id,
-            format!("{}:{sequence}", entity.as_str())
+            format!("{}:{}", entity.as_str(), source.key)
         );
-        assert_eq!(item.provenance.source_revision, sequence);
+        assert_eq!(item.provenance.source_revision, *sequence);
         assert_eq!(item.provenance.deletion_generation, 0);
-        assert!(item.text.contains(text));
+        assert_eq!(item.text, source.text);
         assert!(item.provider_id.is_none());
     }
     assert!(elapsed < Duration::from_secs(3));
+    let read_started = Instant::now();
+    let evidence = controller
+        .recall_attempt_memory(
+            &EngineMemoryRequest {
+                attempt,
+                session_id: "seal-investigation".into(),
+                call_id: "source-timeline".into(),
+                query: "Compare the conflicting reports about the Juniper lantern crate seal."
+                    .into(),
+            },
+            &mut worker,
+            &binding,
+            MemoryReadBudget {
+                max_items: 2,
+                max_bytes: 4_096,
+                ..MemoryReadBudget::RECALL
+            },
+            Duration::from_secs(2),
+            || 100 + aelia::runtime::controller::elapsed_us(started) / 1_000,
+        )
+        .unwrap();
+    let read_elapsed = read_started.elapsed();
+    assert_eq!(evidence.len(), 2);
+    for (sequence, source, time) in &expected {
+        let item = evidence
+            .iter()
+            .find(|item| item.provenance.source_revision == *sequence)
+            .unwrap();
+        assert_eq!(item.text, source.text);
+        assert_eq!(item.time, *time);
+    }
     assert_eq!(controller.store().head().unwrap(), before);
     assert_eq!(
         controller.store().task_state(task).unwrap(),
@@ -662,8 +750,10 @@ fn conformance_task_investigation_recovers_both_seal_reports() {
     );
     controller.cancel_cognition(task).unwrap();
     eprintln!(
-        "bounded chunks-only investigation: reads=2 sources=2 elapsed_ms={:.3}",
-        elapsed.as_secs_f64() * 1_000.0
+        "chunks-only after SQLite reopen: sources=2 index_ms={:.3} investigation_ms={:.3} timed_recall_ms={:.3}",
+        indexed.as_secs_f64() * 1_000.0,
+        elapsed.as_secs_f64() * 1_000.0,
+        read_elapsed.as_secs_f64() * 1_000.0,
     );
 }
 

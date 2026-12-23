@@ -36,6 +36,33 @@ pub struct Provenance {
     pub scope: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MemorySourceTime {
+    pub occurred_at_ms: Option<u64>,
+    pub observed_at_ms: Option<u64>,
+    pub recorded_at_ms: Option<u64>,
+}
+
+impl MemorySourceTime {
+    pub fn render(self) -> Option<String> {
+        if self == Self::default() {
+            return None;
+        }
+        let value = |time: Option<u64>| time.map_or_else(|| "unknown".into(), |ms| ms.to_string());
+        Some(format!(
+            "Canonical source times (Unix ms UTC, not index times): occurred_at={}, observed_at={}, recorded_at={}. These date the source event, not every claim it contains.\n",
+            value(self.occurred_at_ms),
+            value(self.observed_at_ms),
+            value(self.recorded_at_ms),
+        ))
+    }
+}
+
+pub struct CurrentMemorySource {
+    pub approved_text: String,
+    pub time: MemorySourceTime,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecalledEvidence {
     pub bank_id: String,
