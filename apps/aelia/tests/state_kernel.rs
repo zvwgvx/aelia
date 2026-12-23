@@ -325,7 +325,9 @@ fn stale_state_proposal_is_rejected_without_partial_mutation() {
 
 #[test]
 fn semantic_affect_is_rederived_and_can_compose_with_attention() {
-    use aelia_domain::{AffectActivation, AffectSignal, AffectValence, TopicPriority};
+    use aelia_domain::{
+        AffectActivation, AffectSignal, AffectValence, SemanticTopic, TopicPriority,
+    };
 
     let mut store = SqliteStore::in_memory(&EntityId::new(ENTITY)).unwrap();
     let config = CognitionConfig::default();
@@ -361,14 +363,13 @@ fn semantic_affect_is_rederived_and_can_compose_with_attention() {
             )
             .is_none()
     );
+    let topic = SemanticTopic {
+        label: "mapmaking".into(),
+        priority: TopicPriority::Substantive,
+        addressed: true,
+    };
     let proposal = dynamics
-        .apply_semantic_affect(
-            &current,
-            Some(("mapmaking", TopicPriority::Substantive)),
-            signal,
-            "turn".into(),
-            1,
-        )
+        .apply_semantic_affect(&current, Some(&topic), signal, "turn".into(), 1)
         .unwrap();
     let mut forged = proposal.clone();
     forged.after.affect.valence = 0.5;
@@ -377,7 +378,13 @@ fn semantic_affect_is_rederived_and_can_compose_with_attention() {
         Err(StateKernelError::InvalidProposal)
     );
     let mut forged = proposal.clone();
-    forged.semantic_topic = Some(("weather".into(), TopicPriority::Substantive));
+    forged.semantic_topic.as_mut().unwrap().label = "weather".into();
+    assert_eq!(
+        kernel.apply(forged, 1),
+        Err(StateKernelError::InvalidProposal)
+    );
+    let mut forged = proposal.clone();
+    forged.semantic_topic.as_mut().unwrap().addressed = false;
     assert_eq!(
         kernel.apply(forged, 1),
         Err(StateKernelError::InvalidProposal)

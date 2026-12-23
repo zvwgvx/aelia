@@ -31,7 +31,8 @@ use aelia_domain::{
     LocalPresentationIntent, LocalPresentationReceipt, LocalTerminal, MessageContent, MessageEvent,
     MessageMetadata, MessageOperation, Origin, ParticipationDecision, PerceptionAudience,
     PerceptionConfig, Platform, PlatformReceipt, ProviderError, ReplyReference, RouteId,
-    SocialContext, StateProposal, TaskCommand, TaskId, TaskOutcome, TaskState, valid_perception_id,
+    SemanticTopic, SocialContext, StateProposal, TaskCommand, TaskId, TaskOutcome, TaskState,
+    valid_perception_id,
 };
 use aelia_infra::storage::{
     ActionGateway, DeliveryError, DispatchClaim, EngineAttemptDiagnostic, GoalSpec,
@@ -454,6 +455,17 @@ impl<E: EnginePort> Controller<E> {
         now: u64,
         disclosure: &crate::runtime::cognition::decision::DecisionTurnMetadata,
     ) -> Result<Option<crate::runtime::cognition::decision::DecisionWork>, ControllerError> {
+        self.prepare_decision_work(turn, session, now, disclosure, true)
+    }
+
+    fn prepare_decision_work(
+        &self,
+        turn: &LocalSubmission,
+        session: Option<u64>,
+        now: u64,
+        disclosure: &crate::runtime::cognition::decision::DecisionTurnMetadata,
+        allow_follow_up: bool,
+    ) -> Result<Option<crate::runtime::cognition::decision::DecisionWork>, ControllerError> {
         use crate::runtime::cognition::decision::{ConversationTurn, LocalAudience};
         self.require_ready()?;
         if !valid_perception_id(&turn.speaker)
@@ -551,6 +563,53 @@ impl<E: EnginePort> Controller<E> {
             Audience::Participant(_) => LocalAudience::Direct,
             Audience::Unknown => LocalAudience::Unknown,
         };
+        let follow_up = if allow_follow_up
+            && turn.addressed.as_deref() == Some(entity)
+            && audience == Audience::Group
+            && disclosure.line.is_some()
+            && session.is_some()
+            && self.follow_up_allowed(&current, now)?
+        {
+            if let Some(line) = disclosure.topology.reply_to {
+                let opening = self.working.iter().find(|item| {
+                    Some(item.session) == session
+                        && item.input
+                        && item.audience == Audience::Group
+                        && item
+                            .speaker
+                            .as_ref()
+                            .is_some_and(|actor| actor.as_str() == turn.speaker)
+                        && item.addressed.as_deref() == Some(entity)
+                        && item
+                            .disclosure
+                            .as_ref()
+                            .is_some_and(|meta| meta.line == Some(line))
+                });
+                match opening {
+                    Some(item) => self
+                        .store
+                        .follow_up_candidate(item.sequence, now)
+                        .map_err(CommitError::from)?,
+                    None => None,
+                }
+            } else if self
+                .config
+                .cognition
+                .interests
+                .iter()
+                .any(|interest| topics.contains(&interest.topic))
+                && self
+                    .store
+                    .may_open_follow_up(now, self.config.cognition.scheduler_quota)
+                    .map_err(CommitError::from)?
+            {
+                Some(aelia_core::executive::goals::FollowUpCandidate::Form)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let state = std::collections::BTreeMap::from([
             ("observation".into(), turn.text.clone()),
             (
@@ -585,10 +644,11 @@ impl<E: EnginePort> Controller<E> {
                 route: RouteId::CognitiveDecision,
                 model: aelia_domain::SYSTEM_ONE_MODEL.into(),
                 state,
-                questions: aelia_core::cognition::decision::questions(&topics),
+                questions: aelia_core::cognition::decision::questions(&topics, follow_up),
             },
             topics,
             history,
+            follow_up,
             connected_history,
             policy: self.config.decision_policy,
             state_revision: current.revision,
@@ -670,7 +730,8 @@ impl<E: EnginePort> Controller<E> {
             text: entry.text.clone(),
             request_id: format!("revisit:{}", entry.decision_id),
         };
-        let Some(mut work) = self.prepare_decision(&input, entry.chat_session, now, disclosure)?
+        let Some(mut work) =
+            self.prepare_decision_work(&input, entry.chat_session, now, disclosure, false)?
         else {
             return Ok(None);
         };
@@ -716,6 +777,27 @@ impl<E: EnginePort> Controller<E> {
         let result = self.evaluate_turn(turn, || now);
         self.note_failure(&result);
         result
+    }
+
+    fn follow_up_allowed(&self, state: &CognitiveState, now: u64) -> Result<bool, ControllerError> {
+        use aelia_core::resource_governor::{ResourceDecision, ResourceGovernor, WorkClass};
+        if self.engine_busy
+            || self.pending_engine.is_some()
+            || self.semantic_dispatch_pending(now)
+            || self.quiet_until.is_some_and(|until| now < until)
+            || state.affect.valence <= aelia_core::executive::DISTRESS_VALENCE_THRESHOLD
+            || !self.scheduler.may_form(state, now)
+        {
+            return Ok(false);
+        }
+        Ok(ResourceGovernor::default().decide(
+            self.store.task_usage(false)?,
+            WorkClass::Background(ExecutionBudget {
+                max_output_tokens: 0,
+                max_wall_ms: 1,
+                requires_engine: false,
+            }),
+        ) == ResourceDecision::Admit)
     }
 
     pub(crate) fn propose_local_goal_review(
@@ -840,27 +922,26 @@ impl<E: EnginePort> Controller<E> {
             let topic = assessment
                 .topic
                 .as_ref()
-                .map(|(topic, priority)| (topic.as_str(), *priority));
+                .map(|(label, priority)| SemanticTopic {
+                    label: label.clone(),
+                    priority: *priority,
+                    addressed,
+                });
             proposal = assessment
                 .affect
                 .and_then(|signal| {
                     self.dynamics.apply_semantic_affect(
                         current,
-                        topic,
+                        topic.as_ref(),
                         signal,
                         turn.evidence.into(),
                         now,
                     )
                 })
                 .or_else(|| {
-                    topic.and_then(|(topic, priority)| {
-                        self.dynamics.attend_to_topic(
-                            current,
-                            topic,
-                            priority,
-                            turn.evidence.into(),
-                            now,
-                        )
+                    topic.as_ref().and_then(|stimulus| {
+                        self.dynamics
+                            .attend_to_topic(current, stimulus, turn.evidence.into(), now)
                     })
                 });
         } else if turn.decision.is_none()
@@ -914,9 +995,27 @@ impl<E: EnginePort> Controller<E> {
                 &mut decision,
                 &turn.social,
                 assessment,
+                &self.config.entity,
                 self.engine_busy || self.semantic_dispatch_pending(now),
                 now,
             );
+            if self
+                .executive
+                .can_apply_quiet_persona(&decision, &turn.social, assessment)
+            {
+                let identity = self
+                    .store
+                    .identity_projection()
+                    .map_err(|_| CommitError::Unavailable)?;
+                let persona = aelia_core::identity::PersonaView::at_revision(
+                    &identity,
+                    &self.config.entity,
+                    identity_revision,
+                )
+                .map_err(|_| CommitError::Unavailable)?;
+                self.executive
+                    .apply_persona(&mut decision, &turn.social, assessment, &persona);
+            }
         } else if let Some(Err(error)) = &turn.decision
             && turn.closes_defer.is_none()
         {
@@ -1064,6 +1163,17 @@ impl<E: EnginePort> Controller<E> {
             max_wall_ms: self.config.deadline_ms,
             requires_engine: true,
         });
+        if !own
+            && turn.closes_defer.is_none()
+            && turn.source_key.is_some()
+            && turn.text.is_some()
+            && matches!(turn.authority, InputAuthority::Platform(_))
+            && let Some(query) =
+                PerceptionPolicy::new(&self.config.perception).relationship_query(&turn.social, now)
+            && let Some(context) = self.store.relationship_context(&query)?
+        {
+            self.executive.apply_relationship(&mut decision, &context);
+        }
         if eligible_engine {
             if let Some((binding, _)) = self.memory.as_ref()
                 && turn.memory_query.is_some()
@@ -1093,11 +1203,10 @@ impl<E: EnginePort> Controller<E> {
             decision.grant_refs.push(terminal.grant_ref());
         }
         if turn.decision.is_some() {
-            decision.context_ref = Some(format!(
-                "cds-context:{}:{}",
-                aelia_core::cognition::decision::POLICY_REVISION,
-                decision.decision_id
-            ));
+            let revision = aelia_core::cognition::decision::policy_revision(
+                assessment.and_then(|a| a.follow_up.map(|(candidate, _)| candidate)),
+            );
+            decision.context_ref = Some(format!("cds-context:{revision}:{}", decision.decision_id));
         } else if eligible_engine {
             decision.context_ref = Some(format!(
                 "context:{}:{}",
@@ -1109,26 +1218,101 @@ impl<E: EnginePort> Controller<E> {
                 decision.decision_id
             ));
         }
+        use aelia_core::executive::goals::{FollowUpCandidate, FollowUpPlan};
+        let mut follow_up = None;
+        if addressed
+            && matches!(turn.authority, InputAuthority::Local)
+            && turn.closes_defer.is_none()
+            && turn.text.is_some()
+            && turn.social.audience == Audience::Group
+            && decision.outcome == DecisionOutcome::Observe
+            && let (Some(assessment), Some(meta), Some(session), Some(terminal)) = (
+                assessment,
+                turn.disclosure,
+                turn.chat_session,
+                turn.terminal,
+            )
+            && session == terminal.0
+            && meta.line.is_some()
+            && assessment.follow_up.is_some()
+            && self.follow_up_allowed(adopted, now)?
+            && let Some(plan) =
+                self.executive
+                    .select_follow_up(assessment, adopted, &self.config.cognition)
+        {
+            let eligible = match &plan {
+                FollowUpPlan::Form { topic, .. } => {
+                    meta.topology.reply_to.is_none()
+                        && self.config.decision_public_topics.contains(topic)
+                }
+                FollowUpPlan::Review {
+                    opening_sequence,
+                    revision,
+                    ..
+                } => {
+                    let matches_opening = meta.topology.reply_to.is_some_and(|line| {
+                        self.working.iter().any(|item| {
+                            item.sequence == *opening_sequence
+                                && item.session == session
+                                && item.input
+                                && item.audience == Audience::Group
+                                && item.speaker == turn.social.speaker
+                                && item.addressed.as_deref() == Some(self.config.entity.as_str())
+                                && now.saturating_sub(item.observed_at) < WORKING_CONTEXT_TTL_MS
+                                && item
+                                    .disclosure
+                                    .as_ref()
+                                    .is_some_and(|meta| meta.line == Some(line))
+                        })
+                    });
+                    matches_opening && self.store.follow_up_candidate(*opening_sequence, now)
+                        .map_err(CommitError::from)?
+                        .is_some_and(|candidate| matches!(candidate, FollowUpCandidate::Review { revision: current, .. } if current == *revision))
+                }
+            };
+            if eligible
+                && let Some(intention) = self.scheduler.follow_up_proposal(
+                    current,
+                    proposal.as_ref(),
+                    turn.evidence,
+                    now,
+                )
+            {
+                let after = StateKernel::project(current, &intention, now, &self.config.cognition)?;
+                decision.state_revision = after.revision;
+                decision
+                    .rationale_factors
+                    .push(DecisionFactor::new(match &plan {
+                        FollowUpPlan::Form { .. } => "internal-follow-up:form",
+                        FollowUpPlan::Review { action, .. } => action.as_str(),
+                    }));
+                proposal = Some(intention);
+                follow_up = Some(plan);
+            }
+        }
         let commit_now = now;
-        let committed = self.store.commit_participation(ParticipationCommit {
-            decision: &decision,
-            proposal: proposal.as_ref(),
-            snapshot: &snapshot,
-            cognition: &self.config.cognition,
-            now_ms: commit_now,
-            source_key: turn.source_key,
-            message: turn.social.message.as_ref(),
-            policy_revision: turn
-                .social
-                .message
-                .as_ref()
-                .map(|_| self.config.perception.revision()),
-            closes_defer: turn.closes_defer,
-            reviewed_goal: None,
-            task_deadline,
-            task_budget,
-            checkpoint: turn.checkpoint,
-        })?;
+        let committed = self.store.commit_with_follow_up(
+            ParticipationCommit {
+                decision: &decision,
+                proposal: proposal.as_ref(),
+                snapshot: &snapshot,
+                cognition: &self.config.cognition,
+                now_ms: commit_now,
+                source_key: turn.source_key,
+                message: turn.social.message.as_ref(),
+                policy_revision: turn
+                    .social
+                    .message
+                    .as_ref()
+                    .map(|_| self.config.perception.revision()),
+                closes_defer: turn.closes_defer,
+                reviewed_goal: None,
+                task_deadline,
+                task_budget,
+                checkpoint: turn.checkpoint,
+            },
+            follow_up.as_ref(),
+        )?;
         self.last_decision = Some(decision.clone());
         self.deferred.retain(|entry| {
             entry.expires_at > now && Some(entry.decision_id.as_str()) != turn.closes_defer
@@ -1350,7 +1534,7 @@ fn hold(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SemanticTopic {
+struct TopicProposal {
     label: String,
     priority: TopicPriority,
 }
@@ -1365,13 +1549,13 @@ pub(crate) fn affect_eligible(text: &str) -> bool {
         })
 }
 
-fn social_proposal(text: &str) -> Option<(SocialMeaning, Option<String>, Option<SemanticTopic>)> {
+fn social_proposal(text: &str) -> Option<(SocialMeaning, Option<String>, Option<TopicProposal>)> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Proposal {
         meaning: SocialMeaning,
         reply: serde_json::Value,
-        topic: Option<SemanticTopic>,
+        topic: Option<TopicProposal>,
     }
     let text = text.trim();
     let text = text
@@ -1450,6 +1634,7 @@ mod decision_tests {
         Assessment {
             participation: DecisionOutcome::Observe,
             explicit_silence: true,
+            expects_reply: false,
             addressing: "none".into(),
             relevance: 2.0,
             deep_reasoning: false,
@@ -1457,8 +1642,291 @@ mod decision_tests {
             significance: 2.0,
             affect: None,
             topic: None,
+            follow_up: None,
             evidence: vec!["cds-request:synthetic".into()],
         }
+    }
+
+    #[test]
+    fn canonical_quiet_preference_is_local_and_never_vetoes_direct_address() {
+        use crate::runtime::cognition::decision::{
+            DecisionTurnMetadata, LocalAudience, LocalTopology,
+        };
+        use aelia_domain::{
+            CanonicalCommand, PersonaField, PersonaReview, PersonaRevisionProposal,
+        };
+
+        let mut controller = boot_for_decision();
+        let source = controller
+            .store
+            .commit(&CanonicalCommand::SetState {
+                key: "fixture-persona".into(),
+                expected_revision: 0,
+                value: 1,
+            })
+            .unwrap();
+        for (revision, field, value) in [
+            (1, PersonaField::QuietPreference, "quiet"),
+            (2, PersonaField::FocusInterest, "absent private sentinel"),
+        ] {
+            assert_eq!(
+                controller.store.review_persona_field(
+                    PersonaRevisionProposal {
+                        base_revision: revision,
+                        field,
+                        value: value.into(),
+                        evidence: source.sequence,
+                    },
+                    1
+                ),
+                Ok(PersonaReview::Applied {
+                    revision: revision + 1
+                })
+            );
+        }
+        let meta = DecisionTurnMetadata {
+            topology: LocalTopology {
+                audience: LocalAudience::Group,
+                reply_to: None,
+            },
+            line: Some(1),
+        };
+        let mut open = local_turn(
+            "synthetic-speaker",
+            "open",
+            "Would anyone like to explain this?",
+        );
+        open.addressed = None;
+        let work = controller
+            .prepare_decision(&open, Some(2), 2, &meta)
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.identity_revision, 3);
+        let offered = format!("{:?}{:?}", work.request.state, work.request.questions);
+        for secret in [
+            "absent private sentinel",
+            "quiet_preference",
+            "synthetic-speaker",
+        ] {
+            assert!(!offered.contains(secret));
+        }
+        let suggest = |addressing: &str| Assessment {
+            participation: DecisionOutcome::Respond,
+            explicit_silence: false,
+            expects_reply: true,
+            addressing: addressing.into(),
+            evidence: vec!["cds-request:synthetic".into()],
+            ..observe()
+        };
+        let stayed_silent = controller
+            .defer_cognition(
+                &open,
+                Some(2),
+                None,
+                2,
+                Some(Ok(suggest("group"))),
+                Some(&meta),
+            )
+            .unwrap();
+        assert_eq!(stayed_silent.decision.outcome, DecisionOutcome::Observe);
+        assert!(
+            stayed_silent
+                .decision
+                .rationale_factors
+                .iter()
+                .any(|factor| factor.as_str() == "persona-quiet-open-invitation")
+        );
+        assert!(
+            !stayed_silent.decision.needs_reasoning && stayed_silent.decision.grant_refs.is_empty()
+        );
+        assert!(stayed_silent.task_id.is_none() && stayed_silent.presentation.is_none());
+
+        let direct = local_turn(
+            "synthetic-speaker",
+            "addressed",
+            "Bạn có thể giải thích giúp tôi không?",
+        );
+        let asked = controller
+            .defer_cognition(&direct, Some(2), None, 3, Some(Ok(suggest("group"))), None)
+            .unwrap();
+        assert_eq!(asked.decision.outcome, DecisionOutcome::Respond);
+        assert_eq!(
+            asked.decision.recipient,
+            Some(ActorId::new("synthetic-speaker"))
+        );
+        assert!(
+            !asked
+                .decision
+                .rationale_factors
+                .iter()
+                .any(|factor| factor.as_str() == "persona-quiet-open-invitation")
+        );
+        assert_eq!(controller.store.identity_revision(), Ok(3));
+    }
+
+    #[test]
+    fn internal_follow_up_is_bounded_to_the_linked_session_report() {
+        use crate::runtime::cognition::decision::{
+            DecisionTurnMetadata, LocalAudience, LocalTopology,
+        };
+        use aelia_core::executive::goals::{FollowUpAdvice, FollowUpCandidate, GoalState};
+        let mut controller = boot_for_decision();
+        controller
+            .config
+            .cognition
+            .interests
+            .push(Interest::new("public-gardening", &[]));
+        let meta = |line, reply_to| DecisionTurnMetadata {
+            topology: LocalTopology {
+                audience: LocalAudience::Group,
+                reply_to,
+            },
+            line: Some(line),
+        };
+        let mut assessment = observe();
+        assessment.topic = Some(("public-gardening".into(), TopicPriority::Substantive));
+        assessment.follow_up = Some((FollowUpCandidate::Form, FollowUpAdvice::Track));
+        let initial = local_turn(
+            "one",
+            "initial",
+            "The planting trial is still pending; the next count will show whether anything sprouted.",
+        );
+        let opening = controller
+            .defer_cognition(
+                &initial,
+                Some(7),
+                Some(LocalTerminal(7)),
+                1,
+                Some(Ok(assessment)),
+                Some(&meta(1, None)),
+            )
+            .unwrap();
+        assert_eq!(opening.decision.outcome, DecisionOutcome::Observe);
+        assert!(opening.task_id.is_none() && opening.presentation.is_none());
+        let id = format!("self-follow-up-{}", opening.sequence);
+        let active = controller.store().goal(&id).unwrap().unwrap();
+        assert_eq!((active.state, active.revision), (GoalState::Active, 2));
+        assert_eq!(controller.current_state().unwrap().scheduler.depth, 1);
+        assert!(!controller.store().may_open_follow_up(1, 1).unwrap());
+        assert_eq!(controller.store().next_goal_review(1).unwrap(), None);
+        let candidate = FollowUpCandidate::Review {
+            opening_sequence: opening.sequence,
+            revision: 2,
+            state: GoalState::Active,
+        };
+        let other = local_turn("two", "other", "The count was postponed.");
+        let link = meta(2, Some(1));
+        assert!(
+            controller
+                .prepare_decision(&other, Some(7), 30_001, &link)
+                .unwrap()
+                .unwrap()
+                .follow_up
+                .is_none()
+        );
+        assert!(
+            controller
+                .prepare_decision(&initial, Some(8), 30_001, &link)
+                .unwrap()
+                .is_none()
+        );
+        let mut forged = observe();
+        forged.follow_up = Some((candidate, FollowUpAdvice::Wait));
+        controller
+            .defer_cognition(
+                &other,
+                Some(7),
+                Some(LocalTerminal(7)),
+                30_001,
+                Some(Ok(forged)),
+                Some(&link),
+            )
+            .unwrap();
+        assert_eq!(controller.store().goal(&id).unwrap(), Some(active));
+        assert_eq!(controller.current_state().unwrap().scheduler.depth, 1);
+
+        let update = local_turn(
+            "one",
+            "wait",
+            "The count was postponed until the tray dries.",
+        );
+        assert!(
+            controller
+                .prepare_decision(&update, Some(7), 30_000, &meta(3, Some(1)))
+                .unwrap()
+                .unwrap()
+                .follow_up
+                .is_none()
+        );
+        assert!(matches!(
+            controller.prepare_decision(&update, Some(8), 30_001, &meta(3, Some(1))),
+            Err(ControllerError::InvalidInput)
+        ));
+        let mut review = |turn: &LocalSubmission, at, line, advice| {
+            let metadata = meta(line, Some(1));
+            let work = controller
+                .prepare_decision(turn, Some(7), at, &metadata)
+                .unwrap()
+                .unwrap();
+            let candidate = work.follow_up.unwrap();
+            let question = work.request.questions.get("follow_up").unwrap();
+            assert!(!work.request.state.values().any(|value| value.contains(&id)));
+            assert!(!question.instructions.contains(&id));
+            let mut assessment = observe();
+            assessment.follow_up = Some((candidate, advice));
+            let result = controller
+                .defer_cognition(
+                    turn,
+                    Some(7),
+                    Some(LocalTerminal(7)),
+                    at,
+                    Some(Ok(assessment)),
+                    Some(&metadata),
+                )
+                .unwrap();
+            assert!(result.task_id.is_none() && result.presentation.is_none());
+            (
+                result.sequence,
+                controller.store().goal(&id).unwrap().unwrap(),
+            )
+        };
+        let (_, waiting) = review(&update, 30_001, 3, FollowUpAdvice::Wait);
+        assert_eq!((waiting.state, waiting.revision), (GoalState::Suspended, 3));
+        let (_, resumed) = review(
+            &local_turn(
+                "one",
+                "resume",
+                "The tray is dry again and the count is back on the schedule.",
+            ),
+            60_001,
+            4,
+            FollowUpAdvice::Resume,
+        );
+        assert_eq!((resumed.state, resumed.revision), (GoalState::Active, 4));
+        let (report, done) = review(
+            &local_turn(
+                "one",
+                "done",
+                "The count is complete: three seedlings sprouted.",
+            ),
+            90_001,
+            5,
+            FollowUpAdvice::ReportedResolution,
+        );
+        assert_eq!(
+            (done.state, done.revision),
+            (GoalState::Achieved { evidence: report }, 5)
+        );
+        assert_ne!(report, opening.sequence);
+        assert!(
+            controller
+                .store()
+                .follow_up_candidate(opening.sequence, 120_001)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(controller.store().task_usage(false).unwrap().queued, 0);
+        assert_eq!(controller.store().identity_revision().unwrap(), 1);
     }
 
     #[test]
@@ -1648,6 +2116,8 @@ mod decision_tests {
         };
         let mut first = observe();
         first.participation = DecisionOutcome::Defer;
+        first.explicit_silence = false;
+        first.expects_reply = true;
         first.addressing = "entity".into();
         let deferred = controller
             .defer_cognition(
@@ -1668,6 +2138,8 @@ mod decision_tests {
         assert!(work.request.state.contains_key("reassessment"));
         let mut next = observe();
         next.participation = DecisionOutcome::Respond;
+        next.explicit_silence = false;
+        next.expects_reply = true;
         next.addressing = "entity".into();
         let resumed = controller
             .finish_reassessment(&entry, 1002, Ok(next))
@@ -1686,6 +2158,118 @@ mod decision_tests {
                 .finish_reassessment(&entry, 1003, Ok(observe()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn semantic_attention_and_affect_follow_a_sequence_without_speech() {
+        use crate::runtime::cognition::decision::{
+            DecisionTurnMetadata, LocalAudience, LocalTopology,
+        };
+        let mut controller = boot_for_decision();
+        controller
+            .config
+            .decision_public_topics
+            .push("public-weather".into());
+        let mut state = controller.current_state().unwrap();
+        let metadata = DecisionTurnMetadata {
+            topology: LocalTopology {
+                audience: LocalAudience::Group,
+                reply_to: None,
+            },
+            line: None,
+        };
+        let mut observe_topic =
+            |id: &str, peer: &str, (topic, priority): (&str, TopicPriority), affect, now| {
+                let mut assessment = observe();
+                assessment.topic = Some((topic.into(), priority));
+                assessment.affect = affect;
+                let mut turn = local_turn("one", id, "Synthetic report");
+                turn.addressed = Some(peer.into());
+                let result = controller
+                    .defer_cognition(
+                        &turn,
+                        Some(1),
+                        None,
+                        now,
+                        Some(Ok(assessment)),
+                        Some(&metadata),
+                    )
+                    .unwrap();
+                assert_eq!(result.decision.outcome, DecisionOutcome::Observe);
+                assert!(result.task_id.is_none());
+                let after = controller.current_state().unwrap();
+                assert_eq!(after.revision, result.state_revision);
+                assert_eq!(result.decision.identity_revision, 1);
+                after
+            };
+        let earlier = observe_topic(
+            "overheard",
+            "two",
+            ("public-gardening", TopicPriority::Substantive),
+            None,
+            1,
+        );
+        assert_eq!(earlier.revision, state.revision + 1);
+        assert!(earlier.attention.focus_topic.is_none());
+        assert!((earlier.attention.salience_of("public-gardening") - 0.1125).abs() < 1e-6);
+        assert_eq!(earlier.affect, state.affect);
+
+        let positive = AffectSignal {
+            valence: AffectValence::Positive,
+            activation: AffectActivation::Activating,
+            strength_percent: 100,
+        };
+        let attended = observe_topic(
+            "addressed",
+            "synthetic-entity",
+            ("public-gardening", TopicPriority::Passing),
+            Some(positive),
+            60_001,
+        );
+        assert_eq!(attended.revision, earlier.revision + 1);
+        assert_eq!(
+            attended.attention.focus_topic.as_deref(),
+            Some("public-gardening")
+        );
+        assert!((attended.attention.salience_of("public-gardening") - 0.18125).abs() < 1e-6);
+        assert!((attended.affect.valence - 0.08).abs() < 1e-6);
+        assert!((attended.affect.arousal - 0.06).abs() < 1e-6);
+
+        let calming = AffectSignal {
+            valence: AffectValence::Neutral,
+            activation: AffectActivation::Calming,
+            strength_percent: 100,
+        };
+        state = observe_topic(
+            "different-topic",
+            "two",
+            ("public-weather", TopicPriority::Passing),
+            Some(calming),
+            120_001,
+        );
+        assert_eq!(state.revision, attended.revision + 1);
+        assert_eq!(state.attention.focus_topic, attended.attention.focus_topic);
+        assert!((state.attention.salience_of("public-weather") - 0.0375).abs() < 1e-6);
+        assert!((state.affect.valence - 0.04).abs() < 1e-6);
+        assert!((state.affect.arousal + 0.03).abs() < 1e-6);
+        let work = controller
+            .prepare_decision(
+                &local_turn("one", "next", "Next turn"),
+                Some(1),
+                120_002,
+                &metadata,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.request.state["public_focus"], "public-gardening");
+        assert_eq!(work.history.len(), 3);
+        assert_eq!(controller.tick(360_001), TickOutcome::Observed);
+        let released = controller.current_state().unwrap();
+        assert_eq!(released.revision, state.revision + 1);
+        assert!(released.attention.focus_topic.is_none());
+        assert_eq!(released.attention.salience_of("public-gardening"), 0.0);
+        assert_eq!(released.attention.salience_of("public-weather"), 0.0);
+        assert_eq!(released.affect, aelia_domain::AffectState::NEUTRAL);
     }
 
     #[test]

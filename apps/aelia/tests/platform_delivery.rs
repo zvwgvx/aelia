@@ -281,6 +281,186 @@ fn group_threads_keep_recipient_audience_and_reply_revision_separate_across_rest
 }
 
 #[test]
+fn only_a_current_exact_scope_acknowledgement_projects_social_continuity() {
+    use aelia::runtime::controller::{Controller, ControllerConfig};
+    use aelia_domain::{
+        ActorId, ConversationKind, MessageContent, MessageEvent, MessageOperation, Origin,
+        PerceptionAudience, ReplyReference, SourceEventIdentity,
+    };
+
+    let dir = support::private_temp();
+    let (mut store, record, mut config) = turn(&dir, false);
+    let opening = record.message.as_ref().unwrap();
+    let target = target_for(&record.decision, opening).unwrap();
+    let intent = ActionGateway::new(&mut store, &config)
+        .prepare(&record.decision.decision_id, &target, 101)
+        .unwrap();
+    let claim = ActionGateway::new(&mut store, &config)
+        .claim(intent.delivery_id, 102)
+        .unwrap();
+    ActionGateway::new(&mut store, &config)
+        .record_receipt(&claim, PlatformReceipt::Uncertain, 103)
+        .unwrap();
+    let boot = |store: SqliteStore, config: &aelia_domain::PerceptionConfig| {
+        Controller::boot(
+            ControllerConfig::new(store.entity().clone(), 1_000).with_perception(config.clone()),
+            store,
+            fixture::NoEngine,
+        )
+        .unwrap()
+    };
+    let message = |id: &str, now| MessageEvent {
+        source_identity: SourceEventIdentity::Stable(id.into()),
+        scope: opening.scope.clone(),
+        message_id: id.into(),
+        operation: MessageOperation::Create,
+        actor: opening.speaker.clone(),
+        audience: PerceptionAudience::Direct { participant: None },
+        addressed_entity: opening.addressed_entity.clone(),
+        mentions_own_account: None,
+        mentions: None,
+        reply_to: ReplyReference::Message("fixture-reply".into()),
+        occurred_at: None,
+        observed_at: now,
+        content: MessageContent::Present("An attributed continuation.".into()),
+        origin: Origin::External,
+        attribution_confident: true,
+    };
+    let mut controller = boot(store, &config);
+    let mut check = |event, expected| {
+        assert_eq!(
+            controller.ingest(event),
+            Ok(IngressReceipt::AcceptedTransient)
+        );
+        let row = controller.store().last_participation().unwrap().unwrap();
+        assert_eq!(
+            row.decision
+                .rationale_factors
+                .iter()
+                .any(|f| f.as_str() == "scoped-acknowledged-exchange"),
+            expected
+        );
+    };
+    check(message("uncertain", 104), false);
+    let mut store = controller.into_store();
+    ActionGateway::new(&mut store, &config)
+        .record_receipt(
+            &claim,
+            PlatformReceipt::Acknowledged {
+                external_id: "fixture-reply".into(),
+            },
+            105,
+        )
+        .unwrap();
+    drop(store);
+
+    let mut other_scope = opening.scope.clone();
+    other_scope.thread = Some("different-thread".into());
+    config.adapters[0]
+        .allowed_scopes
+        .push(aelia_domain::AllowedScope {
+            kind: ConversationKind::Direct,
+            conversation: other_scope.conversation.clone(),
+            thread: other_scope.thread.clone(),
+            observe: true,
+            reply: false,
+        });
+    let store = SqliteStore::open(dir.path(), &aelia_domain::EntityId::new("aelia")).unwrap();
+    let sequence: i64 = Connection::open(dir.path().join("canonical.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT sequence FROM events WHERE kind='delivery.acknowledged'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut controller = boot(store, &config);
+    let mut check = |event, expected| {
+        assert_eq!(
+            controller.ingest(event),
+            Ok(IngressReceipt::AcceptedTransient)
+        );
+        let row = controller.store().last_participation().unwrap().unwrap();
+        assert_eq!(
+            row.decision
+                .rationale_factors
+                .iter()
+                .any(|f| f.as_str() == "scoped-acknowledged-exchange"),
+            expected
+        );
+        assert_eq!(
+            row.decision
+                .evidence_refs
+                .contains(&format!("event:{sequence}")),
+            expected
+        );
+        assert!(row.decision.grant_refs.is_empty());
+        assert!(
+            controller
+                .store()
+                .task_record_for_decision(&row.decision.decision_id)
+                .unwrap()
+                .is_none()
+        );
+    };
+    check(message("linked", 106), true);
+    check(
+        MessageEvent {
+            actor: Some(ActorId::new("different-actor")),
+            ..message("other-actor", 107)
+        },
+        false,
+    );
+    check(
+        MessageEvent {
+            scope: other_scope,
+            ..message("other-thread", 108)
+        },
+        false,
+    );
+    check(
+        MessageEvent {
+            attribution_confident: false,
+            ..message("unknown-actor", 109)
+        },
+        false,
+    );
+    check(
+        MessageEvent {
+            audience: PerceptionAudience::Unknown,
+            ..message("unknown-audience", 110)
+        },
+        false,
+    );
+    check(
+        MessageEvent {
+            message_id: opening.message_id.clone(),
+            operation: MessageOperation::Edit,
+            reply_to: ReplyReference::None,
+            ..message("opening-edited", 111)
+        },
+        false,
+    );
+    check(message("after-edit", 112), false);
+    let local = controller
+        .ingest_text(
+            "51",
+            Some("aelia"),
+            "A local label.",
+            1_000_000,
+            "local-label",
+        )
+        .unwrap();
+    assert!(
+        !local
+            .decision
+            .evidence_refs
+            .contains(&format!("event:{sequence}"))
+    );
+    assert_eq!(controller.store().head().unwrap().pending_jobs, 0);
+}
+
+#[test]
 fn duplicate_response_slot_has_one_intent_and_claim() {
     let dir = support::private_temp();
     let (mut store, record, config) = turn(&dir, false);

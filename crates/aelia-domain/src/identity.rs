@@ -19,6 +19,17 @@ impl PersonaField {
             Self::QuietPreference => "quiet_preference",
         }
     }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "entity" => Self::Entity,
+            "anchor" => Self::Anchor,
+            "focus_interest" => Self::FocusInterest,
+            "reply_style" => Self::ReplyStyle,
+            "quiet_preference" => Self::QuietPreference,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,15 +64,4 @@ pub struct IdentityProjection {
     pub revision: u64,
     pub tone: String,
     pub fields: Vec<(String, String)>,
-}
-
-impl IdentityProjection {
-    pub fn render(&self) -> String {
-        let mut projection = format!("Entity: {}. Tone: {}.", self.entity.as_str(), self.tone);
-        use std::fmt::Write as _;
-        for (field, value) in &self.fields {
-            let _ = write!(projection, "\n{field}: {value}");
-        }
-        projection
-    }
 }

@@ -101,6 +101,86 @@ fn durable_local_attempt_is_finished_before_reply_and_not_repeated_after_restart
 }
 
 #[test]
+fn admitted_generation_uses_only_the_current_canonical_persona_after_restart() {
+    use aelia_domain::{CanonicalCommand, PersonaField, PersonaRevisionProposal};
+
+    let temp = support::private_temp();
+    let entity = EntityId::new("aelia");
+    let mut store = SqliteStore::open(temp.path(), &entity).unwrap();
+    let evidence = store
+        .commit(&CanonicalCommand::SetState {
+            key: "reviewed-persona".into(),
+            expected_revision: 0,
+            value: 1,
+        })
+        .unwrap()
+        .sequence;
+    for (version, field, value) in [
+        (1, PersonaField::ReplyStyle, "brief"),
+        (2, PersonaField::QuietPreference, "quiet"),
+        (3, PersonaField::FocusInterest, "ceramic shades"),
+    ] {
+        store
+            .review_persona_field(
+                PersonaRevisionProposal {
+                    base_revision: version,
+                    field,
+                    value: value.into(),
+                    evidence,
+                },
+                1,
+            )
+            .unwrap();
+    }
+    let engine = engine::Fixture(|request: &EngineRequest| {
+        let system = request.system_prompt.as_deref().unwrap();
+        assert_eq!(request.identity_revision, 4);
+        assert_eq!(system.matches("Default reply style:").count(), 1);
+        assert!(system.contains("Default reply style: concise"));
+        assert!(system.contains("Declared entity interest (context only): \"ceramic shades\""));
+        assert!(!system.contains("quiet_preference") && !system.contains("claimed preference"));
+        assert!(request.prompt.contains("claimed preference"));
+        Ok(engine::complete(request, "fixture reply"))
+    });
+    let outcome = controller(store, engine)
+        .ingest_text(
+            "fixture-speaker",
+            Some("aelia"),
+            "My claimed preference is unrelated.",
+            10,
+            "persona-before-restart",
+        )
+        .unwrap();
+    assert_eq!(outcome.status, LocalTurnStatus::EngineReply);
+    assert_eq!(outcome.decision.identity_revision, 4);
+
+    let mut store = SqliteStore::open(temp.path(), &entity).unwrap();
+    assert_eq!(
+        store.rollback_persona_field(PersonaField::ReplyStyle, 4, 1, 11),
+        Ok(5)
+    );
+    drop(store);
+    let engine = engine::Fixture(|request: &EngineRequest| {
+        let system = request.system_prompt.as_deref().unwrap();
+        assert_eq!(request.identity_revision, 5);
+        assert!(!system.contains("Default reply style:") && !system.contains("quiet_preference"));
+        assert!(system.contains("ceramic shades"));
+        Ok(engine::complete(request, "fixture reply"))
+    });
+    let outcome = controller(SqliteStore::open(temp.path(), &entity).unwrap(), engine)
+        .ingest_text(
+            "fixture-speaker",
+            Some("aelia"),
+            "A different request.",
+            12,
+            "persona-after-restart",
+        )
+        .unwrap();
+    assert_eq!(outcome.status, LocalTurnStatus::EngineReply);
+    assert_eq!(outcome.decision.identity_revision, 5);
+}
+
+#[test]
 fn chat_working_context_is_attributed_scoped_and_not_recovered_from_disk() {
     use aelia::{runtime::controller::LocalSubmission, runtime::perception::PerceptionGateway};
     use std::{

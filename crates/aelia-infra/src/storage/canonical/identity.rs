@@ -311,12 +311,7 @@ pub(in crate::storage) fn read_projection(
         let revision: i64 = row.get(2).map_err(unavailable)?;
         let value: Option<String> = row.get(3).map_err(unavailable)?;
         let projected: Option<i64> = row.get(4).map_err(unavailable)?;
-        let field = match name.as_str() {
-            "focus_interest" => PersonaField::FocusInterest,
-            "reply_style" => PersonaField::ReplyStyle,
-            "quiet_preference" => PersonaField::QuietPreference,
-            _ => return Err(IdentityCommitError::Unavailable),
-        };
+        let field = PersonaField::from_key(&name).ok_or(IdentityCommitError::Unavailable)?;
         let FieldClass::Mutable { max_bytes, .. } = aelia_core::identity::field_class(field) else {
             return Err(IdentityCommitError::Unavailable);
         };

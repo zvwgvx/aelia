@@ -169,6 +169,39 @@ impl CognitiveScheduler {
         crate::state::kernel::next_formation(scheduler_state, now, self.dynamics.config())
     }
 
+    pub fn may_form(&self, current: &CognitiveState, now: u64) -> bool {
+        self.formation_state(current.scheduler, now).is_some()
+    }
+
+    pub fn follow_up_proposal(
+        &self,
+        current: &CognitiveState,
+        observation: Option<&StateProposal>,
+        evidence: &str,
+        now: u64,
+    ) -> Option<StateProposal> {
+        let mut proposal = match observation {
+            Some(proposal)
+                if matches!(
+                    proposal.origin,
+                    ProposalOrigin::SemanticAttention | ProposalOrigin::SemanticAffect
+                ) =>
+            {
+                proposal.clone()
+            }
+            None => {
+                let mut proposal = self.dynamics.decay(current, now);
+                proposal.evidence_refs = vec![evidence.into()];
+                proposal
+            }
+            _ => return None,
+        };
+        proposal.after.scheduler = self.formation_state(current.scheduler, now)?;
+        proposal.origin = ProposalOrigin::SemanticIntention;
+        proposal.expires_at = Some(now.checked_add(self.config().intention_ttl_ms.max(1))?);
+        Some(proposal)
+    }
+
     pub fn review_pending_goals(
         &self,
         current: &CognitiveState,

@@ -80,6 +80,49 @@ fn persona_policy_enforces_authority_and_budget_and_rollback_preserves_history()
 }
 
 #[test]
+fn route_projection_requires_exact_revision_and_rejects_unapproved_fields() {
+    use aelia_core::identity::{PersonaProjectionError, PersonaView};
+    use aelia_domain::{IdentityProjection, RouteId};
+
+    let entity = EntityId::new("fixture-entity");
+    let mut identity = IdentityProjection {
+        entity: entity.clone(),
+        revision: 7,
+        tone: "neutral".into(),
+        fields: vec![("reply_style".into(), "detailed".into())],
+    };
+    assert!(matches!(
+        PersonaView::at_revision(&identity, &entity, 6),
+        Err(PersonaProjectionError::Stale)
+    ));
+    assert!(matches!(
+        PersonaView::at_revision(&identity, &EntityId::new("other"), 7),
+        Err(PersonaProjectionError::Stale)
+    ));
+    let view = PersonaView::at_revision(&identity, &entity, 7).unwrap();
+    for route in RouteId::ALL {
+        assert_eq!(
+            view.render_for(route).is_some(),
+            route == RouteId::AgentPrimary
+        );
+    }
+    assert!(!view.prefers_quiet());
+    identity
+        .fields
+        .push(("anchor".into(), "protected fixture".into()));
+    assert!(matches!(
+        PersonaView::at_revision(&identity, &entity, 7),
+        Err(PersonaProjectionError::Invalid)
+    ));
+    identity.fields.pop();
+    identity.fields.push(("reply_style".into(), "brief".into()));
+    assert!(matches!(
+        PersonaView::at_revision(&identity, &entity, 7),
+        Err(PersonaProjectionError::Invalid)
+    ));
+}
+
+#[test]
 fn runtime_refuses_a_persona_projection_that_violates_canonical_field_history() {
     use aelia_domain::CommitError;
     use std::process::{Command, Stdio};

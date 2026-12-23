@@ -271,25 +271,27 @@ fn validate_proposal(
     }
     validate_snapshot(&proposal.after, current, proposal.at, commit_now)?;
     validate_origin(current, &proposal.after, proposal.origin)?;
-    let topic = proposal
-        .semantic_topic
-        .as_ref()
-        .map(|(label, priority)| (label.as_str(), *priority));
+    let topic = proposal.semantic_topic.as_ref();
+    use ProposalOrigin::{SemanticAffect, SemanticAttention, SemanticIntention};
     if matches!(
         proposal.origin,
-        ProposalOrigin::SemanticAttention | ProposalOrigin::SemanticAffect
+        SemanticAttention | SemanticAffect | SemanticIntention
     ) {
         let dynamics = crate::cognition::CognitiveDynamics::new(config.clone());
         let expected = match (proposal.origin, topic, proposal.affect_signal) {
-            (ProposalOrigin::SemanticAttention, Some((label, priority)), None) => {
-                dynamics.attend_to_topic(current, label, priority, String::new(), proposal.at)
+            (SemanticAttention | SemanticIntention, Some(stimulus), None) => {
+                dynamics.attend_to_topic(current, stimulus, String::new(), proposal.at)
             }
-            (ProposalOrigin::SemanticAffect, topic, Some(signal)) => {
+            (SemanticAffect | SemanticIntention, topic, Some(signal)) => {
                 dynamics.apply_semantic_affect(current, topic, signal, String::new(), proposal.at)
             }
+            (SemanticIntention, None, None) => Some(dynamics.decay(current, proposal.at)),
             _ => None,
         };
-        if expected.is_none_or(|candidate| {
+        if expected.is_none_or(|mut candidate| {
+            if proposal.origin == SemanticIntention {
+                candidate.after.scheduler = proposal.after.scheduler;
+            }
             candidate.after != proposal.after || candidate.semantic_topic != proposal.semantic_topic
         }) {
             return Err(StateKernelError::InvalidProposal);
@@ -297,12 +299,14 @@ fn validate_proposal(
     } else if topic.is_some() || proposal.affect_signal.is_some() {
         return Err(StateKernelError::InvalidProposal);
     }
-    if proposal.origin == ProposalOrigin::Intention
-        && (next_formation(current.scheduler, proposal.at, config)
-            != Some(proposal.after.scheduler)
-            || !proposal.expires_at.is_some_and(|expiry| {
-                expiry > proposal.at && expiry - proposal.at <= config.intention_ttl_ms.max(1)
-            }))
+    if matches!(
+        proposal.origin,
+        ProposalOrigin::Intention | SemanticIntention
+    ) && (next_formation(current.scheduler, proposal.at, config)
+        != Some(proposal.after.scheduler)
+        || !proposal.expires_at.is_some_and(|expiry| {
+            expiry > proposal.at && expiry - proposal.at <= config.intention_ttl_ms.max(1)
+        }))
     {
         return Err(StateKernelError::InvalidProposal);
     }
@@ -473,6 +477,7 @@ fn validate_origin(
             }
         }
         ProposalOrigin::Intention
+        | ProposalOrigin::SemanticIntention
         | ProposalOrigin::SemanticAttention
         | ProposalOrigin::SemanticAffect => {}
     }
@@ -486,6 +491,7 @@ fn validate_provenance(proposal: &StateProposal) -> Result<(), StateKernelError>
     if matches!(
         proposal.origin,
         ProposalOrigin::Intention
+            | ProposalOrigin::SemanticIntention
             | ProposalOrigin::SemanticAttention
             | ProposalOrigin::SemanticAffect
     ) && proposal.evidence_refs.is_empty()

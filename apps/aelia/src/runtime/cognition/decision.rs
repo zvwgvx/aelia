@@ -1,4 +1,4 @@
-use aelia_core::cognition::decision::Assessment;
+use aelia_core::{cognition::decision::Assessment, executive::goals::FollowUpCandidate};
 use aelia_domain::{DecisionPort, DecisionRequest, InferenceFailure, InferenceFailureKind};
 use aelia_infra::inference::{decision::DecisionContextBudget, gateway::LlmGateway};
 
@@ -40,6 +40,7 @@ pub(crate) struct DecisionWork {
     pub request: DecisionRequest,
     pub topics: Vec<String>,
     pub history: Vec<ConversationTurn>,
+    pub follow_up: Option<FollowUpCandidate>,
     pub connected_history: bool,
     pub policy: aelia_domain::DecisionPolicy,
     pub state_revision: u64,
@@ -85,11 +86,16 @@ impl DecisionWork {
                 topic.clone(),
             )
         });
-        self.request.questions = aelia_core::cognition::decision::questions(&self.topics);
+        self.request.questions =
+            aelia_core::cognition::decision::questions(&self.topics, self.follow_up);
         let mut base = budget.request_tokens(&self.request)?;
         let available_topics = self.topics.len();
         while base > budget.extended() && self.topics.pop().is_some() {
-            self.request.questions = aelia_core::cognition::decision::questions(&self.topics);
+            if self.topics.is_empty() && self.follow_up == Some(FollowUpCandidate::Form) {
+                self.follow_up = None;
+            }
+            self.request.questions =
+                aelia_core::cognition::decision::questions(&self.topics, self.follow_up);
             base = budget.request_tokens(&self.request)?;
         }
         if self.topics.len() != available_topics {
@@ -208,7 +214,7 @@ impl DecisionLane {
                 let answer = runtime.block_on(gateway.decide(work.request, deadline, async move {
                     tokio::select! { _ = stop => {}, _ = terminal.wait_for(|connected| !connected) => {} }
                 }));
-                let answer = answer.and_then(|response| Assessment::from_response(response, &work.topics, work.policy).ok_or(InferenceFailure { kind: InferenceFailureKind::InvalidResponse, detail: "incomplete cognitive assessment", upstream_status: None, may_have_executed: true }));
+                let answer = answer.and_then(|response| Assessment::from_response(response, &work.topics, work.policy, work.follow_up).ok_or(InferenceFailure { kind: InferenceFailureKind::InvalidResponse, detail: "incomplete cognitive assessment", upstream_status: None, may_have_executed: true }));
                 let _ = result.send(answer);
             }
         })?;

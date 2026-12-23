@@ -276,6 +276,7 @@ pub enum ProposalOrigin {
     Observe,
     Decay,
     Intention,
+    SemanticIntention,
     SemanticAttention,
     SemanticAffect,
 }
@@ -310,6 +311,7 @@ impl ProposalOrigin {
             Self::Observe => "observe",
             Self::Decay => "decay",
             Self::Intention => "intention",
+            Self::SemanticIntention => "semantic_intention",
             Self::SemanticAttention => "semantic_attention",
             Self::SemanticAffect => "semantic_affect",
         }
@@ -321,6 +323,7 @@ impl ProposalOrigin {
             "observe" => Some(Self::Observe),
             "decay" => Some(Self::Decay),
             "intention" => Some(Self::Intention),
+            "semantic_intention" => Some(Self::SemanticIntention),
             "semantic_attention" => Some(Self::SemanticAttention),
             "semantic_affect" => Some(Self::SemanticAffect),
             _ => None,
@@ -348,7 +351,7 @@ pub struct StateProposal {
     /// adoption (the kernel writes `expected_revision + 1`).
     pub after: CognitiveState,
     pub affect_signal: Option<AffectSignal>,
-    pub semantic_topic: Option<(String, TopicPriority)>,
+    pub semantic_topic: Option<SemanticTopic>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -356,6 +359,13 @@ pub struct StateProposal {
 pub enum TopicPriority {
     Passing,
     Substantive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticTopic {
+    pub label: String,
+    pub priority: TopicPriority,
+    pub addressed: bool,
 }
 
 impl StateProposal {

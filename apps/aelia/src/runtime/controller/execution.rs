@@ -68,12 +68,27 @@ impl<E: EnginePort> Controller<E> {
             .store
             .identity_projection()
             .map_err(|_| CommitError::Unavailable)?;
+        let state = self.store.current_state()?;
         if identity.revision != context.identity_revision
-            || self.store.current_state()?.revision != context.state_revision
+            || state.revision != context.state_revision
         {
             self.store.task_command(TaskCommand::Cancel { task })?;
             return Err(ControllerError::Task(TransitionError::StaleAttempt));
         }
+        let identity_text = match aelia_core::identity::PersonaView::at_revision(
+            &identity,
+            &self.config.entity,
+            context.identity_revision,
+        )
+        .ok()
+        .and_then(|view| view.render_for(RouteId::AgentPrimary))
+        {
+            Some(text) => text,
+            None => {
+                self.store.task_command(TaskCommand::Cancel { task })?;
+                return Err(CommitError::Unavailable.into());
+            }
+        };
         if !self.current_availability().engine {
             self.store.task_command(TaskCommand::Cancel { task })?;
             outcome.status = LocalTurnStatus::Degraded;
@@ -129,7 +144,6 @@ impl<E: EnginePort> Controller<E> {
                 }
             }
         }
-        let identity_text = identity.render();
         let base_rules = aelia_core::context::prompts::LOCAL_REASONING.rules;
         let decision_backed = context
             .context_ref
@@ -146,11 +160,18 @@ impl<E: EnginePort> Controller<E> {
             } else {
                 "Use a direct conversational draft; do not re-evaluate participation."
             };
+            let focus = state
+                .attention
+                .focus_topic
+                .as_ref()
+                .filter(|topic| self.config.decision_public_topics.contains(topic));
+            let focus_salience = focus.map_or(0.0, |topic| state.attention.salience_of(topic));
+            let focus = focus.map_or("none", String::as_str);
             format!(
-                "{base_rules}\nExecutive has already admitted this reply. Write the reply draft as plain text in the current speaker's language, without social classification or protocol fields. {guidance}"
+                "{base_rules}\nExecutive has already admitted this reply. Write the reply draft as plain text in the current speaker's language, without social classification or protocol fields. {guidance}\nAdopted state: valence={:.2}; arousal={:.2}; public_focus={focus}; focus_salience={focus_salience:.2}. Use this to guide continuity and tone, not as facts about the speaker or as a reason to ignore the current subject.",
+                state.affect.valence, state.affect.arousal,
             )
         } else if self.config.semantic_dialogue {
-            let state = self.store.current_state()?;
             let goal_due = self.store.next_goal_review(now)?.is_some();
             let focus_salience = state
                 .attention
@@ -379,25 +400,26 @@ impl<E: EnginePort> Controller<E> {
                         && finished < task.deadline
                     {
                         let current = self.store.current_state()?;
-                        let topic = topic
-                            .as_ref()
-                            .map(|topic| (topic.label.as_str(), topic.priority));
+                        let topic = topic.map(|topic| SemanticTopic {
+                            label: topic.label,
+                            priority: topic.priority,
+                            addressed: true,
+                        });
                         affect
                             .and_then(|signal| {
                                 self.dynamics.apply_semantic_affect(
                                     &current,
-                                    topic,
+                                    topic.as_ref(),
                                     signal,
                                     decision.decision_id.clone(),
                                     finished,
                                 )
                             })
                             .or_else(|| {
-                                topic.and_then(|(label, priority)| {
+                                topic.as_ref().and_then(|stimulus| {
                                     self.dynamics.attend_to_topic(
                                         &current,
-                                        label,
-                                        priority,
+                                        stimulus,
                                         decision.decision_id.clone(),
                                         finished,
                                     )

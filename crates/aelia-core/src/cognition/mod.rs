@@ -30,7 +30,7 @@ pub mod decision;
 pub use aelia_domain::TopicPriority;
 use aelia_domain::{
     AffectActivation, AffectSignal, AffectState, AffectValence, AttentionState, CognitionConfig,
-    CognitiveState, Interest, ProposalOrigin, StateProposal,
+    CognitiveState, Interest, ProposalOrigin, SemanticTopic, StateProposal,
 };
 
 /// The input side of an observation, decoupled from the social envelope
@@ -133,21 +133,27 @@ impl CognitiveDynamics {
             for value in state.attention.salience.values_mut() {
                 *value = (*value * factor).clamp(0.0, 1.0);
             }
+            let weakest_gain = [self.config.overheard_gain, self.config.addressed_gain]
+                .into_iter()
+                .filter(|gain| *gain > 0.0)
+                .min_by(f32::total_cmp)
+                .unwrap_or(0.0);
+            let forget_below = self.config.focus_release_salience.min(weakest_gain * 0.125);
+            state
+                .attention
+                .salience
+                .retain(|_, value| *value > 0.0 && *value >= forget_below);
         }
         // Focus release: a focus whose salience has decayed below the
         // release threshold no longer holds attention. This is what
         // lets a challenger eventually capture (observe) and what
         // `decay` reports.
         if let Some(focus) = &state.attention.focus_topic
-            && state.attention.salience_of(focus) < self.config.focus_release_salience
+            && (state.attention.salience_of(focus) <= 0.0
+                || state.attention.salience_of(focus) < self.config.focus_release_salience)
         {
+            state.attention.salience.remove(focus);
             state.attention.focus_topic = None;
-        }
-        if self.config.salience_half_life_ms > 0 && now > from_salience {
-            state
-                .attention
-                .salience
-                .retain(|_, value| *value > 0.0 && *value >= self.config.focus_release_salience);
         }
     }
 
@@ -253,28 +259,36 @@ impl CognitiveDynamics {
     pub fn attend_to_topic(
         &self,
         current: &CognitiveState,
-        topic: &str,
-        priority: TopicPriority,
+        stimulus: &SemanticTopic,
         evidence: String,
         now: u64,
     ) -> Option<StateProposal> {
+        let topic = stimulus.label.as_str();
         if !valid_semantic_topic(topic) || now < current.updated_at {
             return None;
         }
         let mut after = current.clone();
         self.apply_decay(&mut after, now);
-        let gain = self.config.addressed_gain
-            * match priority {
-                TopicPriority::Passing => 0.25,
-                TopicPriority::Substantive => 0.75,
-            };
+        let gain = if stimulus.addressed {
+            self.config.addressed_gain
+        } else {
+            self.config.overheard_gain
+        } * match stimulus.priority {
+            TopicPriority::Passing => 0.25,
+            TopicPriority::Substantive => 0.75,
+        };
         let previous = after.attention.salience_of(topic);
         let raised = (previous + gain).clamp(0.0, 1.0);
-        if raised <= previous || raised < self.config.focus_release_salience {
+        if raised <= previous {
             return None;
         }
         let capture = match &after.attention.focus_topic {
-            None => priority == TopicPriority::Substantive,
+            None => {
+                stimulus.addressed
+                    && (stimulus.priority == TopicPriority::Substantive
+                        || previous >= self.config.focus_release_salience)
+                    && raised >= self.config.focus_release_salience
+            }
             Some(focus) if focus == topic => false,
             Some(focus) => raised > after.attention.salience_of(focus) + self.config.focus_margin,
         };
@@ -306,14 +320,14 @@ impl CognitiveDynamics {
             now,
             after,
         );
-        proposal.semantic_topic = Some((topic.to_owned(), priority));
+        proposal.semantic_topic = Some(stimulus.clone());
         Some(proposal)
     }
 
     pub fn apply_semantic_affect(
         &self,
         current: &CognitiveState,
-        topic: Option<(&str, TopicPriority)>,
+        topic: Option<&SemanticTopic>,
         signal: AffectSignal,
         evidence: String,
         now: u64,
@@ -325,9 +339,8 @@ impl CognitiveDynamics {
         {
             return None;
         }
-        let attention = topic.and_then(|(label, priority)| {
-            self.attend_to_topic(current, label, priority, evidence.clone(), now)
-        });
+        let attention = topic
+            .and_then(|stimulus| self.attend_to_topic(current, stimulus, evidence.clone(), now));
         let (mut after, semantic_topic) = match attention {
             Some(proposal) => (proposal.after, proposal.semantic_topic),
             None => {

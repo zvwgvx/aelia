@@ -1,7 +1,10 @@
 use crate::storage::{
-    SqliteStore, TaskCommitError, canonical::state, canonical::tasks, perception::ingress,
+    SqliteStore, TaskCommitError,
+    canonical::{goals, state, tasks},
+    perception::ingress,
 };
 use aelia_core::{
+    executive::goals::FollowUpPlan,
     state::kernel::{StateKernel, StateKernelError},
     tasks::TransitionError,
 };
@@ -173,9 +176,9 @@ impl SqliteStore {
         self.conn
             .query_row(
                 "SELECT goal_id FROM goals WHERE state IN ('active','proposed','suspended')
-            AND (initiator IS NULL OR review_budget>0) AND (deadline_ms IS NULL OR deadline_ms>?1)
+            AND initiator IS NOT ?2 AND (initiator IS NULL OR review_budget>0) AND (deadline_ms IS NULL OR deadline_ms>?1)
             ORDER BY priority DESC,coalesce(deadline_ms,9223372036854775807),sequence LIMIT 1",
-                [signed(now_ms)?],
+                params![signed(now_ms)?, goals::FOLLOW_UP_INITIATOR],
                 |row| row.get(0),
             )
             .optional()
@@ -225,15 +228,24 @@ impl SqliteStore {
         &mut self,
         command: ParticipationCommit<'_>,
     ) -> Result<ParticipationOutcome, ParticipationError> {
+        self.commit_with_follow_up(command, None)
+    }
+
+    pub fn commit_with_follow_up(
+        &mut self,
+        command: ParticipationCommit<'_>,
+        plan: Option<&FollowUpPlan>,
+    ) -> Result<ParticipationOutcome, ParticipationError> {
         let result = if self.ingress_prefix.is_some()
             && (command.checkpoint.is_none()
                 || command.task_deadline.is_some()
                 || command.closes_defer.is_some()
-                || command.reviewed_goal.is_some())
+                || command.reviewed_goal.is_some()
+                || plan.is_some())
         {
             Err(CommitError::InvalidInput.into())
         } else {
-            self.commit_participation_inner(command)
+            self.commit_participation_inner(command, plan)
         };
         if result.is_err()
             && let Some(failed) = &mut self.ingress_prefix
@@ -246,8 +258,34 @@ impl SqliteStore {
     fn commit_participation_inner(
         &mut self,
         command: ParticipationCommit<'_>,
+        plan: Option<&FollowUpPlan>,
     ) -> Result<ParticipationOutcome, ParticipationError> {
         let decision = command.decision;
+        let intention = command
+            .proposal
+            .filter(|proposal| proposal.origin == aelia_domain::ProposalOrigin::SemanticIntention);
+        let context = format!(
+            "cds-context:{}:{}",
+            aelia_core::cognition::decision::FOLLOW_UP_POLICY_REVISION,
+            decision.decision_id
+        );
+        if plan.is_some() != intention.is_some()
+            || plan.is_some()
+                && (decision.outcome != DecisionOutcome::Observe
+                    || decision.needs_reasoning
+                    || decision.recipient.is_some()
+                    || decision.audience != aelia_domain::Audience::Group
+                    || !decision.grant_refs.is_empty()
+                    || decision.context_ref.as_deref() != Some(context.as_str())
+                    || command
+                        .source_key
+                        .is_none_or(|key| !key.starts_with("local:"))
+                    || command.message.is_some()
+                    || command.closes_defer.is_some()
+                    || command.reviewed_goal.is_some())
+        {
+            return Err(CommitError::InvalidInput.into());
+        }
         if !valid_perception_id(&decision.decision_id)
             || command
                 .source_key
@@ -305,6 +343,7 @@ impl SqliteStore {
         let needs_delivery =
             command.message.is_some() && decision.outcome == DecisionOutcome::Respond;
         let records = 1
+            + 2 * u64::from(plan.is_some())
             + u64::from(command.proposal.is_some())
             + u64::from(command.task_deadline.is_some())
             + u64::from(command.checkpoint.is_some())
@@ -325,8 +364,9 @@ impl SqliteStore {
                 return Err(CommitError::InvalidInput.into());
             }
             let reviewed = conn.execute("UPDATE goals SET review_budget=CASE WHEN initiator IS NULL THEN review_budget ELSE review_budget-1 END
-                WHERE goal_id=?1 AND state IN ('active','proposed','suspended') AND (initiator IS NULL OR review_budget>0)
-                AND (deadline_ms IS NULL OR deadline_ms>?2)", params![goal,signed(command.now_ms)?])?;
+                WHERE goal_id=?1 AND state IN ('active','proposed','suspended') AND initiator IS NOT ?3
+                AND (initiator IS NULL OR review_budget>0) AND (deadline_ms IS NULL OR deadline_ms>?2)",
+                params![goal,signed(command.now_ms)?,goals::FOLLOW_UP_INITIATOR])?;
             if reviewed != 1 {
                 return Err(CommitError::Busy.into());
             }
@@ -356,13 +396,33 @@ impl SqliteStore {
         {
             return Err(CommitError::Busy.into());
         }
+        if matches!(plan, Some(FollowUpPlan::Form { .. }))
+            && !goals::can_open_follow_up(conn, command.now_ms, command.cognition.scheduler_quota)
+                .map_err(CommitError::from)?
+        {
+            return Err(CommitError::Busy.into());
+        }
         let mut sequence = None;
         let revision = if let Some(proposal) = command.proposal {
             let after = StateKernel::project(current, proposal, command.now_ms, command.cognition)?;
+            if let Some(FollowUpPlan::Form { topic, priority }) = plan
+                && (after.attention.focus_topic.as_ref() != Some(topic)
+                    || !command
+                        .cognition
+                        .interests
+                        .iter()
+                        .any(|interest| &interest.topic == topic)
+                    || after.attention.salience_of(topic)
+                        < command.cognition.engagement_salience_threshold
+                    || (after.attention.salience_of(topic) * 100.0).round() as u8 != *priority)
+            {
+                return Err(CommitError::InvalidInput.into());
+            }
             if matches!(
                 proposal.origin,
                 aelia_domain::ProposalOrigin::SemanticAttention
                     | aelia_domain::ProposalOrigin::SemanticAffect
+                    | aelia_domain::ProposalOrigin::SemanticIntention
             ) {
                 let context = decision
                     .context_ref
@@ -411,6 +471,21 @@ impl SqliteStore {
                 command.policy_revision.map(|revision| revision.to_le_bytes().to_vec()),
                 decision.revisit_at.map(signed).transpose()?, command.closes_defer],
         )?;
+        if let Some(plan) = plan {
+            let deadline = command
+                .now_ms
+                .checked_add(
+                    command
+                        .cognition
+                        .quota_window_ms
+                        .max(command.cognition.intention_ttl_ms)
+                        .saturating_mul(4)
+                        .clamp(1, 900_000),
+                )
+                .ok_or(CommitError::InvalidInput)?;
+            goals::adopt_follow_up(conn, &self.entity, plan, sequence, command.now_ms, deadline)
+                .map_err(CommitError::from)?;
+        }
         let task = if let Some((deadline, budget)) = command.task_deadline.zip(command.task_budget)
         {
             let outcome = tasks::task_in_transaction(

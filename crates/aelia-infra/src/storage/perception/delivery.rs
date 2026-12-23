@@ -5,6 +5,7 @@ use crate::storage::{
     perception::participation,
 };
 use aelia_core::action_gateway::reply_authorized;
+use aelia_core::perception::{AcknowledgedExchange, RelationshipContext, RelationshipQuery};
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{
     AttemptRef, AttemptResult, CommitError, ConversationScope, DecisionOutcome, DecisionReason,
@@ -283,7 +284,13 @@ impl<'a> ActionGateway<'a> {
         if !matches!(row.state, State::Dispatched | State::Uncertain) {
             return Err(DeliveryError::Conflict);
         }
-        transition(&tx, &entity, &row, state, external_id)?;
+        let receipt_sequence = transition(&tx, &entity, &row, state, external_id)?;
+        if state == State::Acknowledged {
+            tx.execute(
+                "UPDATE events SET ingested_at_ms=?1 WHERE sequence=?2",
+                params![signed(now)?, signed(receipt_sequence)?],
+            )?;
+        }
         if let Some(current) = tasks::read_task(&tx, row.intent.task())?
             && current.attempt == attempt.attempt_id
             && current.fence == attempt.fence
@@ -397,6 +404,73 @@ impl SqliteStore {
 
     pub fn delivery_state(&self, id: DeliveryId) -> Result<Option<State>, DeliveryError> {
         Ok(read_delivery(&self.conn, id)?.map(|row| row.state))
+    }
+
+    pub fn relationship_context(
+        &self,
+        query: &RelationshipQuery<'_>,
+    ) -> Result<Option<RelationshipContext>, DeliveryError> {
+        let scope = query.scope();
+        let mut statement = self.conn.prepare_cached(
+            "WITH recent AS MATERIALIZED (
+                 SELECT sequence, causation_id, task_attempt_ref, ingested_at_ms, kind, visibility,
+                        entity_id,conversation_platform,conversation_account,conversation_kind,
+                        conversation_id,conversation_thread
+                 FROM events ORDER BY sequence DESC LIMIT 4096
+             )
+             SELECT d.delivery_id, p.event_sequence, a.sequence, a.ingested_at_ms
+             FROM recent a CROSS JOIN platform_deliveries d ON d.decision_id=a.causation_id
+             JOIN participation p ON p.decision_id=d.decision_id
+             JOIN events i ON i.sequence=d.intent_sequence AND i.task_attempt_ref=a.task_attempt_ref
+             WHERE d.external_id=?1 AND d.state='acknowledged' AND a.kind='delivery.acknowledged'
+               AND a.sequence>i.sequence AND a.ingested_at_ms>=?8
+               AND a.visibility='private' AND a.entity_id=?2
+               AND a.conversation_platform=?3 AND a.conversation_account=?4 AND a.conversation_kind=?5
+               AND a.conversation_id=?6 AND a.conversation_thread IS ?7
+               AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.source_sequence IN (p.event_sequence,i.sequence,a.sequence))
+             LIMIT 2",
+        )?;
+        let mut rows = statement.query(params![
+            query.reply_to(),
+            self.entity.as_str(),
+            scope.platform.as_str(),
+            scope.account,
+            scope.kind.as_str(),
+            scope.conversation,
+            scope.thread,
+            signed(query.earliest_acknowledgement_ms())?,
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let unsigned = |index| -> Result<u64, DeliveryError> {
+            u64::try_from(row.get::<_, i64>(index)?).map_err(|_| CommitError::Unavailable.into())
+        };
+        let id = DeliveryId(unsigned(0)?);
+        let opening_sequence = unsigned(1)?;
+        let receipt_sequence = unsigned(2)?;
+        let acknowledged_at = unsigned(3)?;
+        if rows.next()?.is_some() {
+            return Ok(None);
+        }
+        let delivery = read_delivery(&self.conn, id)?.ok_or(CommitError::Unavailable)?;
+        let Some(external_id) = delivery.external_id.as_deref() else {
+            return Err(CommitError::Unavailable.into());
+        };
+        let context = query.project(AcknowledgedExchange {
+            entity: &self.entity,
+            opening: &delivery.message,
+            audience: &delivery.intent.target.audience,
+            external_id,
+            opening_sequence,
+            receipt_sequence,
+            acknowledged_at,
+        });
+        if context.is_some() && !current_decision(&self.conn, scope, &delivery.intent.decision_id)?
+        {
+            return Ok(None);
+        }
+        Ok(context)
     }
 
     pub fn recover_platform_deliveries(&mut self) -> Result<(), DeliveryError> {
@@ -605,7 +679,7 @@ fn transition(
     row: &StoredDelivery,
     state: State,
     receipt: Option<&str>,
-) -> Result<(), DeliveryError> {
+) -> Result<u64, DeliveryError> {
     let id = signed(row.intent.delivery_id.0)?;
     let state_name = state.as_str();
     tx.execute(
@@ -643,5 +717,5 @@ fn transition(
             signed(sequence)?,
         ],
     )?;
-    Ok(())
+    Ok(sequence)
 }

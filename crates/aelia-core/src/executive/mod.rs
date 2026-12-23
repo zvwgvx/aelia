@@ -82,6 +82,48 @@ impl SocialMeaning {
 }
 
 impl Executive {
+    pub fn select_follow_up(
+        &self,
+        assessment: &crate::cognition::decision::Assessment,
+        adopted: &CognitiveState,
+        config: &CognitionConfig,
+    ) -> Option<goals::FollowUpPlan> {
+        use goals::{FollowUpAdvice, FollowUpCandidate, FollowUpPlan, FollowUpReview};
+        let (candidate, advice) = assessment.follow_up?;
+        match candidate {
+            FollowUpCandidate::Form if advice == FollowUpAdvice::Track => {
+                let (topic, priority) = assessment.topic.as_ref()?;
+                if *priority != aelia_domain::TopicPriority::Substantive
+                    || !config
+                        .interests
+                        .iter()
+                        .any(|interest| &interest.topic == topic)
+                    || adopted.attention.focus_topic.as_ref() != Some(topic)
+                    || adopted.attention.salience_of(topic) < config.engagement_salience_threshold
+                {
+                    return None;
+                }
+                Some(FollowUpPlan::Form {
+                    topic: topic.clone(),
+                    priority: (adopted.attention.salience_of(topic) * 100.0).round() as u8,
+                })
+            }
+            FollowUpCandidate::Review {
+                opening_sequence,
+                revision,
+                state,
+            } => {
+                let action = FollowUpReview::select(state, advice)?;
+                Some(FollowUpPlan::Review {
+                    opening_sequence,
+                    revision,
+                    action,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn resolve_social(
         &self,
         admitted: &ParticipationDecision,
@@ -130,11 +172,60 @@ impl Executive {
         effective
     }
 
+    pub fn apply_relationship(
+        &self,
+        decision: &mut ParticipationDecision,
+        context: &crate::perception::RelationshipContext,
+    ) {
+        decision
+            .rationale_factors
+            .push(DecisionFactor::new("scoped-acknowledged-exchange"));
+        decision
+            .evidence_refs
+            .push(format!("event:{}", context.evidence_sequence()));
+    }
+
+    pub fn can_apply_quiet_persona(
+        &self,
+        decision: &ParticipationDecision,
+        original: &SocialContext,
+        assessment: &crate::cognition::decision::Assessment,
+    ) -> bool {
+        decision.outcome == DecisionOutcome::Respond
+            && original.addressed_entity.is_none()
+            && original.audience == aelia_domain::Audience::Group
+            && assessment.addressing == "group"
+    }
+
+    pub fn apply_persona(
+        &self,
+        decision: &mut ParticipationDecision,
+        original: &SocialContext,
+        assessment: &crate::cognition::decision::Assessment,
+        persona: &crate::identity::PersonaView<'_>,
+    ) {
+        if !self.can_apply_quiet_persona(decision, original, assessment) || !persona.prefers_quiet()
+        {
+            return;
+        }
+        decision.outcome = DecisionOutcome::Observe;
+        decision.reason = DecisionReason::SemanticObservation;
+        decision.recipient = None;
+        decision.needs_reasoning = false;
+        decision.revisit_at = None;
+        decision.expiry = None;
+        decision.grant_refs.clear();
+        decision
+            .rationale_factors
+            .push(DecisionFactor::new("persona-quiet-open-invitation"));
+    }
+
     pub fn apply_assessment(
         &self,
         decision: &mut ParticipationDecision,
         social: &aelia_domain::SocialContext,
         assessment: &crate::cognition::decision::Assessment,
+        entity: &EntityId,
         busy: bool,
         now: u64,
     ) {
@@ -149,7 +240,23 @@ impl Executive {
         {
             return;
         }
-        let mut outcome = assessment.participation;
+        let mut outcome = if assessment.explicit_silence {
+            DecisionOutcome::Observe
+        } else if assessment.participation == DecisionOutcome::Observe
+            && assessment.expects_reply
+            && social.addressed_entity.as_ref() == Some(entity)
+            && matches!(
+                social.audience,
+                aelia_domain::Audience::Group | aelia_domain::Audience::Participant(_)
+            )
+        {
+            decision
+                .rationale_factors
+                .push(DecisionFactor::new("cds-addressed-reply-expected"));
+            DecisionOutcome::Respond
+        } else {
+            assessment.participation
+        };
         if matches!(outcome, DecisionOutcome::Respond | DecisionOutcome::Defer) {
             if decision.reason == DecisionReason::NotAddressed {
                 return;
@@ -316,6 +423,7 @@ mod tests {
         let mut assessment = crate::cognition::decision::Assessment {
             participation: DecisionOutcome::Respond,
             explicit_silence: false,
+            expects_reply: false,
             addressing: "group".into(),
             relevance: 2.0,
             deep_reasoning: false,
@@ -323,6 +431,7 @@ mod tests {
             significance: 1.0,
             affect: None,
             topic: None,
+            follow_up: None,
             evidence: vec!["cds-request:synthetic".into()],
         };
         let run = |target, quiet, busy, assessment: &crate::cognition::decision::Assessment| {
@@ -352,7 +461,7 @@ mod tests {
                     grant_refs: &[],
                 },
             );
-            Executive.apply_assessment(&mut decision, &social, assessment, busy, 1);
+            Executive.apply_assessment(&mut decision, &social, assessment, &entity, busy, 1);
             decision
         };
         let group = run(None, None, false, &assessment);
@@ -367,8 +476,33 @@ mod tests {
         let busy = run(None, None, true, &assessment);
         assert_eq!(busy.reason, DecisionReason::SemanticDefer);
         assert!(!busy.needs_reasoning);
-        assessment.explicit_silence = true;
         assessment.participation = DecisionOutcome::Observe;
+        assessment.expects_reply = true;
+        let addressed = run(Some(entity.clone()), None, false, &assessment);
+        assert_eq!(addressed.outcome, DecisionOutcome::Respond);
+        assert_eq!(addressed.recipient.as_ref(), Some(&speaker));
+        assert_eq!(addressed.audience, Audience::Group);
+        for target in [None, Some(EntityId::new("other"))] {
+            assert_eq!(
+                run(target, None, false, &assessment).outcome,
+                DecisionOutcome::Observe
+            );
+        }
+        assert_eq!(
+            run(Some(entity.clone()), Some(100), false, &assessment).reason,
+            DecisionReason::QuietWindow
+        );
+        assert_eq!(
+            run(Some(entity.clone()), None, true, &assessment).outcome,
+            DecisionOutcome::Defer
+        );
+        assessment.expects_reply = false;
+        assert_eq!(
+            run(Some(entity.clone()), None, false, &assessment).outcome,
+            DecisionOutcome::Observe
+        );
+        assessment.participation = DecisionOutcome::Respond;
+        assessment.explicit_silence = true;
         let silence = run(Some(entity.clone()), Some(100), true, &assessment);
         assert_eq!(silence.reason, DecisionReason::ExplicitSilence);
         assert_eq!(silence.revisit_at, None);
