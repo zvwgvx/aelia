@@ -6,6 +6,11 @@
 - **Never add `Co-Authored-By: Claude Code <noreply@anthropic.com>` or any other AI, bot, assistant, or third-party authorship or contributor attribution.** Do not add such attribution in commit trailers, squash/merge messages, pull request descriptions, or contributor lists. This applies even when a tool or template suggests automatic attribution.
 - Do not commit, push, open a pull request, or merge unless the owner explicitly requests that action. Before a requested commit, verify both the effective author and committer and check the final message for unwanted attribution. If the identity or message cannot be verified, stop before committing.
 
+## Owner directive — development machines are test-only (2026-12-23)
+
+- Never deploy AELIA to a development machine, including the owner's MacBook. The MacBook is a development environment, not a deployment host. Do not install AELIA for persistent operation, register a LaunchAgent, LaunchDaemon, login item, or other autostart, or leave a persistent background service running there.
+- Tests are allowed, including live integration tests using the approved providers and synthetic data. Run them as explicitly invoked, bounded processes with isolated test state. Stop test processes and remove test-owned temporary artifacts when finished. Live inference and first-instance validation do not authorize a local deployment.
+
 ## Owner directive — mandatory live inference (2026-12-16)
 
 **HIGHEST CURRENT IMPLEMENTATION PRIORITY: FIRST LIVING INSTANCE. REAL QWEN4 AND REAL HINDSIGHT ARE MANDATORY.**
