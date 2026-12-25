@@ -1,6 +1,6 @@
 # AELIA v0.4.0
 
-Greenfield Rust implementation. The [architecture specification](docs/architecture/AELIA_Architecture_Specification_v0.4.0.md) is the source of truth. The [implementation plan](docs/superpowers/plans/2026-12-14-aelia-v0.4.0-reimplementation.md) includes a historical survey; none of the old project is required to build or run this workspace.
+AELIA is a Rust cognitive architecture framework for one persistent digital entity interacting with multiple users. Each runtime is bound to one configured entity; the framework does not supply a reference entity's identity profile, backstory or social relationships. `meii` is the first reference entity, whose identity profile is separate and not included in this milestone. Identity & Personality v0.1 is deprecated. The [architecture specification](docs/architecture/AELIA_Architecture_Specification_v0.4.0.md) is the source of truth. The [implementation plan](docs/superpowers/plans/2026-12-14-aelia-v0.4.0-reimplementation.md) includes a historical survey; none of the old project is required to build or run this workspace.
 
 ## Local build and demo
 
@@ -18,13 +18,13 @@ Unconfigured `local-text` is an explicitly in-memory demo. `init` and `inspect` 
 
 ## Owner service
 
-On the installed macOS owner instance, run `aelia start`, then `aelia chat`. Use `aelia status` from another terminal. `quit` or EOF closes only Chat; `aelia stop` drains the service, and `aelia restart` starts a new process on the same canonical state. Starting or restarting the managed instance uses the per-user LaunchAgent. `aelia serve` instead runs in the foreground; do not run it beside the managed process on the same store. On Unix without launchd, run `aelia serve --config <file>` under the OS service manager and use the same IPC clients. `SIGTERM` and `SIGINT` enter the same bounded drain as `stop`.
+Development machines are test-only. Run `aelia serve --config <test-config>` as a bounded foreground test against isolated state; do not install or use a LaunchAgent, LaunchDaemon, or autostart. Use `aelia chat` and `aelia status` from another terminal with the same `--state-dir`. `exit` or EOF closes only Chat. `aelia stop`, `SIGTERM`, and `SIGINT` enter the same bounded service drain. Verify the test service has exited before removing test state. Persistent operation is only for a dedicated host designated by the owner.
 
-Only `serve` resolves provider credentials and opens the canonical writer for interactive use. The installed configuration references the existing protected gateway JSON and the private Hindsight secret file. Chat and control do not read those secrets. The state directory contains owner-only `chat.sock` and `control.sock`; each Chat connection has isolated transient working context. Retained memory and identity survive reconnects and service restarts. External platform adapters are not activated by this installation.
+Only `serve` resolves provider credentials and opens the canonical writer for interactive use. Chat and control do not resolve those secrets. The state directory contains owner-only `chat.sock` and `control.sock`; each Chat connection has isolated transient working context. Retained memory and identity survive reconnects and service restarts. Do not enable external platform adapters in synthetic evaluation.
 
 ## Private LLM gateway
 
-The source runtime hosts an OpenAI Chat Completions relay inside `aelia serve`. DSHarness receives a generated loopback URL and a per-service caller key, not the provider key. The installed Qwen overlay and memory bridge must match the binary. No client-facing inference API is exposed.
+The source runtime hosts an OpenAI Chat Completions relay inside `aelia serve`. DSHarness receives a generated loopback URL and a per-service caller key, not the provider key. Use the pinned DSHarness SDK and the matching [primary profile and memory bridge](deploy/dsh); the approved primary model is `cx/gpt-6-luna` at medium effort. No client-facing inference API is exposed.
 
 For Hindsight, the same loopback listener uses `AELIA_LLM_GATEWAY_PORT`. Configure three distinct local caller keys in the service via `AELIA_LLM_GATEWAY_RETAIN_KEY_REF`, `AELIA_LLM_GATEWAY_REFLECT_KEY_REF` and `AELIA_LLM_GATEWAY_DEFAULT_KEY_REF`. The [isolated Compose stack](deploy/hindsight/compose.yaml) supplies the corresponding caller keys to Hindsight and uses separate retain, reflect and default URLs. Its `host.docker.internal` path requires Docker networking that reaches the host loopback listener. The standalone stopped-service `memory reflect` command uses the same gateway settings. Do not point an installed Hindsight deployment at this configuration without migrating both sides together; a pre-existing Hindsight instance configured with a direct provider URL is still a direct caller.
 
@@ -45,7 +45,9 @@ Omit `addressed` or set it to `null` for unaddressed speech. EOF ends a session;
 
 In normal `aelia chat`, stdout contains only replies; operational diagnostics go to stderr. To inspect silent decisions or reasons, use `aelia status` or Chat's `--jsonl` mode. Interests can influence attention but do not decide whether a known, addressed speaker is eligible for a reply.
 
-With `engine.routes."cognitive.decision"` enabled on the service, `aelia chat --jsonl --nonconfidential --state-dir "$state_dir"` declares an entire session eligible for System One. Use it only for synthetic or otherwise nonpersonal, nonconfidential observations. Ordinary Chat does not send text to that route; unsupported disclosure is reported as degradation, not as a social decline or a generation fallback. Add `"topology":{"audience":"group","reply_to":2}` (or `"audience":"direct"`) to identify conversation topology. `reply_to` is optional and refers to an earlier eligible input line in the same socket session and audience. Direct history is restricted to the same sender/recipient pair; omit topology for unknown audience and no history. The Executive may admit an indirect or open group invitation but never overrides an explicit recipient with a model answer. An eligible deferred turn gets at most one fresh assessment while the original terminal and deadline are valid; disconnect, stale revisions or model failure cannot dispatch generation for it.
+In JSONL Chat, `"topology":{"audience":"group","conversation":"garden","reply_to":2}` selects a named group. For a named direct conversation use `"audience":"direct"`; the speaker label is also part of the direct scope, so two peers using `"conversation":"garden"` do not share a bank or working history. `reply_to` is optional and must reference an eligible earlier input line in the same socket session and exact scope and audience. A named scope is owner-local attribution, not authenticated platform identity or consent to disclose text.
+
+With `engine.routes."cognitive.decision"` enabled on the service, `aelia chat --jsonl --nonconfidential --state-dir "$state_dir"` separately declares an entire session eligible for System One. Use it only for synthetic or otherwise nonpersonal, nonconfidential observations. Ordinary Chat does not send text to that route. A failed attested assessment does not fall back to primary generation. The Executive may admit an indirect or open group invitation but never overrides an explicit recipient with a model answer. An eligible deferred turn gets at most one fresh assessment while the original terminal and deadline are valid; disconnect, stale revisions or model failure cannot dispatch generation for it.
 
 Set `[cognition].decision_public_topics` to the subset of declared interests approved for provider disclosure; labels must be lowercase, hyphen-separated, and 3–48 characters. Other labels, identity fields, memory, actual participant IDs, and generated replies are excluded. `[cognition.decision_policy]` accepts `affect_min_intensity_percent`, `substantive_topic_percent` and `boolean_acceptance_percent` (default 50 each). Emotional impact is independent of memory significance. These are policy controls, not calibrated confidence claims.
 
@@ -79,3 +81,28 @@ aelia belief retract juniper-report 1 "$state_dir" aelia
 ```
 
 `memory bind` creates or reads the one local binding; it does not provision, change, or enable a provider bank. `belief adopt` uses the exact retained text and provenance, so retain the attributed report rather than asserting its contents as verified. It requires a new belief ID and a current, index-eligible native operator report. `belief retract` takes the current belief revision, not the source sequence, and still works after the source is corrected and suppressed. These commands are offline, require the canonical writer lock, and do not send data or grant access.
+
+### Named Chat memory banks
+
+In `[memory.hindsight]`, list explicitly provisioned named banks in `scoped_banks` (for example `scoped_banks = ["garden-group", "garden-fern"]`). `bank_id` is optional and reserved for owner-local memory. Banks must be distinct, with at most 64 total. Set the Hindsight endpoint and a secret reference, and initialize the state with the same configuration. With `serve` stopped, bind each bank to exactly one named group or direct peer and explicitly approve reports for indexing:
+
+```sh
+aelia memory bind-scope garden-group garden group --config "$config"
+aelia memory bind-scope garden-fern garden peer:fern --config "$config"
+aelia memory retain-scope fern-report garden-fern fern --index-eligible --config "$config" < report.txt
+aelia memory correct-scope fern-correction garden-fern 12 --config "$config" < correction.txt
+```
+
+Use the original retained sequence in place of `12`, and pass `--state-dir` too if it is not set in the config. The bind command does not provision a Hindsight bank. `serve` refuses a named bank without a canonical binding and grants recall only for a matching scope; an unbound scope does not borrow owner-local memory. A report remains attributed and unverified; correction is an operator statement, not a new utterance by the original speaker.
+
+To retain a reply, stop `serve` after Chat acknowledges the delivery, then run `aelia memory retain-scope-presentation <key> <bank> <delivery-id> --index-eligible <purpose> --config "$config"` with the exact `output` text on stdin, without adding a newline. The receipt cannot be retained under a different scope. Restart the bounded service to settle indexing or deletion. With the service stopped, `aelia memory reflect-scope <bank> --config "$config"` reads a question from stdin and returns an unadopted draft with current canonical sources.
+
+Use the stopped-service owner commands to provisionally adopt a retained native report, contest it with another report in the same bank, or retract it:
+
+```sh
+aelia belief review-scope fern-report-review garden-fern 0 12 --config "$config"
+aelia belief contest-scope fern-report-review garden-fern 1 18 --config "$config"
+aelia belief retract-scope fern-report-review garden-fern 2 --config "$config"
+```
+
+Use a new entity-wide belief ID and expected revision `0` for the first review; later changes take the current belief revision. `12` and `18` are retained source sequences, not belief revisions. A review does not verify the report or grant permissions. Authorized tool recall can include a current review's status, validity and citations only when it returns all the supporting and contradicting sources in that batch and the annotation fits. It otherwise returns just the selected evidence. Retraction can follow source correction or suppression. [Named Chat portable history](docs/architecture/aelia-recovery.md#named-chat-portable-history) transfers one exact bank at a time to an independently initialized store, using the current authority's deletion ledger. It does not reuse the source provider index.
