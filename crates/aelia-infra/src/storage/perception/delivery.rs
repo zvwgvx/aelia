@@ -1,6 +1,6 @@
 use crate::storage::{
     SqliteStore, TaskCommitError,
-    canonical::tasks,
+    canonical::{social, tasks},
     perception::ingress::{db_error, ensure_unpaused, signed},
     perception::participation,
 };
@@ -466,7 +466,14 @@ impl SqliteStore {
             receipt_sequence,
             acknowledged_at,
         });
-        if context.is_some() && !current_decision(&self.conn, scope, &delivery.intent.decision_id)?
+        if context.is_some()
+            && (!current_decision(&self.conn, scope, &delivery.intent.decision_id)?
+                || !social::message_unchanged(
+                    &self.conn,
+                    scope,
+                    external_id,
+                    signed(receipt_sequence)?,
+                )?)
         {
             return Ok(None);
         }
@@ -531,25 +538,44 @@ pub fn target_for(
     })
 }
 
-fn current_decision(
+pub(in crate::storage) fn current_decision(
     conn: &Connection,
-    scope: &aelia_domain::ConversationScope,
+    scope: &ConversationScope,
     id: &str,
-) -> Result<bool, DeliveryError> {
-    let current: bool = conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM events later JOIN participation p ON p.event_sequence=later.sequence
-         WHERE later.sequence > (WITH RECURSIVE lineage(event_sequence, parent) AS (
+) -> Result<bool, CommitError> {
+    let origin = conn
+        .prepare_cached(
+            "WITH RECURSIVE lineage(event_sequence, parent) AS (
              SELECT event_sequence, closes_defer FROM participation WHERE decision_id=?1
-             UNION ALL SELECT prior.event_sequence, prior.closes_defer FROM participation prior JOIN lineage ON prior.decision_id=lineage.parent
-             ) SELECT min(event_sequence) FROM lineage)
-           AND later.conversation_platform=?2 AND later.conversation_account=?3 AND later.conversation_kind=?4
-           AND later.conversation_id=?5 AND later.conversation_thread IS ?6
-           AND json_extract(p.message_json,'$.message_id')=(SELECT json_extract(message_json,'$.message_id') FROM participation WHERE decision_id=?1)
-           AND json_extract(p.message_json,'$.operation') IN ('Edit','Delete'))",
-        params![id, scope.platform.as_str(), scope.account, scope.kind.as_str(), scope.conversation, scope.thread],
-        |row| row.get(0),
-    )?;
-    Ok(current)
+             UNION ALL SELECT prior.event_sequence, prior.closes_defer FROM participation prior
+                 JOIN lineage ON prior.decision_id=lineage.parent
+         )
+         SELECT json_extract(p.message_json,'$.message_id'),p.event_sequence
+         FROM participation p JOIN events e ON e.sequence=p.event_sequence
+         WHERE p.event_sequence=(SELECT min(event_sequence) FROM lineage)
+           AND e.conversation_platform=?2 AND e.conversation_account=?3 AND e.conversation_kind=?4
+           AND e.conversation_id=?5 AND e.conversation_thread IS ?6
+           AND NOT EXISTS (SELECT 1 FROM suppressions s
+               WHERE s.source_sequence IN (SELECT event_sequence FROM lineage))",
+        )
+        .map_err(db_error)?
+        .query_row(
+            params![
+                id,
+                scope.platform.as_str(),
+                scope.account,
+                scope.kind.as_str(),
+                scope.conversation,
+                scope.thread
+            ],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some((Some(message), sequence)) = origin else {
+        return Ok(false);
+    };
+    social::message_unchanged(conn, scope, &message, sequence)
 }
 
 fn participation_record(

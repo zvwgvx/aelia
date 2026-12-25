@@ -46,9 +46,15 @@ const BELIEF_REVISIONS_MIGRATION: &str = include_str!("../../migrations/0029_bel
 const MEMORY_TIMING_MIGRATION: &str = include_str!("../../migrations/0030_memory_timing.sql");
 const LOCAL_PRESENTATION_MIGRATION: &str =
     include_str!("../../migrations/0031_local_presentation.sql");
+const SCOPED_SOCIAL_MIGRATION: &str =
+    include_str!("../../migrations/0032_scoped_social_observations.sql");
+const SOCIAL_LINEAGE_MIGRATION: &str =
+    include_str!("../../migrations/0033_social_message_lineage.sql");
 pub(super) const BELIEF_HISTORY_SCHEMA: i64 = 29;
 const MEMORY_TIMING_SCHEMA: i64 = 30;
-pub(super) const SCHEMA_VERSION: i64 = 31;
+const LOCAL_PRESENTATION_SCHEMA: i64 = 31;
+const SCOPED_SOCIAL_SCHEMA: i64 = 32;
+pub(super) const SCHEMA_VERSION: i64 = 33;
 
 pub struct SqliteStore {
     pub(super) conn: Connection,
@@ -248,6 +254,10 @@ impl SqliteStore {
             tx.execute_batch(MEMORY_TIMING_MIGRATION)
                 .map_err(unavailable)?;
             tx.execute_batch(LOCAL_PRESENTATION_MIGRATION)
+                .map_err(unavailable)?;
+            tx.execute_batch(SCOPED_SOCIAL_MIGRATION)
+                .map_err(unavailable)?;
+            tx.execute_batch(SOCIAL_LINEAGE_MIGRATION)
                 .map_err(unavailable)?;
             tx.execute(
                 "INSERT INTO canonical_head VALUES (1, ?1, 0, 0, 1, 0)",
@@ -524,10 +534,13 @@ impl SqliteStore {
             }
         }
         match command {
-            CanonicalCommand::CorrectLocalExperience { .. } => self.commit_correction(command),
-            CanonicalCommand::RetainLocalPresentation { .. } => {
+            CanonicalCommand::CorrectLocalExperience { .. }
+            | CanonicalCommand::CorrectScopedExperience { .. } => self.commit_correction(command),
+            CanonicalCommand::RetainLocalPresentation { .. }
+            | CanonicalCommand::RetainScopedPresentation { .. } => {
                 self.commit_presentation_experience(command)
             }
+            CanonicalCommand::RetainScopedReport { .. } => self.commit_scoped_report(command),
             _ => self.commit_durable(command, false),
         }
     }
@@ -629,12 +642,21 @@ impl SqliteStore {
             // Routed to `commit_envelope` above; unreachable here.
             CanonicalCommand::Envelope { .. } => return Err(CommitError::Unavailable),
             CanonicalCommand::CorrectLocalExperience { .. }
-            | CanonicalCommand::RetainLocalPresentation { .. } => {
+            | CanonicalCommand::RetainLocalPresentation { .. }
+            | CanonicalCommand::CorrectScopedExperience { .. }
+            | CanonicalCommand::RetainScopedPresentation { .. }
+            | CanonicalCommand::RetainScopedReport { .. } => {
                 return Err(CommitError::InvalidInput);
             }
         };
         let event_id = format!("{}:{sequence}", self.entity.as_str());
         tx.execute("INSERT INTO events(sequence, event_id, schema_version, kind, source, scope, state_revision, identity_revision, base_state_revision, state_value, approved_text, entity_id, retention_class, memory_eligible, content_history, ingested_at_ms) VALUES (?1, ?2, 1, ?3, ?4, 'local', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, CASE WHEN ?13 THEN CAST(round(unixepoch('subsec')*1000) AS INTEGER) END)", params![sequence, event_id, kind, source, result_revision, identity_revision, base, value, approved_text, self.entity.as_str(), if job == Some("memory") { "index_eligible" } else { "journal" }, job == Some("memory"), approved_text.is_some()]).map_err(unavailable)?;
+        if job == Some("memory") {
+            crate::storage::memory::retention::avoid_imported_source_alias(
+                &tx,
+                u64::try_from(sequence).map_err(unavailable)?,
+            )?;
+        }
         tx.execute(
             "INSERT INTO command_results(request_key, digest, sequence, state_revision, identity_revision) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![command.key(), &digest[..], sequence, result_revision, identity_revision],
@@ -722,8 +744,8 @@ impl SqliteStore {
         }
         let event_id_used: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
-                [&draft.event_id],
+                "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1 OR (?2 AND portable_source_id=?1))",
+                params![draft.event_id, draft.scope.memory_eligible && matches!(draft.payload, EventPayload::Experience { .. })],
                 |row| row.get(0),
             )
             .map_err(unavailable)?;
@@ -1091,8 +1113,57 @@ pub(super) fn legacy_fingerprint(command: &CanonicalCommand) -> [u8; 32] {
             digest_string(&mut hasher, rendered_text);
             digest_string(&mut hasher, purpose);
         }
+        CanonicalCommand::RetainScopedReport {
+            binding,
+            speaker,
+            text,
+            ..
+        } => {
+            hasher.update([6]);
+            digest_memory_binding(&mut hasher, binding);
+            digest_string(&mut hasher, speaker.as_str());
+            digest_string(&mut hasher, text);
+        }
+        CanonicalCommand::CorrectScopedExperience {
+            binding,
+            source_sequence,
+            text,
+            ..
+        } => {
+            hasher.update([7]);
+            digest_memory_binding(&mut hasher, binding);
+            hasher.update(source_sequence.to_le_bytes());
+            digest_string(&mut hasher, text);
+        }
+        CanonicalCommand::RetainScopedPresentation {
+            binding,
+            delivery,
+            rendered_text,
+            purpose,
+            ..
+        } => {
+            hasher.update([8]);
+            digest_memory_binding(&mut hasher, binding);
+            hasher.update(delivery.0.to_le_bytes());
+            digest_string(&mut hasher, rendered_text);
+            digest_string(&mut hasher, purpose);
+        }
     }
     hasher.finalize().into()
+}
+
+fn digest_memory_binding(hasher: &mut Sha256, binding: &aelia_domain::MemoryBinding) {
+    digest_string(hasher, &binding.bank);
+    if let Some(scope) = &binding.conversation {
+        hasher.update([1]);
+        digest_string(hasher, scope.platform.as_str());
+        digest_string(hasher, &scope.account);
+        digest_string(hasher, scope.kind.as_str());
+        digest_string(hasher, &scope.conversation);
+        digest_string_opt(hasher, scope.thread.as_deref());
+    } else {
+        hasher.update([0]);
+    }
 }
 
 fn digest_payload(hasher: &mut Sha256, payload: &EventPayload) {
@@ -1180,8 +1251,16 @@ pub(super) fn upgrade_recent_schema(conn: &Connection, version: i64) -> Result<(
         conn.execute_batch(MEMORY_TIMING_MIGRATION)
             .map_err(unavailable)?;
     }
-    if version < SCHEMA_VERSION {
+    if version < LOCAL_PRESENTATION_SCHEMA {
         conn.execute_batch(LOCAL_PRESENTATION_MIGRATION)
+            .map_err(unavailable)?;
+    }
+    if version < SCOPED_SOCIAL_SCHEMA {
+        conn.execute_batch(SCOPED_SOCIAL_MIGRATION)
+            .map_err(unavailable)?;
+    }
+    if version < SCHEMA_VERSION {
+        conn.execute_batch(SOCIAL_LINEAGE_MIGRATION)
             .map_err(unavailable)?;
     }
     Ok(())

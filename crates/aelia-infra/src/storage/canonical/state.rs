@@ -22,7 +22,8 @@
 use crate::storage::SqliteStore;
 use aelia_core::state::kernel::{StateKernelError, StateStore, ValidatedAdoption};
 use aelia_domain::{
-    AffectState, AttentionState, CognitiveState, ProposalOrigin, SchedulerState, StateProposal,
+    AffectState, AttentionScope, AttentionState, CognitiveState, ProposalOrigin, SchedulerState,
+    StateProposal,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -62,6 +63,9 @@ impl StateStore for SqliteStore {
     }
 
     fn adopt(&mut self, adoption: ValidatedAdoption<'_>) -> Result<Option<u64>, StateKernelError> {
+        if adoption.proposal().attention_scope != AttentionScope::OwnerLocal {
+            return Err(StateKernelError::InvalidProposal);
+        }
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(unavailable)?;
         let current = read_state(&tx)?.ok_or(StateKernelError::Unavailable)?;
@@ -180,6 +184,12 @@ pub(in crate::storage) fn adopt_semantic_state(
     {
         return Err(StateKernelError::InvalidProposal);
     }
+    let scope = super::social::local_scope(tx, &decision.decision_id).map_err(unavailable)?;
+    if proposal.attention_scope
+        != AttentionScope::for_conversation(scope.as_ref(), &decision.audience)
+    {
+        return Err(StateKernelError::InvalidProposal);
+    }
     let current = read_state(tx)?.ok_or(StateKernelError::Unavailable)?;
     let after =
         aelia_core::state::kernel::StateKernel::project(&current, proposal, now, cognition)?;
@@ -194,6 +204,9 @@ pub(in crate::storage) fn adopt_semantic_state(
     ).map_err(unavailable)?;
     if changed != 1 {
         return Err(StateKernelError::Unavailable);
+    }
+    if let Some(scope) = scope {
+        super::social::scope_event(tx, sequence, &scope).map_err(unavailable)?;
     }
     Ok(())
 }
@@ -229,10 +242,8 @@ pub(in crate::storage) fn read_state(
 
 fn encode_state(state: &CognitiveState, state_value: i64) -> String {
     serde_json::json!({
-        "attention": {
-            "focus_topic": state.attention.focus_topic,
-            "salience": state.attention.salience,
-        },
+        "attention": state.attention,
+        "conversation_attention": state.conversation_attention,
         "affect": { "valence": state.affect.valence, "arousal": state.affect.arousal },
         "affect_updated_at": state.affect_updated_at,
         "scheduler": {
@@ -324,12 +335,20 @@ fn decode_state(
     {
         return Err(StateKernelError::Unavailable);
     }
-    Ok(CognitiveState {
+    let (attention, conversation_attention) = match object.get("conversation_attention") {
+        Some(entries) => (
+            AttentionState {
+                focus_topic,
+                salience,
+            },
+            serde_json::from_value(entries.clone()).map_err(unavailable)?,
+        ),
+        None => (AttentionState::default(), Vec::new()),
+    };
+    let state = CognitiveState {
         revision: u64::try_from(revision).map_err(unavailable)?,
-        attention: AttentionState {
-            focus_topic,
-            salience,
-        },
+        attention,
+        conversation_attention,
         affect: AffectState {
             valence: valence as f32,
             arousal: arousal as f32,
@@ -342,7 +361,11 @@ fn decode_state(
             window_started_at,
         },
         updated_at,
-    })
+    };
+    if !state.valid_conversation_attention() {
+        return Err(StateKernelError::Unavailable);
+    }
+    Ok(state)
 }
 
 fn optional_clock(value: Option<&serde_json::Value>) -> Result<Option<u64>, StateKernelError> {

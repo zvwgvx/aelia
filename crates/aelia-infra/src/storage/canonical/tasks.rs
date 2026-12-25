@@ -201,12 +201,21 @@ impl SqliteStore {
             &mut decision.decision_id,
             format!("decision:{sequence}:social"),
         );
+        let scope = super::social::local_scope(&tx, &admitted).map_err(TaskCommitError::Store)?;
+        let scope_json = scope
+            .as_ref()
+            .map(super::social::encode_scope)
+            .transpose()
+            .map_err(TaskCommitError::Store)?;
+        if let Some(scope) = &scope {
+            super::social::scope_event(&tx, sequence, scope).map_err(TaskCommitError::Store)?;
+        }
         decision.trigger_refs = vec![admitted];
         let encoded = serde_json::to_string(&decision)
             .map_err(|_| TaskCommitError::Store(CommitError::InvalidInput))?;
         tx.execute(
-            "INSERT INTO participation(decision_id,event_sequence,decision_json) VALUES (?1,?2,?3)",
-            params![decision.decision_id, signed(sequence)?, encoded],
+            "INSERT INTO participation(decision_id,event_sequence,decision_json,local_scope_json) VALUES (?1,?2,?3,?4)",
+            params![decision.decision_id, signed(sequence)?, encoded, scope_json],
         )?;
         tx.commit()?;
         Ok(
@@ -385,7 +394,12 @@ pub(in crate::storage) fn task_in_transaction(
             .map(|value| serde_json::from_str(&value))
             .transpose()
             .map_err(|_| TaskCommitError::Store(CommitError::Unavailable))?;
-        let scope = message.as_ref().map(|message| &message.scope);
+        let local_scope =
+            super::social::local_scope(tx, &row.decision).map_err(TaskCommitError::Store)?;
+        let scope = message
+            .as_ref()
+            .map(|message| &message.scope)
+            .or(local_scope.as_ref());
         tx.execute("INSERT INTO events(sequence,event_id,schema_version,kind,source,scope,state_revision,identity_revision,entity_id,task_ref,task_attempt_ref,
                 causation_id,visibility,conversation_platform,conversation_account,conversation_kind,conversation_id,conversation_thread)
                 SELECT ?1,?2,1,?3,'core','local',state_revision,identity_revision,entity_id,?4,?5,?6,?7,?8,?9,?10,?11,?12 FROM canonical_head WHERE singleton=1",
@@ -507,12 +521,13 @@ fn task_context(
         .map(|json| serde_json::from_str(&json))
         .transpose()
         .map_err(|_| TaskCommitError::Store(CommitError::Unavailable))?;
+    let local_scope = super::social::local_scope(conn, id).map_err(TaskCommitError::Store)?;
     Ok(TaskContext {
         context_ref: decision.context_ref,
         state_revision: decision.state_revision,
         identity_revision: decision.identity_revision,
         grant_refs: decision.grant_refs,
-        scope: message.map(|message| message.scope),
+        scope: message.map(|message| message.scope).or(local_scope),
         budget,
     })
 }

@@ -1,11 +1,14 @@
 use crate::storage::{
     SqliteStore, TaskCommitError,
-    canonical::{goals, state, tasks},
+    canonical::{goals, social, state, tasks},
     perception::ingress,
 };
 use aelia_core::{
     executive::goals::FollowUpPlan,
-    state::kernel::{StateKernel, StateKernelError},
+    state::{
+        kernel::{StateKernel, StateKernelError},
+        social::SocialObservation,
+    },
     tasks::TransitionError,
 };
 use aelia_domain::{
@@ -236,6 +239,16 @@ impl SqliteStore {
         command: ParticipationCommit<'_>,
         plan: Option<&FollowUpPlan>,
     ) -> Result<ParticipationOutcome, ParticipationError> {
+        self.commit_turn(command, plan, None, None)
+    }
+
+    pub fn commit_turn(
+        &mut self,
+        command: ParticipationCommit<'_>,
+        plan: Option<&FollowUpPlan>,
+        local_scope: Option<&aelia_domain::ConversationScope>,
+        interaction: Option<(&SocialObservation<'_>, Option<u64>)>,
+    ) -> Result<ParticipationOutcome, ParticipationError> {
         let result = if self.ingress_prefix.is_some()
             && (command.checkpoint.is_none()
                 || command.task_deadline.is_some()
@@ -245,7 +258,7 @@ impl SqliteStore {
         {
             Err(CommitError::InvalidInput.into())
         } else {
-            self.commit_participation_inner(command, plan)
+            self.commit_participation_inner(command, plan, local_scope, interaction)
         };
         if result.is_err()
             && let Some(failed) = &mut self.ingress_prefix
@@ -259,8 +272,43 @@ impl SqliteStore {
         &mut self,
         command: ParticipationCommit<'_>,
         plan: Option<&FollowUpPlan>,
+        local_scope: Option<&aelia_domain::ConversationScope>,
+        interaction: Option<(&SocialObservation<'_>, Option<u64>)>,
     ) -> Result<ParticipationOutcome, ParticipationError> {
         let decision = command.decision;
+        if local_scope.is_some_and(|scope| {
+            command.message.is_some()
+                || aelia_domain::ConversationScope::local_chat(
+                    &scope.conversation,
+                    &decision.audience,
+                )
+                .ok()
+                .as_ref()
+                    != Some(scope)
+        }) || interaction.is_some_and(|(observation, _)| {
+            command.source_key.is_none()
+                || command.closes_defer.is_some()
+                || command
+                    .message
+                    .map(|message| &message.scope)
+                    .or(local_scope)
+                    != Some(observation.scope())
+        }) {
+            return Err(CommitError::InvalidInput.into());
+        }
+        let conversation_scope = command
+            .message
+            .map(|message| &message.scope)
+            .or(local_scope);
+        let attention_scope =
+            aelia_domain::AttentionScope::for_conversation(conversation_scope, &decision.audience);
+        if command
+            .proposal
+            .is_some_and(|proposal| proposal.attention_scope != attention_scope)
+        {
+            return Err(CommitError::InvalidInput.into());
+        }
+        let local_scope_json = local_scope.map(social::encode_scope).transpose()?;
         let intention = command
             .proposal
             .filter(|proposal| proposal.origin == aelia_domain::ProposalOrigin::SemanticIntention);
@@ -343,6 +391,7 @@ impl SqliteStore {
         let needs_delivery =
             command.message.is_some() && decision.outcome == DecisionOutcome::Respond;
         let records = 1
+            + u64::from(interaction.is_some())
             + 2 * u64::from(plan.is_some())
             + u64::from(command.proposal.is_some())
             + u64::from(command.task_deadline.is_some())
@@ -374,8 +423,9 @@ impl SqliteStore {
         if let Some(id) = command.closes_defer {
             let due: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM participation WHERE decision_id=?1 AND revisit_at<=?2
+                 AND local_scope_json IS ?3
                  AND NOT EXISTS(SELECT 1 FROM participation closed WHERE closed.closes_defer=?1))",
-                params![id, signed(command.now_ms)?],
+                params![id, signed(command.now_ms)?, local_scope_json],
                 |row| row.get(0),
             )?;
             if !due {
@@ -405,18 +455,22 @@ impl SqliteStore {
         let mut sequence = None;
         let revision = if let Some(proposal) = command.proposal {
             let after = StateKernel::project(current, proposal, command.now_ms, command.cognition)?;
-            if let Some(FollowUpPlan::Form { topic, priority }) = plan
-                && (after.attention.focus_topic.as_ref() != Some(topic)
+            if let Some(FollowUpPlan::Form { topic, priority }) = plan {
+                let attention = after
+                    .attention_for(&attention_scope)
+                    .ok_or(CommitError::InvalidInput)?;
+                let salience = attention.salience_of(topic);
+                if attention.focus_topic.as_ref() != Some(topic)
                     || !command
                         .cognition
                         .interests
                         .iter()
                         .any(|interest| &interest.topic == topic)
-                    || after.attention.salience_of(topic)
-                        < command.cognition.engagement_salience_threshold
-                    || (after.attention.salience_of(topic) * 100.0).round() as u8 != *priority)
-            {
-                return Err(CommitError::InvalidInput.into());
+                    || salience < command.cognition.engagement_salience_threshold
+                    || (salience * 100.0).round() as u8 != *priority
+                {
+                    return Err(CommitError::InvalidInput.into());
+                }
             }
             if matches!(
                 proposal.origin,
@@ -439,6 +493,9 @@ impl SqliteStore {
             let adoption =
                 state::adopt_in_transaction(conn, &self.entity, &after, proposal, command.now_ms)?
                     .ok_or(CommitError::Busy)?;
+            if let Some(scope) = conversation_scope {
+                social::scope_event(conn, adoption, scope)?;
+            }
             if let Some(trigger) = sequence {
                 conn.execute(
                     "UPDATE events SET context_ref=(SELECT context_ref FROM events WHERE sequence=?1),
@@ -465,12 +522,18 @@ impl SqliteStore {
             .transpose()
             .map_err(|_| CommitError::InvalidInput)?;
         conn.prepare_cached(
-            "INSERT INTO participation(decision_id,event_sequence,source_key,decision_json,message_json,policy_revision,revisit_at,closes_defer) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO participation(decision_id,event_sequence,source_key,decision_json,message_json,policy_revision,revisit_at,closes_defer,local_scope_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         )?.execute(
             params![decision.decision_id, signed(sequence)?, command.source_key, decision_json, message_json,
                 command.policy_revision.map(|revision| revision.to_le_bytes().to_vec()),
-                decision.revisit_at.map(signed).transpose()?, command.closes_defer],
+                decision.revisit_at.map(signed).transpose()?, command.closes_defer, local_scope_json],
         )?;
+        if let Some(scope) = local_scope {
+            social::scope_event(conn, sequence, scope)?;
+        }
+        if let Some((observation, reciprocal)) = interaction {
+            social::record(conn, sequence, observation, reciprocal)?;
+        }
         if let Some(plan) = plan {
             let deadline = command
                 .now_ms

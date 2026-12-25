@@ -10,7 +10,8 @@ INSERT INTO admission_records SELECT 1,
     (SELECT count(*) FROM main.memory_model_refreshes) +
     (SELECT count(*) FROM main.adopted_beliefs) +
     (SELECT count(*) FROM main.belief_revisions) +
-    (SELECT count(*) FROM main.local_presentations);
+    (SELECT count(*) FROM main.local_presentations) +
+    (SELECT count(*) FROM main.social_interactions);
 
 CREATE TEMP TRIGGER admission_events_insert AFTER INSERT ON main.events
 BEGIN UPDATE admission_records SET total = total + 1; END;
@@ -43,4 +44,8 @@ BEGIN UPDATE admission_records SET total = total - 1; END;
 CREATE TEMP TRIGGER admission_presentations_insert AFTER INSERT ON main.local_presentations
 BEGIN UPDATE admission_records SET total = total + 1; END;
 CREATE TEMP TRIGGER admission_presentations_delete AFTER DELETE ON main.local_presentations
+BEGIN UPDATE admission_records SET total = total - 1; END;
+CREATE TEMP TRIGGER admission_social_insert AFTER INSERT ON main.social_interactions
+BEGIN UPDATE admission_records SET total = total + 1; END;
+CREATE TEMP TRIGGER admission_social_delete AFTER DELETE ON main.social_interactions
 BEGIN UPDATE admission_records SET total = total - 1; END;

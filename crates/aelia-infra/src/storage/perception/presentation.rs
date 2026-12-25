@@ -8,8 +8,8 @@ use crate::storage::{
 };
 use aelia_core::action_gateway::local_reply_authorized;
 use aelia_domain::{
-    AttemptRef, AttemptResult, CommitError, DecisionReason, DeliveryId, EntityId,
-    LOCAL_STDOUT_GRANT_REVISION, LocalPresentationIntent, LocalPresentationReceipt,
+    AttemptRef, AttemptResult, CommitError, ConversationScope, DecisionReason, DeliveryId,
+    EntityId, LOCAL_STDOUT_GRANT_REVISION, LocalPresentationIntent, LocalPresentationReceipt,
     LocalReplyTarget, LocalTerminal, ParticipationDecision, ResponseId, TaskCommand, TaskId,
     TaskOutcome, TaskRecord, TaskState,
 };
@@ -128,6 +128,8 @@ impl ActionGateway<'_> {
             Some((attempt, _)) => {
                 let current =
                     tasks::read_task(&tx, attempt.task_id)?.ok_or(DeliveryError::Stale)?;
+                let local_scope =
+                    crate::storage::canonical::social::local_scope(&tx, draft.decision_id)?;
                 if !current_matches(
                     &current,
                     draft.decision_id,
@@ -136,7 +138,7 @@ impl ActionGateway<'_> {
                     TaskState::Running,
                 ) || !current.context.as_ref().is_some_and(|context| {
                     context.budget.requires_engine
-                        && context.scope.is_none()
+                        && context.scope == local_scope
                         && context.state_revision == decision.state_revision
                         && context.identity_revision == decision.identity_revision
                         && context.grant_refs == decision.grant_refs
@@ -567,18 +569,27 @@ pub(in crate::storage) fn approve_receipted_text(
     id: DeliveryId,
     entity: &EntityId,
     text: &str,
+    scope: Option<&ConversationScope>,
 ) -> Result<(u64, AttemptRef), CommitError> {
+    let key = scope
+        .map(crate::storage::canonical::social::encode_scope)
+        .transpose()?;
     let (receipt, digest, task, attempt, fence) = conn.query_row(
         "SELECT p.receipt_sequence,p.output_digest,p.task_id,p.attempt,p.fence
          FROM local_presentations p JOIN events e ON e.sequence=p.receipt_sequence
+         JOIN participation admission ON admission.decision_id=p.decision_id AND admission.local_scope_json IS ?3
          JOIN outbox o ON o.source_sequence=p.delivery_id AND o.destination='local_presentation'
          WHERE p.delivery_id=?1 AND p.state='acknowledged' AND p.experience_sequence IS NULL
            AND o.status='succeeded' AND o.attempt=1 AND e.entity_id=?2 AND e.kind='presentation.acknowledged'
            AND e.source='local-stdout' AND e.verification='renderer_flushed'
            AND e.task_ref='task:' || p.task_id AND e.task_attempt_ref=p.task_id || ':' || p.attempt || ':' || p.fence
-           AND e.visibility='local' AND e.conversation_platform IS NULL
+           AND e.visibility=?4 AND e.conversation_platform IS ?5 AND e.conversation_account IS ?6
+           AND e.conversation_kind IS ?7 AND e.conversation_id IS ?8 AND e.conversation_thread IS ?9
            AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.source_sequence=e.sequence)",
-        params![signed(id.0)?, entity.as_str()],
+        params![signed(id.0)?, entity.as_str(), key, if scope.is_some() { "private" } else { "local" },
+            scope.map(|s| s.platform.as_str()), scope.map(|s| s.account.as_str()),
+            scope.map(|s| s.kind.as_str()), scope.map(|s| s.conversation.as_str()),
+            scope.and_then(|s| s.thread.as_deref())],
         |row| Ok((nonnegative(row, 0)?, row.get::<_, [u8; 32]>(1)?, nonnegative(row, 2)?, nonnegative(row, 3)?, nonnegative(row, 4)?)),
     ).optional().map_err(crate::storage::perception::ingress::db_error)?.ok_or(CommitError::InvalidInput)?;
     if digest != output_digest(text) {
@@ -692,5 +703,9 @@ fn append_presentation_event(
             decision.context_ref, format!("{}:{cause}", entity.as_str()), signed(now)?,
             if receipt { "local-stdout" } else { "core" }, if receipt { "renderer_receipt" } else { "control" },
             if receipt { "renderer_flushed" } else { "not_a_receipt" }, signed(sequence)?])?;
+    if let Some(scope) = crate::storage::canonical::social::local_scope(tx, &decision.decision_id)?
+    {
+        crate::storage::canonical::social::scope_event(tx, sequence, &scope)?;
+    }
     Ok(sequence)
 }
