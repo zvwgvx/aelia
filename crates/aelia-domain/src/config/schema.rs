@@ -1,5 +1,5 @@
 use super::{ConfigError, EngineConfig};
-use crate::{EntityId, PerceptionConfig, SecretRef};
+use crate::{EntityId, MemoryBinding, PerceptionConfig, SecretRef, valid_perception_id};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +132,7 @@ pub struct HindsightRouteConfig {
     pub enabled: bool,
     pub base_url: Option<String>,
     pub bank_id: Option<String>,
+    pub scoped_banks: Vec<String>,
     pub secret_ref: SecretRef,
 }
 
@@ -141,14 +142,49 @@ impl Default for HindsightRouteConfig {
             enabled: false,
             base_url: None,
             bank_id: None,
+            scoped_banks: Vec::new(),
             secret_ref: SecretRef::Unavailable,
         }
     }
 }
 
 impl HindsightRouteConfig {
+    pub const MAX_BANKS: usize = 64;
+
     pub fn is_enabled(&self) -> bool {
         self.enabled && !matches!(self.secret_ref, SecretRef::Unavailable)
+    }
+
+    pub fn includes_binding(&self, binding: &MemoryBinding) -> bool {
+        if binding.conversation.is_some() {
+            self.scoped_banks.contains(&binding.bank)
+        } else {
+            self.bank_id.as_deref() == Some(binding.bank.as_str())
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        if self.scoped_banks.len() + usize::from(self.bank_id.is_some()) > Self::MAX_BANKS
+            || self
+                .bank_id
+                .as_deref()
+                .is_some_and(|id| !valid_perception_id(id))
+            || self.scoped_banks.iter().enumerate().any(|(i, bank)| {
+                !valid_perception_id(bank)
+                    || self.bank_id.as_ref() == Some(bank)
+                    || self.scoped_banks[..i].contains(bank)
+            })
+        {
+            return Err(ConfigError::InvalidLimit(
+                "Hindsight bank IDs must be valid, distinct and limited to 64".into(),
+            ));
+        }
+        if self.enabled && !self.scoped_banks.is_empty() && !self.is_enabled() {
+            return Err(ConfigError::InvalidValue(
+                "enabled scoped Hindsight banks require a secret reference".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -398,6 +398,7 @@ fn pinned_bridge_fixture(
                     observed_at_ms: Some(301),
                     recorded_at_ms: Some(401),
                 },
+                reviews: Vec::new(),
                 provenance: Provenance {
                     source_id: "fixture:3".into(),
                     source_revision: 3,
@@ -568,7 +569,7 @@ fn pinned_bridge_fixture(
 
 #[test]
 #[ignore = "requires the pinned DSH SDK and env:AELIA_INFERENCE_API_KEY for the approved 9Router gateway"]
-fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
+fn pinned_dsh_primary_turn_settles_under_target_output_budget_without_capture() {
     use aelia_domain::SecretRef;
     use aelia_infra::engine::dsharness::session::{
         LIVE_MODEL, LIVE_OUTPUT_TOKENS, LIVE_TURN_TIMEOUT_MS,
@@ -609,7 +610,7 @@ fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
         ..
     } = result
     else {
-        panic!("pinned Qwen4 turn did not settle: {result:?}");
+        panic!("pinned primary turn did not settle: {result:?}");
     };
     assert!(
         text.trim() == "paper crane nine",
@@ -621,7 +622,7 @@ fn pinned_dsh_qwen4_turn_settles_under_target_output_budget_without_capture() {
         assert_no_capture(path);
     }
     eprintln!(
-        "pinned Qwen4 turn: settled_usage_tokens={} elapsed_ms={:.3} configured_max_output={LIVE_OUTPUT_TOKENS}",
+        "pinned primary turn: settled_usage_tokens={} elapsed_ms={:.3} configured_max_output={LIVE_OUTPUT_TOKENS}",
         usage_tokens.unwrap(),
         started.elapsed().as_secs_f64() * 1000.0,
     );

@@ -52,6 +52,7 @@ pub(super) fn route(
         config: config.clone(),
         reasoning: ReasoningEffort::None,
         developer_role: false,
+        allow_framed_choice_end: false,
         decision_budget: Some(DecisionContextBudget::new(
             tokenizer,
             config

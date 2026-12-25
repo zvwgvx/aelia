@@ -31,14 +31,19 @@ impl LlmGateway {
                 trace.end("ok");
                 reply(status, content_type, full(bytes))
             }
-            Ok(Exchange::Stream { response, permit }) => {
+            Ok(Exchange::Stream {
+                response,
+                permit,
+                usage_requested,
+            }) => {
                 let stream = futures_util::stream::unfold(
                     Sse {
                         response,
                         trace,
                         _permit: permit,
-                        pending: Vec::new(),
-                        done: false,
+                        progress: SseProgress::default(),
+                        allow_framed_choice_end: route.allow_framed_choice_end,
+                        usage_requested,
                     },
                     |mut state| async move {
                         if state.trace.finished {
@@ -46,12 +51,23 @@ impl LlmGateway {
                         }
                         match state.response.chunk().await {
                             Ok(Some(chunk)) => {
-                                state.observe(&chunk);
+                                state.progress.observe(&chunk);
+                                state.trace.usage = state.progress.usage;
                                 Some((Ok(Frame::data(chunk)), state))
                             }
-                            Ok(None) if state.done => {
+                            Ok(None) if state.progress.done => {
                                 state.trace.end("ok");
                                 None
+                            }
+                            Ok(None)
+                                if state.allow_framed_choice_end
+                                    && state.progress.framed_choice_end(state.usage_requested) =>
+                            {
+                                state.trace.end("ok_without_done");
+                                Some((
+                                    Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))),
+                                    state,
+                                ))
                             }
                             Ok(None) => {
                                 state.trace.end("incomplete_stream_may_have_executed");
@@ -115,9 +131,7 @@ impl LlmGateway {
             return Err(to_wire(error));
         }
         let permit = Arc::new(permit);
-        let result = self
-            .transmit(route, payload, trace, permit.clone(), request.stream)
-            .await;
+        let result = self.transmit(route, payload, trace, permit, &request).await;
         if let Err((error, _)) = &result {
             route.remember_rejection(trace.caller, digest, *error);
         }
@@ -130,7 +144,7 @@ impl LlmGateway {
         payload: Bytes,
         trace: &mut Trace,
         permit: Arc<OwnedSemaphorePermit>,
-        streaming: bool,
+        request: &Envelope,
     ) -> Result<Exchange, (InferenceFailure, Option<u64>)> {
         let to_wire = |err| (err, None);
         let response = self.send(route, payload, trace).await.map_err(to_wire)?;
@@ -149,10 +163,20 @@ impl LlmGateway {
             .get(CONTENT_TYPE)
             .and_then(|t| t.to_str().ok())
             .and_then(|t| t.split(';').next());
-        if streaming && mime == Some("text/event-stream") && status == StatusCode::OK {
-            return Ok(Exchange::Stream { response, permit });
+        if request.stream && mime == Some("text/event-stream") && status == StatusCode::OK {
+            let usage_requested = request
+                .extra
+                .get("stream_options")
+                .and_then(|options| options.get("include_usage"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            return Ok(Exchange::Stream {
+                response,
+                permit,
+                usage_requested,
+            });
         }
-        if streaming || mime != Some("application/json") {
+        if request.stream || mime != Some("application/json") {
             return Err(to_wire(after_dispatch(
                 Kind::InvalidResponse,
                 "unexpected provider content type",
@@ -189,6 +213,7 @@ enum Exchange {
     Stream {
         response: reqwest::Response,
         permit: Arc<OwnedSemaphorePermit>,
+        usage_requested: bool,
     },
 }
 
@@ -352,31 +377,140 @@ struct Sse {
     response: reqwest::Response,
     trace: Trace,
     _permit: Arc<OwnedSemaphorePermit>,
-    pending: Vec<u8>,
-    done: bool,
+    progress: SseProgress,
+    allow_framed_choice_end: bool,
+    usage_requested: bool,
 }
 
-impl Sse {
+#[derive(Default)]
+struct SseProgress {
+    pending: Vec<u8>,
+    data: Vec<u8>,
+    skipping_line: bool,
+    invalid: bool,
+    done: bool,
+    finished_choice: bool,
+    terminal_usage: bool,
+    usage: Option<InferenceUsage>,
+}
+
+impl SseProgress {
+    const MAX_EVENT_BYTES: usize = 256 * 1024;
+
     fn observe(&mut self, chunk: &[u8]) {
-        for line in chunk.split_inclusive(|b| *b == b'\n') {
-            if self.pending.len() + line.len() > 256 * 1024 {
+        for segment in chunk.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + segment.len() > Self::MAX_EVENT_BYTES {
                 self.pending.clear();
-            } else {
-                self.pending.extend_from_slice(line);
+                self.data.clear();
+                self.skipping_line = true;
+                self.invalid = true;
             }
-            if !line.ends_with(b"\n") {
-                continue;
+            if !self.skipping_line {
+                self.pending.extend_from_slice(segment);
             }
-            if let Some(data) = self.pending.strip_prefix(b"data:").map(<[u8]>::trim_ascii) {
-                if data == b"[DONE]" {
-                    self.done = true;
-                } else if let Ok(body) = serde_json::from_slice::<Value>(data) {
-                    self.trace.usage = usage(&body).or(self.trace.usage);
-                }
+            if segment.ends_with(b"\n") && !std::mem::take(&mut self.skipping_line) {
+                let mut line = std::mem::take(&mut self.pending);
+                line.pop();
+                self.line(line.strip_suffix(b"\r").unwrap_or(&line));
+                line.clear();
+                self.pending = line;
             }
-            self.pending.clear();
         }
     }
+
+    fn line(&mut self, line: &[u8]) {
+        if !line.is_empty() {
+            if let Some(data) = line.strip_prefix(b"data:") {
+                if self.data.len() + data.len() + 1 > Self::MAX_EVENT_BYTES {
+                    self.invalid = true;
+                    self.data.clear();
+                } else {
+                    self.data
+                        .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                    self.data.push(b'\n');
+                }
+            } else if !line.starts_with(b":") && line != b"event: message" {
+                self.invalid = true;
+            }
+            return;
+        }
+        if self.data.is_empty() {
+            return;
+        }
+        if self.data.trim_ascii() == b"[DONE]" {
+            self.done = true;
+            self.data.clear();
+            return;
+        }
+        let body = serde_json::from_slice::<Value>(&self.data);
+        self.data.clear();
+        let Ok(body) = body else {
+            self.invalid = true;
+            return;
+        };
+        if body.get("error").is_some_and(|error| !error.is_null()) {
+            self.invalid = true;
+        }
+        match body
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        {
+            Some([]) => (),
+            Some([choice]) if !self.finished_choice && choice["index"].as_u64() == Some(0) => {
+                match &choice["finish_reason"] {
+                    Value::Null => (),
+                    reason
+                        if matches!(
+                            reason.as_str(),
+                            Some(
+                                "stop"
+                                    | "length"
+                                    | "tool_calls"
+                                    | "function_call"
+                                    | "content_filter"
+                            )
+                        ) =>
+                    {
+                        self.finished_choice = true;
+                    }
+                    _ => self.invalid = true,
+                }
+            }
+            _ => self.invalid = true,
+        }
+        if let Some(usage) = usage(&body) {
+            self.usage = Some(usage);
+            self.terminal_usage = self.finished_choice
+                && usage.input_tokens.is_some()
+                && usage.output_tokens.is_some()
+                && usage.total_tokens.is_some();
+        }
+    }
+
+    fn framed_choice_end(&self, usage_requested: bool) -> bool {
+        self.finished_choice
+            && !self.invalid
+            && !self.skipping_line
+            && self.pending.is_empty()
+            && self.data.is_empty()
+            && (!usage_requested || self.terminal_usage)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn framed_sse_completion_survives_arbitrary_network_chunk_boundaries() {
+    let wire = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Cedar\"}}]}\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\r\n\r\n";
+    let mut progress = SseProgress::default();
+    for byte in &wire[..wire.len() - 1] {
+        progress.observe(std::slice::from_ref(byte));
+        assert!(!progress.framed_choice_end(true));
+    }
+    progress.observe(&wire[wire.len() - 1..]);
+    assert!(progress.framed_choice_end(true));
+    assert!(!progress.done);
+    assert_eq!(progress.usage.unwrap().total_tokens, Some(7));
 }
 
 impl InferencePort for LlmGateway {

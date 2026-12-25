@@ -53,6 +53,7 @@ struct Route {
     config: RouteConfig,
     reasoning: ReasoningEffort,
     developer_role: bool,
+    allow_framed_choice_end: bool,
     decision_budget: Option<DecisionContextBudget>,
     slots: Arc<Semaphore>,
     rejected: std::sync::Mutex<VecDeque<RecentRejection>>,
@@ -201,6 +202,10 @@ impl LlmGateway {
                     !m.is_empty() && m.len() <= 200 && m.bytes().all(|c| c.is_ascii_graphic())
                 })
                 .ok_or_else(|| invalid("invalid model"))?;
+            let allow_framed_choice_end = id == RouteId::AgentPrimary
+                && model == crate::engine::dsharness::session::LIVE_MODEL
+                && config.base_url.as_deref()
+                    == Some(crate::engine::dsharness::session::LIVE_GATEWAY);
             let route = Route {
                 id,
                 endpoint,
@@ -208,6 +213,7 @@ impl LlmGateway {
                 config: config.clone(),
                 reasoning,
                 developer_role,
+                allow_framed_choice_end,
                 decision_budget: None,
                 slots: Arc::new(Semaphore::new(config.concurrency as usize)),
                 rejected: Default::default(),

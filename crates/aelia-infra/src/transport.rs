@@ -67,6 +67,7 @@ impl From<&'static str> for RequestError {
     }
 }
 
+#[derive(Clone)]
 pub struct HttpTransport {
     base_url: Url,
     authorization: reqwest::header::HeaderValue,

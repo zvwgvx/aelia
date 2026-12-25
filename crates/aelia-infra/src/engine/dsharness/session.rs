@@ -37,10 +37,12 @@ pub struct DshSessionConfig {
 }
 
 pub const LIVE_GATEWAY: &str = "http://100.96.0.2:20128/v1";
-pub const LIVE_MODEL: &str = "nvidia/qwen/qwen4-35b-a3b";
+pub const LIVE_MODEL: &str = "cx/gpt-6-luna";
+pub const LIVE_REASONING_EFFORT: aelia_domain::ReasoningEffort =
+    aelia_domain::ReasoningEffort::Medium;
 pub const LIVE_PROVIDER: &str = "aelia-9router";
-pub const LIVE_CONTEXT_TOKENS: u32 = 262_144;
-pub const LIVE_OUTPUT_TOKENS: u32 = 32_768;
+pub const LIVE_CONTEXT_TOKENS: u32 = 524_288;
+pub const LIVE_OUTPUT_TOKENS: u32 = 65_536;
 pub const LIVE_TURN_TIMEOUT_MS: u64 = 300_000;
 const MAX_DSH_TIMEOUT_MS: u64 = 900_000;
 
@@ -50,7 +52,7 @@ fn probe_gateway(
     use crate::inference::gateway::{
         GatewayEndpoint, GatewayIngress, LlmGateway, OpenAiRoute, ephemeral_caller_key,
     };
-    use aelia_domain::{InferenceCaller, Locality, ReasoningEffort, RouteConfig, RouteId};
+    use aelia_domain::{InferenceCaller, Locality, RouteConfig, RouteId};
     let id = RouteId::AgentPrimary;
     let config = RouteConfig {
         enabled: true,
@@ -68,7 +70,7 @@ fn probe_gateway(
         [OpenAiRoute {
             id,
             config: &config,
-            reasoning: ReasoningEffort::High,
+            reasoning: LIVE_REASONING_EFFORT,
             developer_role: false,
         }],
         true,
@@ -523,10 +525,10 @@ impl DshSessionClient {
                 .profile_patch
                 .as_ref()
                 .ok_or(ProviderError::InvalidRequest)?
-                .with_file_name("qwen4.patch.yml");
+                .with_file_name("primary.patch.yml");
             let template = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../deploy/dsh/qwen4.patch.yml"
+                "/../../deploy/dsh/primary.patch.yml"
             ));
             if std::fs::read(&patch).ok().as_deref() != Some(template.as_bytes()) {
                 return Err(ProviderError::InvalidRequest);
@@ -535,7 +537,7 @@ impl DshSessionClient {
                 .as_ref()
                 .ok_or(ProviderError::InvalidRequest)?
                 .base_url;
-            let local_patch = config.home.join("qwen4-gateway.patch.yml");
+            let local_patch = config.home.join("primary-gateway.patch.yml");
             std::fs::write(
                 &local_patch,
                 template.replace("http://127.0.0.1:0/dsharness/v1", local_url),
@@ -657,7 +659,7 @@ impl DshSessionClient {
         ProviderError::UnmediatedRequest
     }
 
-    /// Spawn the owner-approved live Qwen4 composition: pinned
+    /// Spawn the owner-approved live primary composition: pinned
     /// `sdk-minimal` profile under `isolation-probe.patch.yml`, plus the
     /// owner-approved `mediation-probe.patch.yml` memory bridge (single
     /// mediated tool, fail-closed correlation — see `deploy/dsh/`).
@@ -683,7 +685,7 @@ impl DshSessionClient {
     /// the visible set differs) and correlated fail-closed by this
     /// client (`observe_tool`/`accept_request` refuse any other event
     /// or frame), so either mode reports mediated. Fixture/fake clients
-    /// (not pinned-Qwen4 spawns) stay `false`: their advertised tool set
+    /// (not pinned-primary spawns) stay `false`: their advertised tool set
     /// is never verified, and tests keep asserting that honesty.
     pub fn native_tools_mediated(&self) -> bool {
         self.live_bridge
@@ -701,7 +703,7 @@ impl DshSessionClient {
             "capabilities": { "userQuestions": true },
         });
         if self.config.provider == LIVE_PROVIDER {
-            params["reasoningEffort"] = json!("high");
+            params["reasoningEffort"] = json!(LIVE_REASONING_EFFORT.as_str());
         }
         let response = self.request("initialize", params, id)?;
         if response

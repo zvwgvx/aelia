@@ -91,6 +91,7 @@ impl AppConfig {
             ));
         }
         self.storage.validate()?;
+        self.memory.hindsight.validate()?;
         let decision = self.cognition.decision_policy;
         if [
             decision.affect_min_intensity_percent,
@@ -227,10 +228,11 @@ impl AppConfig {
         ));
         out.push_str("[memory]\n");
         out.push_str(&format!(
-            "hindsight.enabled = {} base_url = {} bank_id = {} api_key_ref = {}\n",
+            "hindsight.enabled = {} base_url = {} bank_id = {} scoped_bank_count = {} api_key_ref = {}\n",
             self.memory.hindsight.is_enabled(),
             self.memory.hindsight.base_url.as_deref().unwrap_or("-"),
             self.memory.hindsight.bank_id.as_deref().unwrap_or("-"),
+            self.memory.hindsight.scoped_banks.len(),
             self.memory.hindsight.secret_ref,
         ));
         out.push_str("[actions]\n");
@@ -380,7 +382,13 @@ impl AppConfig {
                 reject_unknown(
                     hindsight,
                     "memory.hindsight",
-                    &["enabled", "base_url", "bank_id", "api_key_ref"],
+                    &[
+                        "enabled",
+                        "base_url",
+                        "bank_id",
+                        "scoped_banks",
+                        "api_key_ref",
+                    ],
                 )?;
                 if let Some(v) = hindsight.get("enabled") {
                     self.memory.hindsight.enabled = as_bool(v, "memory.hindsight.enabled")?;
@@ -391,6 +399,10 @@ impl AppConfig {
                 }
                 if let Some(v) = hindsight.get("bank_id") {
                     self.memory.hindsight.bank_id = Some(as_string(v, "memory.hindsight.bank_id")?);
+                }
+                if let Some(v) = hindsight.get("scoped_banks") {
+                    self.memory.hindsight.scoped_banks =
+                        as_string_list(v, "memory.hindsight.scoped_banks")?;
                 }
                 if let Some(v) = hindsight.get("api_key_ref") {
                     self.memory.hindsight.secret_ref =
@@ -453,6 +465,7 @@ impl AppConfig {
                 .get("platform")
                 .and_then(toml::Value::as_str)
                 .and_then(Platform::parse)
+                .filter(|platform| *platform != Platform::LocalChat)
                 .ok_or_else(|| {
                     ConfigError::InvalidValue("invalid perception platform".to_owned())
                 })?;

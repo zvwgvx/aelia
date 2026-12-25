@@ -17,8 +17,8 @@
               supportsDeveloperRole: false
               supportsReasoningEffort: true
             models:
-              - id: nvidia/qwen/qwen4-35b-a3b
+              - id: cx/gpt-6-luna
                 reasoningEfforts:
-                  high: high
-                contextWindow: 262144
-                maxTokens: 32768
+                  medium: medium
+                contextWindow: 524288
+                maxTokens: 65536

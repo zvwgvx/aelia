@@ -354,6 +354,39 @@ fn hindsight_route_uses_secret_ref_only() {
 }
 
 #[test]
+fn hindsight_scoped_banks_are_explicit_distinct_and_bounded() {
+    let config = layered(
+        Some("[memory.hindsight]\nscoped_banks=['group-bank','dm-bank']"),
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(config.memory.hindsight.bank_id.is_none());
+    assert_eq!(
+        config.memory.hindsight.scoped_banks,
+        ["group-bank", "dm-bank"]
+    );
+    for selection in [
+        "scoped_banks=['dm-bank','dm-bank']".into(),
+        "bank_id='dm-bank'\nscoped_banks=['dm-bank']".into(),
+        "scoped_banks=['../other']".into(),
+        "enabled=true\nscoped_banks=['dm-bank']".into(),
+        format!(
+            "scoped_banks=[{}]",
+            (0..65)
+                .map(|i| format!("'bank-{i}'"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        assert!(
+            layered(Some(&format!("[memory.hindsight]\n{selection}")), &[], &[]).is_err(),
+            "{selection}"
+        );
+    }
+}
+
+#[test]
 fn file_loader_rejects_symlink_and_oversize_and_missing() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();

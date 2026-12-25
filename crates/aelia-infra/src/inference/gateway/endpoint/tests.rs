@@ -7,6 +7,9 @@ use std::sync::Mutex;
 const MODEL: &str = "test-model";
 const AGENT_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MEMORY_KEY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FINISHED_CHOICE: &[u8] =
+    b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+const USAGE_EVENT: &[u8] = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n";
 
 struct Fixture {
     upstream: GatewayEndpoint,
@@ -61,6 +64,11 @@ impl Fixture {
                                             }).chain(futures_util::stream::pending());
                                             reply(StatusCode::OK, "text/event-stream", http_body_util::StreamBody::new(frames).boxed_unsync())
                                         }
+                                        Some("framed end") => reply(StatusCode::OK, "text/event-stream", full([FINISHED_CHOICE, USAGE_EVENT].concat().into())),
+                                        Some("missing usage") => reply(StatusCode::OK, "text/event-stream", full(Bytes::from_static(FINISHED_CHOICE))),
+                                        Some("missing finish") => reply(StatusCode::OK, "text/event-stream", full(Bytes::from_static(USAGE_EVENT))),
+                                        Some("partial usage") => reply(StatusCode::OK, "text/event-stream", full([FINISHED_CHOICE, &USAGE_EVENT[..USAGE_EVENT.len()-1]].concat().into())),
+                                        Some("error after finish") => reply(StatusCode::OK, "text/event-stream", full([FINISHED_CHOICE, USAGE_EVENT, b"data: {\"error\":{\"message\":\"fixture error\"}}\n\n"].concat().into())),
                                         Some("refusal") => reply(StatusCode::UNPROCESSABLE_ENTITY, "application/json", full(Bytes::from_static(b"{\"error\":{\"message\":\"input rejected by content safety screening\",\"private\":\"not to log\"}}"))),
                                         Some("rate limit") => {
                                             let mut r = reply(StatusCode::TOO_MANY_REQUESTS, "application/json", full(Bytes::from_static(b"{}")));
@@ -292,10 +300,81 @@ async fn exact_wire_roundtrip_and_lane_authority() {
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(ok.headers()[CONTENT_TYPE], "text/event-stream");
     assert!(ok.text().await.unwrap().ends_with("data: [DONE]\n\n"));
+    let incomplete = send(
+        &agent_url,
+        AGENT_KEY,
+        payload.replace("\"content\":\"system\"", "\"content\":\"framed end\""),
+    )
+    .await;
+    assert_incomplete_stream(incomplete).await;
     let got = fixture.got.lock().unwrap();
-    assert_eq!(got.len(), 1);
+    assert_eq!(got.len(), 2);
     assert_eq!(got[0].0, payload);
     assert_eq!(got[0].1, "Bearer provider-secret-for-loopback-test");
+}
+
+#[tokio::test]
+async fn approved_luna_stream_requires_a_framed_finish_and_requested_usage() {
+    use crate::engine::dsharness::session::{LIVE_GATEWAY, LIVE_MODEL};
+
+    let fixture = Fixture::start();
+    let (mut config, _key) = provider_config(LIVE_GATEWAY, 8192, true);
+    config.locality = Locality::Remote;
+    config.model = Some(LIVE_MODEL.into());
+    let mut gateway = LlmGateway::new([profile(RouteId::AgentPrimary, &config)], true).unwrap();
+    let route = Arc::get_mut(gateway.routes.get_mut(&RouteId::AgentPrimary).unwrap()).unwrap();
+    assert!(route.allow_framed_choice_end);
+    route.endpoint = format!("http://{}/v1/chat/completions", fixture.upstream.address)
+        .parse()
+        .unwrap();
+    let endpoint = GatewayEndpoint::start(
+        gateway,
+        0,
+        vec![
+            GatewayIngress::new(
+                InferenceCaller::Dsharness,
+                RouteId::AgentPrimary,
+                AGENT_KEY.into(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let client = reqwest::Client::new();
+    let submit = |text| {
+        client
+            .post(format!("{}/chat/completions", endpoint.base_url(InferenceCaller::Dsharness)))
+            .bearer_auth(AGENT_KEY)
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({"model":LIVE_MODEL,"reasoning_effort":"high","max_completion_tokens":8192,
+                "messages":[{"role":"user","content":text}],"stream":true,"stream_options":{"include_usage":true}}).to_string())
+            .send()
+    };
+    let completed = submit("framed end").await.unwrap();
+    assert_eq!(completed.status(), StatusCode::OK);
+    assert_eq!(
+        completed.bytes().await.unwrap().as_ref(),
+        [FINISHED_CHOICE, USAGE_EVENT, b"data: [DONE]\n\n"].concat()
+    );
+    for prompt in [
+        "missing usage",
+        "missing finish",
+        "partial usage",
+        "error after finish",
+    ] {
+        assert_incomplete_stream(submit(prompt).await).await;
+    }
+    assert_eq!(fixture.got.lock().unwrap().len(), 5);
+}
+
+async fn assert_incomplete_stream(result: Result<reqwest::Response, reqwest::Error>) {
+    match result {
+        Ok(response) => {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.bytes().await.unwrap_err().is_timeout());
+        }
+        Err(error) => assert!(error.is_request() && !error.is_connect() && !error.is_timeout()),
+    }
 }
 
 #[tokio::test]
