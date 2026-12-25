@@ -1,5 +1,6 @@
 use crate::storage::{
     SqliteStore,
+    canonical::social::scope_event,
     memory::beliefs::{
         BeliefRevision, IMPORT_INVALIDATED, append_belief_event, canonical_belief_source,
         ensure_current_projection, read_belief, read_revision,
@@ -10,17 +11,44 @@ use crate::storage::{
     pressure::WRITE_HEADROOM_BYTES,
 };
 use aelia_domain::{
-    BeliefReview, BeliefStatus, CommitError, EntityId, MemoryBinding, Provenance,
-    valid_perception_id,
+    BeliefReview, BeliefStatus, CommitError, ConversationScope, EntityId, MemoryBinding,
+    MemorySourceTime, Platform, Provenance, valid_perception_id,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params, params};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const FORMAT_VERSION: u64 = 1;
 const HISTORY_FORMAT: u64 = 2;
+const SCOPED_HISTORY_FORMAT: u64 = 3;
 const MAX_ROWS: usize = 1_024;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+macro_rules! exact_scope {
+    () => {
+        "e.visibility=:visibility AND e.conversation_platform IS :platform
+         AND e.conversation_account IS :account AND e.conversation_kind IS :kind
+         AND e.conversation_id IS :conversation AND e.conversation_thread IS :thread"
+    };
+}
+
+macro_rules! scope_parameters {
+    ($scope:ident, $($key:literal: $value:expr),+ $(,)?) => {
+        named_params![
+            ":visibility": if $scope.is_some() { "private" } else { "local" },
+            ":platform": $scope.map(|s| s.platform.as_str()),
+            ":account": $scope.map(|s| s.account.as_str()),
+            ":kind": $scope.map(|s| s.kind.as_str()),
+            ":conversation": $scope.map(|s| s.conversation.as_str()),
+            ":thread": $scope.and_then(|s| s.thread.as_deref()),
+            $($key: $value),+
+        ]
+    };
+}
+
+type EncodedSource = (String, u64, u64, String);
+type EncodedScopedSource = (String, u64, u64, String, SourceMetadata);
 type EncodedBelief = (String, u64, String, Vec<Provenance>);
 type EncodedRevision = (
     String,
@@ -49,6 +77,57 @@ struct UserExperience {
     source_revision: u64,
     origin_sequence: u64,
     text: String,
+    metadata: Option<SourceMetadata>,
+}
+
+impl UserExperience {
+    fn encode(&self) -> Value {
+        let Self {
+            source_id,
+            source_revision,
+            origin_sequence,
+            text,
+            metadata,
+        } = self;
+        match metadata {
+            Some(metadata) => {
+                serde_json::json!([source_id, source_revision, origin_sequence, text, metadata])
+            }
+            None => serde_json::json!([source_id, source_revision, origin_sequence, text]),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceMetadata {
+    time: MemorySourceTime,
+    source_kind: Option<String>,
+    verification: Option<String>,
+    origin_ref: Option<String>,
+}
+
+impl SourceMetadata {
+    fn read(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        let time = |index| {
+            row.get::<_, Option<i64>>(index)?
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+                })
+                .transpose()
+        };
+        Ok(Self {
+            time: MemorySourceTime {
+                occurred_at_ms: time(start)?,
+                observed_at_ms: time(start + 1)?,
+                recorded_at_ms: time(start + 2)?,
+            },
+            source_kind: row.get(start + 3)?,
+            verification: row.get(start + 4)?,
+            origin_ref: row.get(start + 5)?,
+        })
+    }
 }
 
 struct PortableBelief {
@@ -129,9 +208,7 @@ impl ExportPackage {
         let sources = self
             .sources
             .iter()
-            .map(|s| {
-                serde_json::json!([s.source_id, s.source_revision, s.origin_sequence, s.text,])
-            })
+            .map(UserExperience::encode)
             .collect::<Vec<_>>();
         let beliefs = self
             .beliefs
@@ -143,7 +220,7 @@ impl ExportPackage {
             "entity": self.entity, "binding": self.binding, "sequence": self.sequence,
             "sources":sources, "beliefs":beliefs,
         });
-        if self.schema_version == HISTORY_FORMAT {
+        if self.schema_version != FORMAT_VERSION {
             value["history"] =
                 Value::Array(self.history.iter().map(|(id, r)| r.encode(id)).collect());
         }
@@ -166,7 +243,9 @@ impl ExportPackage {
         let schema_version = number(&value, "version")?;
         let history: Vec<EncodedRevision> = match schema_version {
             FORMAT_VERSION if value.get("history").is_none() => Vec::new(),
-            HISTORY_FORMAT => serde_json::from_value(value["history"].take()).map_err(invalid)?,
+            HISTORY_FORMAT | SCOPED_HISTORY_FORMAT => {
+                serde_json::from_value(value["history"].take()).map_err(invalid)?
+            }
             _ => return Err(CommitError::InvalidInput),
         };
         let lineage = value["lineage"]
@@ -175,11 +254,41 @@ impl ExportPackage {
             .to_owned();
         let entity = serde_json::from_value(value["entity"].take()).map_err(invalid)?;
         let binding = serde_json::from_value(value["binding"].take()).map_err(invalid)?;
-        let sources: Vec<(String, u64, u64, String)> =
-            serde_json::from_value(value["sources"].take()).map_err(invalid)?;
+        let sources = value["sources"].take();
+        let sources = if schema_version == SCOPED_HISTORY_FORMAT {
+            serde_json::from_value::<Vec<EncodedScopedSource>>(sources)
+                .map_err(invalid)?
+                .into_iter()
+                .map(
+                    |(source_id, source_revision, origin_sequence, text, metadata)| {
+                        UserExperience {
+                            source_id,
+                            source_revision,
+                            origin_sequence,
+                            text,
+                            metadata: Some(metadata),
+                        }
+                    },
+                )
+                .collect()
+        } else {
+            serde_json::from_value::<Vec<EncodedSource>>(sources)
+                .map_err(invalid)?
+                .into_iter()
+                .map(
+                    |(source_id, source_revision, origin_sequence, text)| UserExperience {
+                        source_id,
+                        source_revision,
+                        origin_sequence,
+                        text,
+                        metadata: None,
+                    },
+                )
+                .collect()
+        };
         let beliefs: Vec<EncodedBelief> =
             serde_json::from_value(value["beliefs"].take()).map_err(invalid)?;
-        if schema_version == HISTORY_FORMAT {
+        if schema_version != FORMAT_VERSION {
             let mut fields = value.as_object().ok_or(CommitError::InvalidInput)?.keys();
             if fields.any(|key| {
                 !matches!(
@@ -203,17 +312,7 @@ impl ExportPackage {
             entity,
             binding,
             sequence: number(&value, "sequence")?,
-            sources: sources
-                .into_iter()
-                .map(
-                    |(source_id, source_revision, origin_sequence, text)| UserExperience {
-                        source_id,
-                        source_revision,
-                        origin_sequence,
-                        text,
-                    },
-                )
-                .collect(),
+            sources,
             beliefs: beliefs
                 .into_iter()
                 .map(|(id, revision, claim, evidence)| PortableBelief {
@@ -256,14 +355,21 @@ impl ExportPackage {
         Ok(package)
     }
 
+    pub fn binding(&self) -> &MemoryBinding {
+        &self.binding
+    }
+
     fn validate(&self) -> Result<(), CommitError> {
-        if !matches!(self.schema_version, FORMAT_VERSION | HISTORY_FORMAT)
-            || (self.schema_version == FORMAT_VERSION && !self.history.is_empty())
-            || (self.schema_version == HISTORY_FORMAT && !self.beliefs.is_empty())
+        let scoped = self.schema_version == SCOPED_HISTORY_FORMAT;
+        if !matches!(
+            self.schema_version,
+            FORMAT_VERSION | HISTORY_FORMAT | SCOPED_HISTORY_FORMAT
+        ) || (self.schema_version == FORMAT_VERSION && !self.history.is_empty())
+            || (self.schema_version != FORMAT_VERSION && !self.beliefs.is_empty())
             || !valid_lineage(&self.lineage)
             || !valid_perception_id(self.entity.as_str())
             || !self.binding.is_valid()
-            || self.binding.conversation.is_some()
+            || !portable_scope(&self.binding, self.schema_version)
             || self.sources.len() > MAX_ROWS
             || self.beliefs.len() > MAX_ROWS
             || self.history.len() > MAX_ROWS
@@ -278,6 +384,7 @@ impl ExportPackage {
                 || s.origin_sequence > self.sequence
                 || s.text.trim().is_empty()
                 || s.text.len() > 64_000
+                || s.metadata.is_some() != scoped
                 || sources
                     .insert(s.source_id.as_str(), s.source_revision)
                     .is_some()
@@ -339,6 +446,14 @@ impl ExportPackage {
     }
 }
 
+fn portable_scope(binding: &MemoryBinding, version: u64) -> bool {
+    match (&binding.conversation, version) {
+        (None, FORMAT_VERSION | HISTORY_FORMAT) => true,
+        (Some(scope), SCOPED_HISTORY_FORMAT) => scope.platform == Platform::LocalChat,
+        _ => false,
+    }
+}
+
 impl SqliteStore {
     pub fn export_memory(&self, binding: &MemoryBinding) -> Result<ExportPackage, CommitError> {
         self.export_portable_memory(binding, FORMAT_VERSION)
@@ -348,7 +463,12 @@ impl SqliteStore {
         &self,
         binding: &MemoryBinding,
     ) -> Result<ExportPackage, CommitError> {
-        self.export_portable_memory(binding, HISTORY_FORMAT)
+        let version = if binding.conversation.is_some() {
+            SCOPED_HISTORY_FORMAT
+        } else {
+            HISTORY_FORMAT
+        };
+        self.export_portable_memory(binding, version)
     }
 
     fn export_portable_memory(
@@ -360,7 +480,7 @@ impl SqliteStore {
             return Err(CommitError::Busy);
         }
         outbox::validate_binding(&self.conn, binding)?;
-        if binding.conversation.is_some() {
+        if !portable_scope(binding, schema_version) {
             return Err(CommitError::InvalidInput);
         }
         let (lineage, sequence) = ledger_head(&self.conn)?;
@@ -370,32 +490,41 @@ impl SqliteStore {
         let mut remaining = MAX_BYTES;
         let mut sources = Vec::new();
         {
-            let mut statement = self.conn.prepare("SELECT coalesce(e.portable_source_id,e.event_id),
-                coalesce(e.portable_source_revision,NULLIF(o.source_revision,0),e.sequence),coalesce(e.portable_origin_sequence,e.sequence),e.approved_text
+            let mut statement = self.conn.prepare(concat!("SELECT e.event_id,
+                coalesce(NULLIF(o.source_revision,0),e.sequence),e.sequence,e.approved_text,
+                e.occurred_at,e.observed_at,e.ingested_at_ms,e.source_kind,e.verification,e.provenance_ref
                 FROM events e LEFT JOIN outbox o ON e.sequence=o.source_sequence AND o.destination='memory'
-                WHERE e.memory_eligible=1 AND e.visibility='local' AND e.approved_text IS NOT NULL
-                  AND e.conversation_platform IS NULL AND e.conversation_account IS NULL
-                  AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL
+                WHERE e.memory_eligible=1 AND e.approved_text IS NOT NULL
+                  AND ", exact_scope!(), "
                   AND NOT EXISTS(SELECT 1 FROM suppressions WHERE source_sequence=e.sequence)
-                ORDER BY e.sequence LIMIT ?1").map_err(db_error)?;
+                ORDER BY e.sequence LIMIT :limit")).map_err(db_error)?;
+            let scope = binding.conversation.as_ref();
             let mut rows = statement
-                .query([signed((MAX_ROWS + 1) as u64)?])
+                .query(scope_parameters!(scope, ":limit": (MAX_ROWS + 1) as i64))
                 .map_err(db_error)?;
             while let Some(row) = rows.next().map_err(db_error)? {
-                let id: String = row.get(0).map_err(db_error)?;
-                let text: String = row.get(3).map_err(db_error)?;
-                remaining = remaining
-                    .checked_sub(id.len().saturating_add(text.len()))
-                    .ok_or(CommitError::InvalidInput)?;
-                sources.push(UserExperience {
-                    source_id: id,
+                if sources.len() == MAX_ROWS {
+                    return Err(CommitError::InvalidInput);
+                }
+                let source = UserExperience {
+                    source_id: row.get(0).map_err(db_error)?,
                     source_revision: unsigned(row.get(1).map_err(db_error)?)?,
                     origin_sequence: unsigned(row.get(2).map_err(db_error)?)?,
-                    text,
-                });
+                    text: row.get(3).map_err(db_error)?,
+                    metadata: scope
+                        .map(|_| SourceMetadata::read(row, 4))
+                        .transpose()
+                        .map_err(db_error)?,
+                };
+                let bytes =
+                    serde_json::to_vec(&source.encode()).map_err(|_| CommitError::Unavailable)?;
+                remaining = remaining
+                    .checked_sub(bytes.len())
+                    .ok_or(CommitError::InvalidInput)?;
+                sources.push(source);
             }
         }
-        if schema_version == HISTORY_FORMAT {
+        if schema_version != FORMAT_VERSION {
             let history = load_history(&self.conn, binding, &mut remaining)?;
             let package = ExportPackage {
                 schema_version,
@@ -516,7 +645,7 @@ impl SqliteStore {
         }
         outbox::validate_binding(&authority.conn, &package.binding)?;
         let tombstones = current_tombstones(&authority.conn, package)?;
-        let history = if package.schema_version == HISTORY_FORMAT {
+        let history = if package.schema_version != FORMAT_VERSION {
             checked_history(&authority.conn, package, &tombstones)?
         } else {
             Vec::new()
@@ -537,7 +666,7 @@ impl SqliteStore {
         let mut report = ImportReport::default();
         for source in &package.sources {
             if tombstones.contains(&source.source_id) {
-                suppress_imported_copy(&tx, &self.entity, &package.lineage, &source.source_id)?;
+                suppress_imported_copy(&tx, package, source)?;
                 report.suppressed += 1;
                 continue;
             }
@@ -651,15 +780,15 @@ fn origin_revision(
         BeliefStatus::Contested => "belief.contested",
         BeliefStatus::Retracted => "belief.retracted",
     };
+    let scope = binding.conversation.as_ref();
     let valid: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events e JOIN canonical_head h ON h.singleton=1
-           WHERE e.sequence=?1 AND e.sequence<=h.sequence AND e.kind=?2
-             AND e.entity_id=h.entity_id AND e.content_history=1 AND e.visibility='local'
-             AND e.conversation_platform IS NULL AND e.conversation_account IS NULL
-             AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL
+        concat!("SELECT EXISTS(SELECT 1 FROM events e JOIN canonical_head h ON h.singleton=1
+           WHERE e.sequence=:sequence AND e.sequence<=h.sequence AND e.kind=:event_kind
+             AND e.entity_id=h.entity_id AND e.content_history=1 AND ", exact_scope!(), "
              AND e.approved_text IS NULL AND e.payload_json IS NULL AND e.portable_origin_lineage IS NULL
-             AND (e.provenance_ref=?3 OR (?4 AND e.provenance_ref IS NULL)))",
-        params![signed(row.event_sequence)?, kind, id, row.reason == aelia_domain::BeliefReason::Legacy],
+             AND (e.provenance_ref=:id OR (:legacy AND e.provenance_ref IS NULL)))"),
+        scope_parameters!(scope, ":sequence": signed(row.event_sequence)?, ":event_kind": kind,
+            ":id": id, ":legacy": row.reason == aelia_domain::BeliefReason::Legacy),
         |r| r.get(0),
     ).map_err(db_error)?;
     if !valid {
@@ -735,14 +864,13 @@ fn checked_history<'a>(
         {
             return Err(CommitError::IdempotencyConflict);
         }
-        if canonical.proposition.is_some() {
-            for item in canonical.dependencies() {
-                if tombstones.contains(&item.source_id)
-                    || !canonical_belief_source(origin, &package.binding, item)?
-                {
-                    return Err(CommitError::IdempotencyConflict);
-                }
-            }
+        if canonical.proposition.is_some()
+            && (canonical
+                .dependencies()
+                .any(|item| tombstones.contains(&item.source_id))
+                || !dependencies_current(origin, &package.binding, canonical.dependencies())?)
+        {
+            return Err(CommitError::IdempotencyConflict);
         }
         result.push((id.as_str(), canonical, redacted));
     }
@@ -758,41 +886,76 @@ fn reconcile_prior_imports(
     source: &Connection,
     lineage: &str,
 ) -> Result<bool, CommitError> {
-    let imported = target
-        .prepare(
-            "SELECT sequence,portable_source_id,portable_origin_sequence FROM events
-        WHERE portable_origin_lineage=?1 AND portable_source_id IS NOT NULL AND approved_text IS NOT NULL LIMIT ?2",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map(params![lineage, (MAX_ROWS + 1) as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
+    let mut imports = target.prepare_cached(
+        "SELECT sequence,portable_source_id,portable_origin_sequence,portable_source_revision,
+                visibility,conversation_platform,conversation_account,conversation_kind,conversation_id,conversation_thread
+         FROM events WHERE portable_origin_lineage=?1 AND kind='experience.imported'
+           AND portable_source_id IS NOT NULL AND approved_text IS NOT NULL ORDER BY sequence",
+    ).map_err(db_error)?;
+    let mut rows = imports.query([lineage]).map_err(db_error)?;
+    let mut statement = source
+        .prepare_cached(concat!(
+        "SELECT EXISTS(SELECT 1 FROM suppressions s JOIN events e ON e.sequence=s.source_sequence
+         LEFT JOIN outbox o ON e.sequence=o.source_sequence AND o.destination='memory'
+         WHERE e.sequence=:origin AND e.event_id=:id AND ", exact_scope!(), "
+           AND e.portable_source_id IS NULL
+           AND coalesce(NULLIF(o.source_revision,0),e.sequence)=:revision)"
+    ))
         .map_err(db_error)?;
-    if imported.len() > MAX_ROWS {
-        return Err(CommitError::InvalidInput);
-    }
-    let mut statement = source.prepare_cached("SELECT EXISTS(SELECT 1 FROM suppressions s JOIN events e ON e.sequence=s.source_sequence
-        WHERE e.sequence=?1 AND e.event_id=?2 AND e.visibility='local' AND e.conversation_platform IS NULL
-         AND e.conversation_account IS NULL AND e.conversation_kind IS NULL AND e.conversation_id IS NULL
-         AND e.conversation_thread IS NULL AND e.portable_source_id IS NULL)").map_err(db_error)?;
-    let mut changed = false;
-    for (sequence, id, origin) in imported {
+    let mut suppressed = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let sequence: i64 = row.get(0).map_err(db_error)?;
+        let id: String = row.get(1).map_err(db_error)?;
+        let origin: i64 = row.get(2).map_err(db_error)?;
+        let revision: i64 = row.get(3).map_err(db_error)?;
+        let scope = event_scope(row, 4).map_err(db_error)?;
+        let scope = scope.as_ref();
         if statement
-            .query_row(params![origin, id], |r| r.get::<_, bool>(0))
+            .query_row(
+                scope_parameters!(scope, ":origin": origin, ":id": id, ":revision": revision),
+                |r| r.get::<_, bool>(0),
+            )
             .map_err(db_error)?
         {
-            crate::storage::memory::retention::suppress_in_transaction(target, entity, sequence)?;
-            changed = true;
+            suppressed.push(sequence);
         }
     }
-    Ok(changed)
+    for &sequence in &suppressed {
+        crate::storage::memory::retention::suppress_in_transaction(target, entity, sequence)?;
+    }
+    Ok(!suppressed.is_empty())
+}
+
+fn event_scope(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<ConversationScope>> {
+    let visibility: String = row.get(start)?;
+    let platform: Option<String> = row.get(start + 1)?;
+    let account: Option<String> = row.get(start + 2)?;
+    let kind: Option<String> = row.get(start + 3)?;
+    let conversation: Option<String> = row.get(start + 4)?;
+    let thread: Option<String> = row.get(start + 5)?;
+    match (
+        visibility.as_str(),
+        platform,
+        account,
+        kind,
+        conversation,
+        thread,
+    ) {
+        ("local", None, None, None, None, None) => Ok(None),
+        ("private", Some(platform), Some(account), Some(kind), Some(conversation), thread) => {
+            let scope = ConversationScope::new(
+                Platform::parse(&platform).ok_or(rusqlite::Error::InvalidQuery)?,
+                &account,
+                aelia_domain::ConversationKind::parse(&kind)
+                    .ok_or(rusqlite::Error::InvalidQuery)?,
+                &conversation,
+                thread.as_deref(),
+            )
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Ok(Some(scope))
+        }
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 fn reconcile_imported_adoptions(
@@ -801,76 +964,84 @@ fn reconcile_imported_adoptions(
     origin: &Connection,
     lineage: &str,
 ) -> Result<bool, CommitError> {
-    let mut statement = target
-        .prepare(&format!(
-            "SELECT b.belief_id,b.bank,b.bank_revision,b.revision,b.claim,b.evidence_json,b.event_sequence
+    let mut statement = target.prepare(&format!(
+        "SELECT b.belief_id,b.bank,b.bank_revision,b.revision,b.event_sequence,e.portable_origin_sequence,
+                e.visibility,e.conversation_platform,e.conversation_account,e.conversation_kind,e.conversation_id,e.conversation_thread,
+                b.claim<>'' OR (e.conversation_platform IS NOT NULL AND r.proposition IS NOT NULL)
          FROM adopted_beliefs b JOIN events e ON e.sequence=b.event_sequence
-         WHERE e.kind='belief.imported' AND e.portable_origin_lineage=?1 AND b.claim<>''
-           AND NOT {IMPORT_INVALIDATED} ORDER BY b.belief_id LIMIT ?2",
-        ))
-        .map_err(db_error)?;
-    let imports = statement
-        .query_map(params![lineage, (MAX_ROWS + 1) as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                crate::storage::sqlite::nonnegative(r, 2)?,
-                crate::storage::sqlite::nonnegative(r, 3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(db_error)?;
-    if imports.len() > MAX_ROWS {
-        return Err(CommitError::InvalidInput);
-    }
-    let mut changed = false;
-    for (id, bank, bank_revision, revision, claim, evidence, event_sequence) in imports {
-        ensure_current_projection(target, &id)?;
+         LEFT JOIN belief_revisions r ON r.belief_id=b.belief_id AND r.revision=b.revision
+         WHERE e.kind='belief.imported' AND e.portable_origin_lineage=?1
+           AND NOT {IMPORT_INVALIDATED} ORDER BY b.belief_id",
+    )).map_err(db_error)?;
+    let mut rows = statement.query([lineage]).map_err(db_error)?;
+    let mut invalidated = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let id: String = row.get(0).map_err(db_error)?;
         let binding = MemoryBinding {
-            bank,
-            conversation: None,
-            revision: bank_revision,
+            bank: row.get(1).map_err(db_error)?,
+            revision: crate::storage::sqlite::nonnegative(row, 2).map_err(db_error)?,
+            conversation: event_scope(row, 6).map_err(db_error)?,
         };
-        let tip = current_history_tip(origin, &binding, &id)?;
-        let original = read_belief(origin, &binding, &id)?;
-        let bound: bool = origin.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_bindings WHERE bank=?1 AND revision=?2 AND scope_key='null')",
-            params![binding.bank,signed(binding.revision)?], |r| r.get(0),
-        ).map_err(db_error)?;
-        let supporting: Vec<Provenance> =
-            serde_json::from_str(&evidence).map_err(|_| CommitError::Unavailable)?;
-        let same = bound
-            && tip == Some(revision)
-            && original.is_some_and(|row| {
-                row.revision == revision && row.claim == claim && row.evidence == supporting
-            });
-        let mut eligible = same;
-        if same {
-            for item in &supporting {
-                if !canonical_belief_source(origin, &binding, item)? {
-                    eligible = false;
-                    break;
+        let revision = crate::storage::sqlite::nonnegative(row, 3).map_err(db_error)?;
+        let event_sequence: i64 = row.get(4).map_err(db_error)?;
+        let original_sequence: Option<i64> = row.get(5).map_err(db_error)?;
+        ensure_current_projection(target, &id)?;
+        let needs_reconciliation: bool = row.get(12).map_err(db_error)?;
+        if !needs_reconciliation {
+            continue;
+        }
+        let same_binding = match outbox::validate_binding(origin, &binding) {
+            Ok(()) => true,
+            Err(CommitError::InvalidInput) => false,
+            Err(error) => return Err(error),
+        };
+        let mut eligible = false;
+        if same_binding && current_history_tip(origin, &binding, &id)? == Some(revision) {
+            let imported = read_revision(target, &binding.bank, &id, revision)?
+                .ok_or(CommitError::Unavailable)?;
+            if let Some(original_sequence) = original_sequence {
+                let original_sequence = unsigned(original_sequence)?;
+                if let Some(current) = origin_revision(origin, &binding, &id, revision)? {
+                    let same =
+                        PortableRevision::from_canonical(imported, original_sequence) == current;
+                    eligible =
+                        same && dependencies_current(origin, &binding, current.dependencies())?;
                 }
+            } else if let Some(current) = read_belief(origin, &binding, &id)? {
+                eligible = imported.proposition.as_deref() == Some(current.claim.as_str())
+                    && imported.supporting == current.evidence
+                    && dependencies_current(origin, &binding, current.evidence.iter())?;
             }
         }
         if !eligible {
-            let event = append_belief_event(target, entity, &binding, "belief.import_invalidated")?;
-            target
-                .execute(
-                    "UPDATE events SET content_history=1,provenance_ref=?1,
-                   causation_id=(SELECT event_id FROM events WHERE sequence=?2),
-                   portable_source_id='@belief-invalidated:'||?2 WHERE sequence=?3",
-                    params![id, event_sequence, signed(event)?],
-                )
-                .map_err(db_error)?;
-            changed = true;
+            invalidated.push((id, binding, event_sequence));
         }
     }
-    Ok(changed)
+    for (id, binding, event_sequence) in &invalidated {
+        let event = append_belief_event(target, entity, binding, "belief.import_invalidated")?;
+        target
+            .execute(
+                "UPDATE events SET content_history=1,provenance_ref=?1,
+             causation_id=(SELECT event_id FROM events WHERE sequence=?2),
+             portable_source_id='@belief-invalidated:'||?2 WHERE sequence=?3",
+                params![id, event_sequence, signed(event)?],
+            )
+            .map_err(db_error)?;
+    }
+    Ok(!invalidated.is_empty())
+}
+
+fn dependencies_current<'a>(
+    conn: &Connection,
+    binding: &MemoryBinding,
+    dependencies: impl Iterator<Item = &'a Provenance>,
+) -> Result<bool, CommitError> {
+    for item in dependencies {
+        if !canonical_belief_source(conn, binding, item)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn current_tombstones(
@@ -878,29 +1049,43 @@ fn current_tombstones(
     package: &ExportPackage,
 ) -> Result<HashSet<String>, CommitError> {
     let mut tombstones = HashSet::new();
-    let mut statement = conn.prepare_cached("SELECT e.event_id,e.approved_text,coalesce(NULLIF(o.source_revision,0),e.sequence),s.source_sequence IS NOT NULL
+    let scope = package.binding.conversation.as_ref();
+    let mut statement = conn
+        .prepare_cached(concat!(
+            "SELECT e.event_id,e.approved_text,
+        coalesce(NULLIF(o.source_revision,0),e.sequence),s.source_sequence IS NOT NULL,
+        e.occurred_at,e.observed_at,e.ingested_at_ms,e.source_kind,e.verification,e.provenance_ref
         FROM events e LEFT JOIN outbox o ON e.sequence=o.source_sequence AND o.destination='memory'
         LEFT JOIN suppressions s ON s.source_sequence=e.sequence
-        WHERE e.sequence=?1 AND e.visibility='local' AND e.portable_source_id IS NULL
-        AND e.conversation_platform IS NULL AND e.conversation_account IS NULL
-        AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL
-        AND (e.memory_eligible=1 OR s.source_sequence IS NOT NULL)").map_err(db_error)?;
+        WHERE e.sequence=:origin AND e.portable_source_id IS NULL AND ",
+            exact_scope!(),
+            "
+          AND (e.memory_eligible=1 OR s.source_sequence IS NOT NULL)"
+        ))
+        .map_err(db_error)?;
     for source in &package.sources {
         let row = statement
-            .query_row([signed(source.origin_sequence)?], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            })
+            .query_row(
+                scope_parameters!(scope, ":origin": signed(source.origin_sequence)?),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, bool>(3)?,
+                        scope.map(|_| SourceMetadata::read(r, 4)).transpose()?,
+                    ))
+                },
+            )
             .optional()
             .map_err(db_error)?;
-        let Some((id, text, revision, suppressed)) = row else {
+        let Some((id, text, revision, suppressed, metadata)) = row else {
             return Err(CommitError::IdempotencyConflict);
         };
-        if id != source.source_id || unsigned(revision)? != source.source_revision {
+        if id != source.source_id
+            || unsigned(revision)? != source.source_revision
+            || metadata != source.metadata
+        {
             return Err(CommitError::IdempotencyConflict);
         }
         if suppressed {
@@ -918,20 +1103,30 @@ fn import_source(
     source: &UserExperience,
     admit: impl FnOnce() -> Result<(), CommitError>,
 ) -> Result<bool, CommitError> {
-    let existing: Option<(Option<String>,i64,String)> = conn.query_row("SELECT e.approved_text,
-        coalesce(e.portable_source_revision,NULLIF(o.source_revision,0),e.sequence),coalesce(e.portable_origin_lineage,a.lineage)
+    let scope = package.binding.conversation.as_ref();
+    let existing = conn.query_row(concat!("SELECT e.approved_text,
+        coalesce(e.portable_source_revision,NULLIF(o.source_revision,0),e.sequence),
+        coalesce(e.portable_origin_lineage,a.lineage),coalesce(e.portable_origin_sequence,e.sequence),
+        (", exact_scope!(), ") IS TRUE,
+        e.occurred_at,e.observed_at,e.ingested_at_ms,e.source_kind,e.verification,e.provenance_ref
         FROM events e LEFT JOIN outbox o ON e.sequence=o.source_sequence AND o.destination='memory'
         CROSS JOIN memory_export_authority a
-        WHERE e.visibility='local' AND e.conversation_platform IS NULL AND e.conversation_account IS NULL
-        AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL
-        AND coalesce(e.portable_source_id,e.event_id)=?1
-        ORDER BY e.portable_source_id IS NOT NULL DESC LIMIT 1",
-        [&source.source_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        WHERE e.portable_source_id=:id OR (e.portable_source_id IS NULL AND e.event_id=:id
+            AND (e.memory_eligible=1 OR e.retention_class='index_eligible'))
+        ORDER BY e.portable_source_id IS NOT NULL DESC LIMIT 1"),
+        scope_parameters!(scope, ":id": source.source_id), |row| Ok((
+            row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?, row.get::<_, bool>(4)?,
+            scope.map(|_| SourceMetadata::read(row, 5)).transpose()?,
+        )),
     ).optional().map_err(db_error)?;
-    if let Some((text, revision, lineage)) = existing {
-        if lineage == package.lineage
+    if let Some((text, revision, lineage, origin_sequence, same_scope, metadata)) = existing {
+        if same_scope
+            && lineage == package.lineage
             && text.as_deref() == Some(source.text.as_str())
             && unsigned(revision)? == source.source_revision
+            && unsigned(origin_sequence)? == source.origin_sequence
+            && metadata == source.metadata
         {
             return Ok(false);
         }
@@ -939,10 +1134,30 @@ fn import_source(
     }
     admit()?;
     let sequence = append_event(conn, &package.entity, "experience.imported", None)?;
+    if let Some(scope) = scope {
+        scope_event(conn, sequence, scope)?;
+    }
     conn.execute("UPDATE events SET approved_text=?1,content_history=1,memory_eligible=1,retention_class='index_eligible',
         portable_source_id=?2,portable_source_revision=?3,portable_origin_sequence=?4,portable_origin_lineage=?5,provenance_ref=?2 WHERE sequence=?6",
         params![source.text,source.source_id,signed(source.source_revision)?,signed(source.origin_sequence)?,package.lineage,signed(sequence)?],
     ).map_err(db_error)?;
+    if let Some(metadata) = &source.metadata {
+        let time = metadata.time;
+        conn.execute(
+            "UPDATE events SET occurred_at=?1,observed_at=?2,ingested_at_ms=?3,
+            source_kind=?4,verification=?5,provenance_ref=?6 WHERE sequence=?7",
+            params![
+                time.occurred_at_ms.map(signed).transpose()?,
+                time.observed_at_ms.map(signed).transpose()?,
+                time.recorded_at_ms.map(signed).transpose()?,
+                metadata.source_kind,
+                metadata.verification,
+                metadata.origin_ref,
+                signed(sequence)?
+            ],
+        )
+        .map_err(db_error)?;
+    }
     conn.execute("INSERT INTO outbox(source_sequence,destination,source_revision,bank_revision,idempotency_key) VALUES(?1,'memory',?2,?3,?4)",
         params![signed(sequence)?,signed(source.source_revision)?,signed(package.binding.revision)?,format!("memory:{sequence}")],
     ).map_err(db_error)?;
@@ -951,17 +1166,28 @@ fn import_source(
 
 fn suppress_imported_copy(
     conn: &Connection,
-    entity: &EntityId,
-    lineage: &str,
-    source: &str,
+    package: &ExportPackage,
+    source: &UserExperience,
 ) -> Result<(), CommitError> {
-    let sequence: Option<i64> = conn.query_row("SELECT e.sequence FROM events e CROSS JOIN memory_export_authority a
-        WHERE coalesce(e.portable_source_id,e.event_id)=?1 AND coalesce(e.portable_origin_lineage,a.lineage)=?2
-        AND e.visibility='local' AND e.approved_text IS NOT NULL AND e.conversation_platform IS NULL
-        AND e.conversation_account IS NULL AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL",
-        params![source,lineage],|r|r.get(0)).optional().map_err(db_error)?;
+    let scope = package.binding.conversation.as_ref();
+    let sequence: Option<i64> = conn.query_row(concat!("SELECT e.sequence FROM events e
+        CROSS JOIN memory_export_authority a
+        LEFT JOIN outbox o ON e.sequence=o.source_sequence AND o.destination='memory'
+        WHERE coalesce(e.portable_source_id,e.event_id)=:id
+          AND coalesce(e.portable_origin_lineage,a.lineage)=:lineage
+          AND coalesce(e.portable_origin_sequence,e.sequence)=:origin
+          AND coalesce(e.portable_source_revision,NULLIF(o.source_revision,0),e.sequence)=:revision
+          AND e.approved_text IS NOT NULL AND ", exact_scope!()),
+        scope_parameters!(scope, ":id": source.source_id, ":lineage": package.lineage,
+            ":origin": signed(source.origin_sequence)?, ":revision": signed(source.source_revision)?),
+        |r| r.get(0),
+    ).optional().map_err(db_error)?;
     if let Some(sequence) = sequence {
-        crate::storage::memory::retention::suppress_in_transaction(conn, entity, sequence)?;
+        crate::storage::memory::retention::suppress_in_transaction(
+            conn,
+            &package.entity,
+            sequence,
+        )?;
     }
     Ok(())
 }
@@ -1055,10 +1281,14 @@ fn import_revision(
         if row.revision <= *tip {
             let existing = read_revision(conn, bank, id, row.revision)?
                 .ok_or(CommitError::IdempotencyConflict)?;
+            let scope = binding.conversation.as_ref();
             let same_origin: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE sequence=?1 AND kind='belief.imported'
-                 AND portable_origin_lineage=?2 AND portable_origin_sequence=?3 AND provenance_ref=?4)",
-                params![signed(existing.event_sequence)?,package.lineage,signed(row.origin_sequence)?,id], |r| r.get(0),
+                concat!("SELECT EXISTS(SELECT 1 FROM events e WHERE e.sequence=:sequence AND e.kind='belief.imported'
+                 AND e.portable_origin_lineage=:lineage AND e.portable_origin_sequence=:origin
+                 AND e.provenance_ref=:id AND ", exact_scope!(), ")"),
+                scope_parameters!(scope, ":sequence": signed(existing.event_sequence)?, ":lineage": package.lineage,
+                    ":origin": signed(row.origin_sequence)?, ":id": id),
+                |r| r.get(0),
             ).map_err(db_error)?;
             if !same_origin
                 || existing.bank_revision != binding.revision
@@ -1069,12 +1299,8 @@ fn import_revision(
             return Ok(false);
         }
     }
-    if row.proposition.is_some() {
-        for item in row.dependencies() {
-            if !canonical_belief_source(conn, binding, item)? {
-                return Err(CommitError::IdempotencyConflict);
-            }
-        }
+    if row.proposition.is_some() && !dependencies_current(conn, binding, row.dependencies())? {
+        return Err(CommitError::IdempotencyConflict);
     }
     admit(2 + u64::from(current.is_none()))?;
     let sequence = append_belief_event(conn, &package.entity, binding, "belief.imported")?;

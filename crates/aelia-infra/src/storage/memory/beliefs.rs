@@ -7,7 +7,7 @@ use aelia_core::memory::beliefs::{PriorBelief, confidence, validate_update};
 use aelia_domain::{
     BeliefConfidence, BeliefConfidenceMethod, BeliefReason, BeliefReview, BeliefStatus,
     BeliefUpdate, BeliefValidity, CommitError, ConversationScope, MemoryBinding, Provenance,
-    ReflectionProposal, valid_perception_id,
+    RecalledBeliefReview, ReflectionProposal, valid_perception_id,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -82,46 +82,125 @@ impl SqliteStore {
         if binding.conversation.is_some() {
             return Err(CommitError::InvalidInput);
         }
-        let (source_id, source_revision, proposition): (String, i64, String) = self
-            .conn
-            .query_row(
-                "SELECT e.event_id,coalesce(nullif(o.source_revision,0),e.sequence),e.approved_text
-                 FROM events e JOIN outbox o ON o.source_sequence=e.sequence AND o.destination='memory'
-                 WHERE e.sequence=?1 AND e.entity_id=?2 AND e.kind='experience.recorded'
-                 AND e.source='local-operator-report' AND e.visibility='local'
-                 AND e.conversation_platform IS NULL AND e.conversation_account IS NULL
-                 AND e.conversation_kind IS NULL AND e.conversation_id IS NULL AND e.conversation_thread IS NULL
-                 AND e.portable_source_id IS NULL AND e.portable_origin_lineage IS NULL
-                 AND e.retention_class='index_eligible' AND e.memory_eligible=1 AND e.approved_text IS NOT NULL
-                 AND NOT EXISTS(SELECT 1 FROM suppressions WHERE source_sequence=e.sequence)",
-                params![signed(source_sequence)?, self.entity.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(db_error)?
-            .ok_or(CommitError::InvalidInput)?;
+        self.review_operator_report(binding, id, 0, source_sequence, now_ms)
+    }
+
+    pub fn review_scoped_report(
+        &mut self,
+        binding: &MemoryBinding,
+        id: &str,
+        expected_revision: u64,
+        source_sequence: u64,
+        now_ms: u64,
+    ) -> Result<BeliefRevision, CommitError> {
+        if binding
+            .conversation
+            .as_ref()
+            .is_none_or(|scope| scope.platform != aelia_domain::Platform::LocalChat)
+        {
+            return Err(CommitError::InvalidInput);
+        }
+        self.review_operator_report(binding, id, expected_revision, source_sequence, now_ms)
+    }
+
+    pub fn contest_scoped_report(
+        &mut self,
+        binding: &MemoryBinding,
+        id: &str,
+        expected_revision: u64,
+        counter_source_sequence: u64,
+        now_ms: u64,
+    ) -> Result<BeliefRevision, CommitError> {
+        if binding
+            .conversation
+            .as_ref()
+            .is_none_or(|scope| scope.platform != aelia_domain::Platform::LocalChat)
+        {
+            return Err(CommitError::InvalidInput);
+        }
+        let (counter, _) = self.operator_report(binding, counter_source_sequence)?;
         let (expected_state, expected_identity) = self.current_revisions()?;
         self.revise_belief(BeliefChange {
             binding,
             id,
-            expected_revision: 0,
+            expected_revision,
+            expected_state,
+            expected_identity,
+            attempt: None,
+            now_ms,
+            update: BeliefUpdate::Contest {
+                contradicting: vec![counter],
+            },
+            max_bytes: 16_384,
+        })
+    }
+
+    fn review_operator_report(
+        &mut self,
+        binding: &MemoryBinding,
+        id: &str,
+        expected_revision: u64,
+        source_sequence: u64,
+        now_ms: u64,
+    ) -> Result<BeliefRevision, CommitError> {
+        let (source, proposition) = self.operator_report(binding, source_sequence)?;
+        let (expected_state, expected_identity) = self.current_revisions()?;
+        self.revise_belief(BeliefChange {
+            binding,
+            id,
+            expected_revision,
             expected_state,
             expected_identity,
             attempt: None,
             now_ms,
             update: BeliefUpdate::Adopt {
                 proposition,
-                supporting: vec![Provenance {
-                    source_id,
-                    source_revision: u64::try_from(source_revision)
-                        .map_err(|_| CommitError::Unavailable)?,
-                    deletion_generation: 0,
-                    scope: binding.bank.clone(),
-                }],
+                supporting: vec![source],
                 validity: BeliefValidity::default(),
             },
             max_bytes: 16_384,
         })
+    }
+
+    fn operator_report(
+        &self,
+        binding: &MemoryBinding,
+        source_sequence: u64,
+    ) -> Result<(Provenance, String), CommitError> {
+        crate::storage::memory::outbox::validate_binding(&self.conn, binding)?;
+        let scope = binding.conversation.as_ref();
+        let (source_id, source_revision, proposition): (String, i64, String) = self
+            .conn
+            .query_row(
+                "SELECT e.event_id,coalesce(nullif(o.source_revision,0),e.sequence),e.approved_text
+                 FROM events e JOIN outbox o ON o.source_sequence=e.sequence AND o.destination='memory'
+                 WHERE e.sequence=?1 AND e.entity_id=?2 AND e.kind='experience.recorded'
+                 AND e.visibility=?3 AND e.conversation_platform IS ?4 AND e.conversation_account IS ?5
+                 AND e.conversation_kind IS ?6 AND e.conversation_id IS ?7 AND e.conversation_thread IS ?8
+                 AND ((?4 IS NULL AND e.source='local-operator-report') OR (?4 IS NOT NULL AND e.verification='reported'
+                      AND ((e.source='local-operator-report' AND e.source_kind='approved_operator_report')
+                        OR (e.source='local-operator-correction' AND e.source_kind='approved_operator_correction'))))
+                 AND e.portable_source_id IS NULL AND e.portable_origin_lineage IS NULL
+                 AND e.retention_class='index_eligible' AND e.memory_eligible=1 AND e.approved_text IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM suppressions WHERE source_sequence=e.sequence)",
+                params![signed(source_sequence)?, self.entity.as_str(), if scope.is_some() { "private" } else { "local" },
+                    scope.map(|s| s.platform.as_str()), scope.map(|s| s.account.as_str()), scope.map(|s| s.kind.as_str()),
+                    scope.map(|s| s.conversation.as_str()), scope.and_then(|s| s.thread.as_deref())],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or(CommitError::InvalidInput)?;
+        Ok((
+            Provenance {
+                source_id,
+                source_revision: u64::try_from(source_revision)
+                    .map_err(|_| CommitError::Unavailable)?,
+                deletion_generation: 0,
+                scope: binding.bank.clone(),
+            },
+            proposition,
+        ))
     }
 
     pub fn revise_belief(
@@ -350,6 +429,103 @@ impl SqliteStore {
             }
         }
         Ok(row)
+    }
+
+    pub fn recalled_belief_reviews(
+        &self,
+        binding: &MemoryBinding,
+        sources: &[&Provenance],
+        now_ms: u64,
+    ) -> Result<Vec<RecalledBeliefReview>, CommitError> {
+        crate::storage::memory::outbox::validate_provider_binding(&self.conn, binding)?;
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sources.len() > aelia_domain::MemoryReadBudget::MAX_ITEMS
+            || sources.iter().any(|source| source.scope != binding.bank)
+        {
+            return Err(CommitError::InvalidInput);
+        }
+        let source_ids = serde_json::to_string(
+            &sources
+                .iter()
+                .map(|source| &source.source_id)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| CommitError::InvalidInput)?;
+        let candidates = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT b.belief_id,b.revision,({PROJECTION_MATCH}) IS TRUE {PROJECTION_JOIN}
+             WHERE b.bank=?1 AND b.bank_revision=?2 AND r.proposition IS NOT NULL
+               AND r.status IN ('adopted','contested') AND NOT {IMPORT_INVALIDATED}
+               AND EXISTS (SELECT 1 FROM json_each(r.evidence_json) ref
+                   JOIN json_each(?3) source ON source.value=json_extract(ref.value,'$.source_id'))
+             ORDER BY b.revision DESC,b.belief_id LIMIT 16"
+            ))
+            .map_err(db_error)?
+            .query_map(
+                params![binding.bank, signed(binding.revision)?, source_ids],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        crate::storage::sqlite::nonnegative(row, 1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        let mut reviews = Vec::new();
+        for (id, revision, aligned) in candidates {
+            if !aligned {
+                return Err(CommitError::Unavailable);
+            }
+            let row = read_revision(&self.conn, &binding.bank, &id, revision)?
+                .ok_or(CommitError::Unavailable)?;
+            let Some(reviewed_at_ms) = row.reviewed_at_ms.filter(|&at| at <= now_ms) else {
+                continue;
+            };
+            if row.supporting.is_empty()
+                || (row.status == BeliefStatus::Contested && row.contradicting.is_empty())
+                || !row
+                    .supporting
+                    .iter()
+                    .chain(&row.contradicting)
+                    .all(|source| sources.contains(&source))
+            {
+                continue;
+            }
+            let mut current = true;
+            for source in row.supporting.iter().chain(&row.contradicting) {
+                if !crate::storage::memory::outbox::evidence_current(&self.conn, binding, source)? {
+                    current = false;
+                    break;
+                }
+            }
+            if current {
+                reviews.push(RecalledBeliefReview {
+                    belief_id: id,
+                    revision,
+                    status: row.status,
+                    outside_validity_window: row.validity.excludes(now_ms),
+                    review: BeliefReview {
+                        reason: row.reason,
+                        reviewed_at_ms: Some(reviewed_at_ms),
+                        validity: row.validity,
+                        confidence: row.confidence,
+                        confidence_method: row.confidence_method,
+                    },
+                    supporting: row.supporting,
+                    contradicting: row.contradicting,
+                });
+            }
+            if reviews.len() == 4 {
+                break;
+            }
+        }
+        Ok(reviews)
     }
 
     pub fn belief_revision(

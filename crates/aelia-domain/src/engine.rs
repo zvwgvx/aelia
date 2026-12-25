@@ -182,14 +182,26 @@ pub struct EngineMemoryEvidence {
     pub text: String,
     pub provenance: crate::Provenance,
     pub time: crate::MemorySourceTime,
+    pub reviews: Vec<crate::RecalledBeliefReview>,
 }
 
 impl EngineMemoryEvidence {
+    pub fn render_metadata(&self) -> Option<String> {
+        let mut text = self.time.render().unwrap_or_default();
+        if !self.reviews.is_empty() {
+            let reviews = serde_json::to_string(&self.reviews).ok()?;
+            text.push_str("Canonical belief reviews (not verified facts; validity and review times are Unix ms UTC): ");
+            text.push_str(&reviews);
+            text.push('\n');
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn evidence_bytes(&self) -> usize {
         self.text
             .len()
             .saturating_add(self.provenance.source_id.len())
-            .saturating_add(self.time.render().map_or(0, |time| time.len()))
+            .saturating_add(self.render_metadata().map_or(0, |metadata| metadata.len()))
     }
 }
 

@@ -36,7 +36,8 @@ pub struct Provenance {
     pub scope: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemorySourceTime {
     pub occurred_at_ms: Option<u64>,
     pub observed_at_ms: Option<u64>,
@@ -175,6 +176,13 @@ pub struct BeliefValidity {
     pub valid_to_ms: Option<u64>,
 }
 
+impl BeliefValidity {
+    pub fn excludes(self, time_ms: u64) -> bool {
+        self.valid_from_ms.is_some_and(|from| time_ms < from)
+            || self.valid_to_ms.is_some_and(|to| time_ms >= to)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BeliefReview {
     pub reason: BeliefReason,
@@ -197,6 +205,17 @@ pub enum BeliefConfidence {
 pub enum BeliefConfidenceMethod {
     #[serde(rename = "evidence-review-v1")]
     EvidenceReviewV1,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecalledBeliefReview {
+    pub belief_id: String,
+    pub revision: u64,
+    pub status: BeliefStatus,
+    pub outside_validity_window: bool,
+    pub review: BeliefReview,
+    pub supporting: Vec<Provenance>,
+    pub contradicting: Vec<Provenance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

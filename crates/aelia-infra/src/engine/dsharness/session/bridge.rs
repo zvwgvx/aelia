@@ -155,44 +155,56 @@ impl BridgeTurn {
     }
 }
 
+fn encode_memory_evidence(
+    items: &[aelia_domain::EngineMemoryEvidence],
+    include_reviews: bool,
+) -> Result<Value, EngineMemoryOutcome> {
+    if items.is_empty() || items.len() > MemoryReadBudget::MAX_ITEMS {
+        return Err(EngineMemoryOutcome::Unavailable);
+    }
+    let mut evidence = Vec::with_capacity(items.len());
+    let mut remaining = MAX_MEMORY_RESULT_BYTES;
+    for item in items {
+        let source = &item.provenance;
+        if item.text.trim().is_empty()
+            || !valid_perception_id(&source.source_id)
+            || !valid_perception_id(&source.scope)
+            || source.source_revision == 0
+        {
+            return Err(EngineMemoryOutcome::Unavailable);
+        }
+        let mut text = if include_reviews {
+            item.render_metadata()
+        } else {
+            item.time.render()
+        }
+        .unwrap_or_default();
+        remaining = remaining
+            .checked_sub(item.text.len().saturating_add(text.len()))
+            .ok_or(EngineMemoryOutcome::BudgetExhausted)?;
+        text.push_str(&item.text);
+        evidence.push(json!({"text": text, "provenance": {
+            "source_id": source.source_id, "source_revision": source.source_revision.to_string(),
+            "deletion_generation": source.deletion_generation.to_string(), "scope": source.scope,
+        }}));
+    }
+    let result = json!({"status":"evidence","evidence":evidence});
+    if result.to_string().len() > MAX_MEMORY_RESULT_BYTES {
+        return Err(EngineMemoryOutcome::BudgetExhausted);
+    }
+    Ok(result)
+}
+
 fn memory_result(outcome: EngineMemoryOutcome) -> Value {
-    let mut evidence = Vec::new();
     let status = match outcome {
         EngineMemoryOutcome::Evidence(items) => {
-            if items.is_empty() || items.len() > MemoryReadBudget::MAX_ITEMS {
-                return memory_result(EngineMemoryOutcome::Unavailable);
+            let mut encoded = encode_memory_evidence(&items, true);
+            if matches!(encoded, Err(EngineMemoryOutcome::BudgetExhausted))
+                && items.iter().any(|item| !item.reviews.is_empty())
+            {
+                encoded = encode_memory_evidence(&items, false);
             }
-            let mut remaining = MAX_MEMORY_RESULT_BYTES;
-            for item in items {
-                let source = item.provenance;
-                let time = item.time.render();
-                let Some(next) = remaining.checked_sub(
-                    item.text
-                        .len()
-                        .saturating_add(time.as_ref().map_or(0, String::len)),
-                ) else {
-                    return memory_result(EngineMemoryOutcome::BudgetExhausted);
-                };
-                if item.text.trim().is_empty()
-                    || !valid_perception_id(&source.source_id)
-                    || !valid_perception_id(&source.scope)
-                    || source.source_revision == 0
-                {
-                    return memory_result(EngineMemoryOutcome::Unavailable);
-                }
-                remaining = next;
-                let text = if let Some(mut time) = time {
-                    time.push_str(&item.text);
-                    time
-                } else {
-                    item.text
-                };
-                evidence.push(json!({"text": text, "provenance": {
-                    "source_id": source.source_id, "source_revision": source.source_revision.to_string(),
-                    "deletion_generation": source.deletion_generation.to_string(), "scope": source.scope,
-                }}));
-            }
-            "evidence"
+            return encoded.unwrap_or_else(memory_result);
         }
         EngineMemoryOutcome::Empty => "empty",
         EngineMemoryOutcome::Denied => "denied",
@@ -201,11 +213,7 @@ fn memory_result(outcome: EngineMemoryOutcome) -> Value {
         EngineMemoryOutcome::Deadline => "deadline",
         EngineMemoryOutcome::BudgetExhausted => "budget_exhausted",
     };
-    let result = json!({"status": status, "evidence": evidence});
-    if result.to_string().len() > MAX_MEMORY_RESULT_BYTES {
-        return memory_result(EngineMemoryOutcome::BudgetExhausted);
-    }
-    result
+    json!({"status":status,"evidence":[]})
 }
 
 impl DshSessionClient {
@@ -269,6 +277,7 @@ mod bridge_tests {
                 scope: "fixture-bank".into(),
             },
             time: MemorySourceTime::default(),
+            reviews: Vec::new(),
         };
         let encode = |item| memory_result(EngineMemoryOutcome::Evidence(vec![item]));
         let mut expected = json!({"status":"evidence","evidence":[{
@@ -299,6 +308,106 @@ mod bridge_tests {
             MAX_MEMORY_RESULT_BYTES
         );
         item.time = time;
+        assert_eq!(
+            encode(item),
+            json!({"status":"budget_exhausted","evidence":[]})
+        );
+    }
+
+    #[test]
+    fn memory_result_carries_source_complete_reviews_without_displacing_exact_text() {
+        use aelia_domain::{
+            BeliefConfidence, BeliefConfidenceMethod, BeliefReason, BeliefReview, BeliefStatus,
+            BeliefValidity, RecalledBeliefReview,
+        };
+
+        let provenance = Provenance {
+            source_id: "fixture:17".into(),
+            source_revision: 17,
+            deletion_generation: 0,
+            scope: "fixture-bank".into(),
+        };
+        let mut item = EngineMemoryEvidence {
+            text: "Irin reported \"closed\".\n".into(),
+            provenance: provenance.clone(),
+            time: MemorySourceTime {
+                occurred_at_ms: None,
+                observed_at_ms: Some(501),
+                recorded_at_ms: Some(509),
+            },
+            reviews: vec![RecalledBeliefReview {
+                belief_id: "latch-review".into(),
+                revision: 2,
+                status: BeliefStatus::Contested,
+                outside_validity_window: true,
+                review: BeliefReview {
+                    reason: BeliefReason::ContradictoryReports,
+                    validity: BeliefValidity {
+                        valid_from_ms: Some(500),
+                        valid_to_ms: Some(600),
+                    },
+                    reviewed_at_ms: Some(550),
+                    confidence: BeliefConfidence::Disputed,
+                    confidence_method: Some(BeliefConfidenceMethod::EvidenceReviewV1),
+                },
+                supporting: vec![provenance.clone()],
+                contradicting: vec![Provenance {
+                    source_id: "fixture:18".into(),
+                    source_revision: 18,
+                    ..provenance.clone()
+                }],
+            }],
+        };
+        let counter = EngineMemoryEvidence {
+            text: "Lee reported \"open\".".into(),
+            provenance: item.reviews[0].contradicting[0].clone(),
+            time: item.time,
+            reviews: Vec::new(),
+        };
+        let encode =
+            |item| memory_result(EngineMemoryOutcome::Evidence(vec![item, counter.clone()]));
+        let result = encode(item.clone());
+        assert_eq!(result["status"], "evidence");
+        let text = result["evidence"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Canonical source times "));
+        let review_line = text.lines().nth(1).unwrap();
+        let reviews: Value = serde_json::from_str(review_line.split_once(": ").unwrap().1).unwrap();
+        assert!(review_line.contains("not verified facts"));
+        assert_eq!(reviews[0]["status"], "contested");
+        assert_eq!(reviews[0]["review"]["confidence"], "disputed");
+        assert_eq!(reviews[0]["review"]["valid_to_ms"], 600);
+        assert_eq!(reviews[0]["review"]["reviewed_at_ms"], 550);
+        assert_eq!(reviews[0]["outside_validity_window"], true);
+        assert_eq!(reviews[0]["supporting"][0]["source_id"], "fixture:17");
+        assert_eq!(reviews[0]["contradicting"][0]["source_id"], "fixture:18");
+        assert!(reviews[0].get("proposition").is_none());
+        assert!(text.ends_with(&item.text));
+        assert_eq!(result["evidence"][0]["provenance"]["source_revision"], "17");
+        let with_quotes = result.to_string().len();
+        item.text
+            .push_str(&"x".repeat(MAX_MEMORY_RESULT_BYTES - with_quotes));
+        let exact = encode(item.clone());
+        assert_eq!(exact.to_string().len(), MAX_MEMORY_RESULT_BYTES);
+        assert!(
+            exact["evidence"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(review_line)
+        );
+
+        item.text.push('x');
+        let stripped = encode(item.clone());
+        let mut no_review = item.clone();
+        no_review.reviews.clear();
+        assert_eq!(stripped, encode(no_review));
+        assert!(
+            stripped["evidence"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(&item.text)
+        );
+        item.text
+            .push_str(&"x".repeat(MAX_MEMORY_RESULT_BYTES - stripped.to_string().len() + 1));
         assert_eq!(
             encode(item),
             json!({"status":"budget_exhausted","evidence":[]})

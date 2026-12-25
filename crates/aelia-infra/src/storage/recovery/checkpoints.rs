@@ -536,8 +536,19 @@ mod tests {
     fn archive_at_schema(checkpoint: &Path, version: u64) -> String {
         let image = checkpoint.join("canonical.sqlite3");
         let conn = open_database(&image, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-        conn.execute_batch("DROP TABLE local_presentations;")
+        conn.execute_batch("DROP INDEX participation_message_changes;")
             .unwrap();
+        if version < 32 {
+            conn.execute_batch(
+                "DROP TABLE social_interactions;
+                 ALTER TABLE participation DROP COLUMN local_scope_json;",
+            )
+            .unwrap();
+        }
+        if version < 31 {
+            conn.execute_batch("DROP TABLE local_presentations;")
+                .unwrap();
+        }
         if version < 30 {
             conn.execute_batch(
                 "DROP TRIGGER memory_retain_enqueued;

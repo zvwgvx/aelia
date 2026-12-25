@@ -3,8 +3,8 @@ use crate::storage::{
     perception::ingress::{db_error, ensure_unpaused, signed},
 };
 use aelia_domain::{
-    CommitError, CurrentMemorySource, MemoryBinding, MemoryOperationStatus, MemorySourceTime,
-    Provenance,
+    CommitError, ConversationScope, CurrentMemorySource, MemoryBinding, MemoryOperationStatus,
+    MemorySourceTime, Provenance,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -122,27 +122,36 @@ impl SqliteStore {
     }
 
     pub fn local_memory_binding(&self) -> Result<Option<MemoryBinding>, CommitError> {
-        let row: Option<(String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT bank,revision FROM memory_bindings WHERE scope_key='null'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        row.map(|(bank, revision)| {
-            let binding = MemoryBinding {
-                bank,
-                revision: u64::try_from(revision).map_err(|_| CommitError::Unavailable)?,
-                conversation: None,
-            };
-            if !binding.is_valid() {
-                return Err(CommitError::Unavailable);
-            }
-            Ok(binding)
-        })
-        .transpose()
+        self.memory_binding_for_scope(None)
+    }
+
+    pub fn memory_binding_for_scope(
+        &self,
+        scope: Option<&ConversationScope>,
+    ) -> Result<Option<MemoryBinding>, CommitError> {
+        if scope.is_some_and(|scope| !scope.is_valid()) {
+            return Err(CommitError::InvalidInput);
+        }
+        let key = serde_json::to_string(&scope).map_err(|_| CommitError::InvalidInput)?;
+        read_binding(
+            &self.conn,
+            "SELECT bank,scope_key,revision FROM memory_bindings WHERE scope_key=?1",
+            &key,
+        )
+    }
+
+    pub fn memory_binding_for_bank(
+        &self,
+        bank: &str,
+    ) -> Result<Option<MemoryBinding>, CommitError> {
+        if !aelia_domain::valid_perception_id(bank) {
+            return Err(CommitError::InvalidInput);
+        }
+        read_binding(
+            &self.conn,
+            "SELECT bank,scope_key,revision FROM memory_bindings WHERE bank=?1",
+            bank,
+        )
     }
 
     pub fn validate_memory_binding(&self, binding: &MemoryBinding) -> Result<(), CommitError> {
@@ -554,6 +563,31 @@ pub(in crate::storage) fn evidence_current(
         |row| row.get(0),
     )
     .map_err(db_error)
+}
+
+fn read_binding(
+    conn: &Connection,
+    sql: &str,
+    key: &str,
+) -> Result<Option<MemoryBinding>, CommitError> {
+    let row: Option<(String, String, i64)> = conn
+        .query_row(sql, [key], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(db_error)?;
+    row.map(|(bank, scope, revision)| {
+        let binding = MemoryBinding {
+            bank,
+            revision: unsigned(revision)?,
+            conversation: serde_json::from_str(&scope).map_err(|_| CommitError::Unavailable)?,
+        };
+        if !binding.is_valid() || scope_key(&binding)? != scope {
+            return Err(CommitError::Unavailable);
+        }
+        Ok(binding)
+    })
+    .transpose()
 }
 
 fn scope_key(binding: &MemoryBinding) -> Result<String, CommitError> {

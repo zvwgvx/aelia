@@ -147,7 +147,7 @@ export function apply(ctx) {
     if (method === 'initialize') {
       if (initialized || !Number.isSafeInteger(params.maxTokens) || params.maxTokens <= 0 ||
           !['deepseek-official', 'aelia-9router'].includes(params.provider) || typeof params.model !== 'string' ||
-          !params.model || (params.provider === 'aelia-9router' ? params.reasoningEffort !== 'high' : params.reasoningEffort !== undefined)) {
+          !params.model || (params.provider === 'aelia-9router' ? params.reasoningEffort !== 'medium' : params.reasoningEffort !== undefined)) {
         throw new Error('invalid isolated initialization')
       }
       initialized = true
