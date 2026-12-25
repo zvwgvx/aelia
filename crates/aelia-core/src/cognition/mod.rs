@@ -29,8 +29,9 @@ pub mod decision;
 
 pub use aelia_domain::TopicPriority;
 use aelia_domain::{
-    AffectActivation, AffectSignal, AffectState, AffectValence, AttentionState, CognitionConfig,
-    CognitiveState, Interest, ProposalOrigin, SemanticTopic, StateProposal,
+    AffectActivation, AffectSignal, AffectState, AffectValence, AttentionScope, AttentionState,
+    CognitionConfig, CognitiveState, ConversationAttention, Interest, MAX_CONVERSATION_ATTENTION,
+    MAX_CONVERSATION_TOPICS, ProposalOrigin, SemanticTopic, StateProposal,
 };
 
 /// The input side of an observation, decoupled from the social envelope
@@ -43,6 +44,7 @@ pub struct ObservationInput {
     pub addressed: bool,
     pub own_output: bool,
     pub evidence_refs: Vec<String>,
+    pub attention_scope: AttentionScope,
 }
 
 impl ObservationInput {
@@ -52,7 +54,13 @@ impl ObservationInput {
             addressed,
             own_output,
             evidence_refs: Vec::new(),
+            attention_scope: AttentionScope::default(),
         }
+    }
+
+    pub fn with_attention_scope(mut self, scope: AttentionScope) -> Self {
+        self.attention_scope = scope;
+        self
     }
 
     pub fn with_evidence(mut self, evidence_refs: Vec<String>) -> Self {
@@ -61,7 +69,7 @@ impl ObservationInput {
     }
 }
 
-pub const MAX_SEMANTIC_TOPICS: usize = 16;
+pub const MAX_SEMANTIC_TOPICS: usize = MAX_CONVERSATION_TOPICS;
 
 pub fn valid_semantic_topic(topic: &str) -> bool {
     (3..=48).contains(&topic.len())
@@ -130,31 +138,45 @@ impl CognitiveDynamics {
         let from_salience = state.updated_at;
         if self.config.salience_half_life_ms > 0 && now > from_salience {
             let factor = decay_factor(from_salience, now, self.config.salience_half_life_ms);
-            for value in state.attention.salience.values_mut() {
-                *value = (*value * factor).clamp(0.0, 1.0);
-            }
             let weakest_gain = [self.config.overheard_gain, self.config.addressed_gain]
                 .into_iter()
                 .filter(|gain| *gain > 0.0)
                 .min_by(f32::total_cmp)
                 .unwrap_or(0.0);
             let forget_below = self.config.focus_release_salience.min(weakest_gain * 0.125);
-            state
-                .attention
-                .salience
-                .retain(|_, value| *value > 0.0 && *value >= forget_below);
+            for attention in std::iter::once(&mut state.attention).chain(
+                state
+                    .conversation_attention
+                    .iter_mut()
+                    .map(|entry| &mut entry.attention),
+            ) {
+                attention.salience.retain(|_, value| {
+                    *value = (*value * factor).clamp(0.0, 1.0);
+                    *value > 0.0 && *value >= forget_below
+                });
+            }
         }
         // Focus release: a focus whose salience has decayed below the
         // release threshold no longer holds attention. This is what
         // lets a challenger eventually capture (observe) and what
         // `decay` reports.
-        if let Some(focus) = &state.attention.focus_topic
-            && (state.attention.salience_of(focus) <= 0.0
-                || state.attention.salience_of(focus) < self.config.focus_release_salience)
-        {
-            state.attention.salience.remove(focus);
-            state.attention.focus_topic = None;
+        for attention in std::iter::once(&mut state.attention).chain(
+            state
+                .conversation_attention
+                .iter_mut()
+                .map(|entry| &mut entry.attention),
+        ) {
+            if let Some(focus) = &attention.focus_topic
+                && (attention.salience_of(focus) <= 0.0
+                    || attention.salience_of(focus) < self.config.focus_release_salience)
+            {
+                attention.salience.remove(focus);
+                attention.focus_topic = None;
+            }
         }
+        state
+            .conversation_attention
+            .retain(|entry| !entry.attention.salience.is_empty());
     }
 
     /// Compute the attention transition for one observation. Returns the
@@ -202,7 +224,11 @@ impl CognitiveDynamics {
         let mut matched_topic = None;
         let mut matched_salience = 0.0f32;
 
-        if let Some(interest) = matched {
+        if let Some(interest) = matched
+            && (!matches!(input.attention_scope, AttentionScope::Conversation(_))
+                || !interest.topic.trim().is_empty() && interest.topic.len() <= 128)
+            && let Some(attention) = attention_for_update(&mut after, &input.attention_scope)
+        {
             // Count matching terms (topic counts as a term) for gain.
             let lowered = input.text.to_lowercase();
             let mut hits = usize::from(lowered.contains(&interest.topic.to_lowercase()));
@@ -216,43 +242,48 @@ impl CognitiveDynamics {
             } else {
                 self.config.overheard_gain
             };
-            let topic = interest.topic.clone();
-            let raised = (after.attention.salience_of(&topic) + gain * hits as f32).clamp(0.0, 1.0);
-            after.attention.set_salience(&topic, raised);
-            matched_topic = Some(topic.clone());
-            matched_salience = raised;
+            let topic = &interest.topic;
+            let raised = (attention.salience_of(topic) + gain * hits as f32).clamp(0.0, 1.0);
+            let limit = matches!(input.attention_scope, AttentionScope::Conversation(_))
+                .then_some(MAX_CONVERSATION_TOPICS);
+            if raise_attention(attention, topic, raised, limit) {
+                matched_topic = Some(topic.clone());
+                matched_salience = raised;
 
-            // Focus capture with hysteresis:
-            // - the current focus always holds (re-raise);
-            // - a challenger must beat the current focus salience by
-            //   more than the declared margin;
-            // - with no focus, only *addressed* input captures —
-            //   overheard input registers salience weakly but never
-            //   takes an empty focus on its own.
-            let capture = match &after.attention.focus_topic {
-                None => input.addressed && raised > 0.0,
-                Some(focus) if focus == &topic => true,
-                Some(focus) => {
-                    raised > after.attention.salience_of(focus) + self.config.focus_margin
+                // Focus capture with hysteresis:
+                // - the current focus always holds (re-raise);
+                // - a challenger must beat the current focus salience by
+                //   more than the declared margin;
+                // - with no focus, only *addressed* input captures —
+                //   overheard input registers salience weakly but never
+                //   takes an empty focus on its own.
+                let capture = match &attention.focus_topic {
+                    None => input.addressed && raised > 0.0,
+                    Some(focus) if focus == topic => true,
+                    Some(focus) => raised > attention.salience_of(focus) + self.config.focus_margin,
+                };
+                if capture {
+                    attention.focus_topic = Some(topic.clone());
                 }
-            };
-            if capture {
-                after.attention.focus_topic = Some(topic);
             }
         }
+        after
+            .conversation_attention
+            .retain(|entry| !entry.attention.salience.is_empty());
 
         let effect = ObserveEffect {
             matched_topic,
             matched_salience,
             own_output: false,
         };
-        let proposal = StateProposal::new(
+        let mut proposal = StateProposal::new(
             ProposalOrigin::Observe,
             current.revision,
             input.evidence_refs.clone(),
             now,
             after,
         );
+        proposal.attention_scope = input.attention_scope.clone();
         (effect, proposal)
     }
 
@@ -260,6 +291,23 @@ impl CognitiveDynamics {
         &self,
         current: &CognitiveState,
         stimulus: &SemanticTopic,
+        evidence: String,
+        now: u64,
+    ) -> Option<StateProposal> {
+        self.attend_in_scope(
+            current,
+            stimulus,
+            &AttentionScope::OwnerLocal,
+            evidence,
+            now,
+        )
+    }
+
+    pub fn attend_in_scope(
+        &self,
+        current: &CognitiveState,
+        stimulus: &SemanticTopic,
+        scope: &AttentionScope,
         evidence: String,
         now: u64,
     ) -> Option<StateProposal> {
@@ -277,12 +325,13 @@ impl CognitiveDynamics {
             TopicPriority::Passing => 0.25,
             TopicPriority::Substantive => 0.75,
         };
-        let previous = after.attention.salience_of(topic);
+        let attention = attention_for_update(&mut after, scope)?;
+        let previous = attention.salience_of(topic);
         let raised = (previous + gain).clamp(0.0, 1.0);
         if raised <= previous {
             return None;
         }
-        let capture = match &after.attention.focus_topic {
+        let capture = match &attention.focus_topic {
             None => {
                 stimulus.addressed
                     && (stimulus.priority == TopicPriority::Substantive
@@ -290,27 +339,13 @@ impl CognitiveDynamics {
                     && raised >= self.config.focus_release_salience
             }
             Some(focus) if focus == topic => false,
-            Some(focus) => raised > after.attention.salience_of(focus) + self.config.focus_margin,
+            Some(focus) => raised > attention.salience_of(focus) + self.config.focus_margin,
         };
-        if !after.attention.salience.contains_key(topic)
-            && after.attention.salience.len() >= MAX_SEMANTIC_TOPICS
-        {
-            let weakest = after
-                .attention
-                .salience
-                .iter()
-                .filter(|(key, _)| Some(*key) != after.attention.focus_topic.as_ref())
-                .min_by(|(_, a), (_, b)| a.total_cmp(b));
-            let (key, value) = weakest?;
-            if raised <= *value {
-                return None;
-            }
-            let key = key.clone();
-            after.attention.salience.remove(&key);
+        if !raise_attention(attention, topic, raised, Some(MAX_SEMANTIC_TOPICS)) {
+            return None;
         }
-        after.attention.set_salience(topic, raised);
         if capture {
-            after.attention.focus_topic = Some(topic.to_owned());
+            attention.focus_topic = Some(topic.to_owned());
         }
         after.updated_at = now;
         let mut proposal = StateProposal::new(
@@ -321,6 +356,7 @@ impl CognitiveDynamics {
             after,
         );
         proposal.semantic_topic = Some(stimulus.clone());
+        proposal.attention_scope = scope.clone();
         Some(proposal)
     }
 
@@ -332,6 +368,25 @@ impl CognitiveDynamics {
         evidence: String,
         now: u64,
     ) -> Option<StateProposal> {
+        self.apply_affect_in_scope(
+            current,
+            topic,
+            signal,
+            &AttentionScope::OwnerLocal,
+            evidence,
+            now,
+        )
+    }
+
+    pub fn apply_affect_in_scope(
+        &self,
+        current: &CognitiveState,
+        topic: Option<&SemanticTopic>,
+        signal: AffectSignal,
+        scope: &AttentionScope,
+        evidence: String,
+        now: u64,
+    ) -> Option<StateProposal> {
         if now < current.updated_at
             || !(1..=100).contains(&signal.strength_percent)
             || (signal.valence == AffectValence::Neutral
@@ -339,8 +394,9 @@ impl CognitiveDynamics {
         {
             return None;
         }
-        let attention = topic
-            .and_then(|stimulus| self.attend_to_topic(current, stimulus, evidence.clone(), now));
+        let attention = topic.and_then(|stimulus| {
+            self.attend_in_scope(current, stimulus, scope, evidence.clone(), now)
+        });
         let (mut after, semantic_topic) = match attention {
             Some(proposal) => (proposal.after, proposal.semantic_topic),
             None => {
@@ -382,6 +438,7 @@ impl CognitiveDynamics {
         );
         proposal.affect_signal = Some(signal);
         proposal.semantic_topic = semantic_topic;
+        proposal.attention_scope = scope.clone();
         Some(proposal)
     }
 
@@ -418,6 +475,62 @@ impl CognitiveDynamics {
     pub fn salience(state: &AttentionState, topic: &str) -> f32 {
         state.salience_of(topic)
     }
+}
+
+fn attention_for_update<'a>(
+    state: &'a mut CognitiveState,
+    scope: &AttentionScope,
+) -> Option<&'a mut AttentionState> {
+    match scope {
+        AttentionScope::OwnerLocal => Some(&mut state.attention),
+        AttentionScope::Conversation(scope) => {
+            let entries = &mut state.conversation_attention;
+            if let Some(index) = entries.iter().position(|entry| entry.scope == *scope) {
+                return Some(&mut entries[index].attention);
+            }
+            if entries.len() >= MAX_CONVERSATION_ATTENTION {
+                return None;
+            }
+            entries.push(ConversationAttention {
+                scope: scope.clone(),
+                attention: AttentionState::default(),
+            });
+            entries.last_mut().map(|entry| &mut entry.attention)
+        }
+        AttentionScope::Unattributed => None,
+    }
+}
+
+fn raise_attention(
+    attention: &mut AttentionState,
+    topic: &str,
+    raised: f32,
+    limit: Option<usize>,
+) -> bool {
+    if let Some(limit) = limit
+        && !attention.salience.contains_key(topic)
+    {
+        if raised <= 0.0 {
+            return false;
+        }
+        if attention.salience.len() >= limit {
+            let Some((key, value)) = attention
+                .salience
+                .iter()
+                .filter(|(key, _)| Some(*key) != attention.focus_topic.as_ref())
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            else {
+                return false;
+            };
+            if raised <= *value {
+                return false;
+            }
+            let key = key.clone();
+            attention.salience.remove(&key);
+        }
+    }
+    attention.set_salience(topic, raised);
+    true
 }
 
 /// Exponential decay multiplier for `elapsed / half_life` halvings.

@@ -17,8 +17,8 @@ pub mod goals;
 pub mod scheduler;
 
 use aelia_domain::{
-    CognitionConfig, CognitiveState, DecisionFactor, DecisionOutcome, DecisionReason, EntityId,
-    ParticipationDecision, SocialContext,
+    AttentionScope, CognitionConfig, CognitiveState, DecisionFactor, DecisionOutcome,
+    DecisionReason, EntityId, ParticipationDecision, SocialContext,
 };
 
 /// Valence at or below which addressed reasoning is deferred until affect recovers.
@@ -87,25 +87,28 @@ impl Executive {
         assessment: &crate::cognition::decision::Assessment,
         adopted: &CognitiveState,
         config: &CognitionConfig,
+        scope: &AttentionScope,
     ) -> Option<goals::FollowUpPlan> {
         use goals::{FollowUpAdvice, FollowUpCandidate, FollowUpPlan, FollowUpReview};
         let (candidate, advice) = assessment.follow_up?;
         match candidate {
             FollowUpCandidate::Form if advice == FollowUpAdvice::Track => {
                 let (topic, priority) = assessment.topic.as_ref()?;
+                let attention = adopted.attention_for(scope)?;
+                let salience = attention.salience_of(topic);
                 if *priority != aelia_domain::TopicPriority::Substantive
                     || !config
                         .interests
                         .iter()
                         .any(|interest| &interest.topic == topic)
-                    || adopted.attention.focus_topic.as_ref() != Some(topic)
-                    || adopted.attention.salience_of(topic) < config.engagement_salience_threshold
+                    || attention.focus_topic.as_ref() != Some(topic)
+                    || salience < config.engagement_salience_threshold
                 {
                     return None;
                 }
                 Some(FollowUpPlan::Form {
                     topic: topic.clone(),
-                    priority: (adopted.attention.salience_of(topic) * 100.0).round() as u8,
+                    priority: (salience * 100.0).round() as u8,
                 })
             }
             FollowUpCandidate::Review {
@@ -183,6 +186,23 @@ impl Executive {
         decision
             .evidence_refs
             .push(format!("event:{}", context.evidence_sequence()));
+    }
+
+    pub fn annotate_social_history(
+        &self,
+        decision: &mut ParticipationDecision,
+        relationship: &crate::state::social::RelationshipView,
+    ) {
+        decision.rationale_factors.push(DecisionFactor::new(
+            if relationship.recurring_direct_contact() {
+                "scoped-recurring-contact"
+            } else {
+                "scoped-observed-contact"
+            },
+        ));
+        decision
+            .evidence_refs
+            .push(format!("event:{}", relationship.latest_evidence));
     }
 
     pub fn can_apply_quiet_persona(
@@ -293,6 +313,20 @@ impl Executive {
         view: &CognitiveView<'_>,
     ) -> ParticipationDecision {
         let social = observation.social;
+        let scope = AttentionScope::for_conversation(
+            social.message.as_ref().map(|message| &message.scope),
+            &social.audience,
+        );
+        self.evaluate_in_scope(observation, view, &scope)
+    }
+
+    pub fn evaluate_in_scope(
+        &self,
+        observation: &Observation<'_>,
+        view: &CognitiveView<'_>,
+        scope: &AttentionScope,
+    ) -> ParticipationDecision {
+        let social = observation.social;
         let text = observation.text.trim();
 
         let mut factors: Vec<DecisionFactor> = Vec::new();
@@ -337,15 +371,19 @@ impl Executive {
             )
         } else {
             factors.push(DecisionFactor::new("addressed"));
-            if let Some(focus) = &view.state.attention.focus_topic {
-                let salience = view.state.attention.salience_of(focus);
+            let attention = view.state.attention_for(scope);
+            if let Some(attention) = attention
+                && let Some(focus) = &attention.focus_topic
+            {
+                let salience = attention.salience_of(focus);
                 factors.push(DecisionFactor::new(format!(
                     "current_focus_salience:{salience:.2}"
                 )));
             }
             if let Some(interest) = view.config.match_interest(text) {
                 factors.push(DecisionFactor::new(format!("interest:{}", interest.topic)));
-                let salience = view.state.attention.salience_of(&interest.topic);
+                let salience =
+                    attention.map_or(0.0, |attention| attention.salience_of(&interest.topic));
                 factors.push(salience_factor(salience));
                 if salience < view.config.engagement_salience_threshold {
                     factors.push(DecisionFactor::new("below_engagement_threshold"));

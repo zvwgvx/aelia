@@ -37,7 +37,7 @@
 //!   revision is never written here.
 
 use aelia_domain::{
-    CognitionConfig, CognitiveState, ProposalOrigin, SchedulerState, StateProposal,
+    AttentionScope, CognitionConfig, CognitiveState, ProposalOrigin, SchedulerState, StateProposal,
 };
 use std::cell::RefCell;
 
@@ -272,6 +272,24 @@ fn validate_proposal(
     validate_snapshot(&proposal.after, current, proposal.at, commit_now)?;
     validate_origin(current, &proposal.after, proposal.origin)?;
     let topic = proposal.semantic_topic.as_ref();
+    let scope = &proposal.attention_scope;
+    if proposal.origin == ProposalOrigin::Decay && *scope != AttentionScope::OwnerLocal {
+        return Err(StateKernelError::InvalidProposal);
+    }
+    if matches!(
+        proposal.origin,
+        ProposalOrigin::Observe | ProposalOrigin::Intention | ProposalOrigin::Decay
+    ) && !unchanged_outside_scope(current, &proposal.after, scope)
+        && !unchanged_outside_scope(
+            &crate::cognition::CognitiveDynamics::new(config.clone())
+                .decay(current, proposal.at)
+                .after,
+            &proposal.after,
+            scope,
+        )
+    {
+        return Err(StateKernelError::InvalidProposal);
+    }
     use ProposalOrigin::{SemanticAffect, SemanticAttention, SemanticIntention};
     if matches!(
         proposal.origin,
@@ -280,11 +298,10 @@ fn validate_proposal(
         let dynamics = crate::cognition::CognitiveDynamics::new(config.clone());
         let expected = match (proposal.origin, topic, proposal.affect_signal) {
             (SemanticAttention | SemanticIntention, Some(stimulus), None) => {
-                dynamics.attend_to_topic(current, stimulus, String::new(), proposal.at)
+                dynamics.attend_in_scope(current, stimulus, scope, String::new(), proposal.at)
             }
-            (SemanticAffect | SemanticIntention, topic, Some(signal)) => {
-                dynamics.apply_semantic_affect(current, topic, signal, String::new(), proposal.at)
-            }
+            (SemanticAffect | SemanticIntention, topic, Some(signal)) => dynamics
+                .apply_affect_in_scope(current, topic, signal, scope, String::new(), proposal.at),
             (SemanticIntention, None, None) => Some(dynamics.decay(current, proposal.at)),
             _ => None,
         };
@@ -340,6 +357,9 @@ fn validate_snapshot(
     {
         return Err(StateKernelError::InvalidProposal);
     }
+    if !after.valid_conversation_attention() {
+        return Err(StateKernelError::InvalidProposal);
+    }
     for (topic, salience) in &after.attention.salience {
         if topic.trim().is_empty() || !salience.is_finite() || !(0.0..=1.0).contains(salience) {
             return Err(StateKernelError::InvalidProposal);
@@ -369,6 +389,22 @@ fn validate_snapshot(
         return Err(StateKernelError::InvalidProposal);
     }
     Ok(())
+}
+
+fn unchanged_outside_scope(
+    expected: &CognitiveState,
+    after: &CognitiveState,
+    scope: &AttentionScope,
+) -> bool {
+    if *scope != AttentionScope::OwnerLocal && expected.attention != after.attention {
+        return false;
+    }
+    let other = |entry: &&aelia_domain::ConversationAttention| !matches!(scope, AttentionScope::Conversation(target) if target == &entry.scope);
+    expected
+        .conversation_attention
+        .iter()
+        .filter(other)
+        .eq(after.conversation_attention.iter().filter(other))
 }
 
 fn effective_updated_at(updated_at: u64, proposal_at: u64) -> u64 {

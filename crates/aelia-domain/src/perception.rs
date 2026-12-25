@@ -9,6 +9,7 @@ pub enum Platform {
     DiscordBot,
     DiscordSelfbot,
     TelegramBot,
+    LocalChat,
 }
 
 impl Platform {
@@ -17,6 +18,7 @@ impl Platform {
             Self::DiscordBot => "discord_bot",
             Self::DiscordSelfbot => "discord_selfbot",
             Self::TelegramBot => "telegram_bot",
+            Self::LocalChat => "local_chat",
         }
     }
 
@@ -25,6 +27,7 @@ impl Platform {
             "discord_bot" => Some(Self::DiscordBot),
             "discord_selfbot" => Some(Self::DiscordSelfbot),
             "telegram_bot" => Some(Self::TelegramBot),
+            "local_chat" => Some(Self::LocalChat),
             _ => None,
         }
     }
@@ -76,6 +79,18 @@ pub fn valid_perception_id(value: &str) -> bool {
 }
 
 impl ConversationScope {
+    pub fn local_chat(
+        conversation: &str,
+        audience: &crate::Audience,
+    ) -> Result<Self, InvalidPerceptionId> {
+        let (kind, peer) = match audience {
+            crate::Audience::Group => (ConversationKind::Group, None),
+            crate::Audience::Participant(peer) => (ConversationKind::Direct, Some(peer.as_str())),
+            crate::Audience::Unknown => return Err(InvalidPerceptionId),
+        };
+        Self::new(Platform::LocalChat, "operator", kind, conversation, peer)
+    }
+
     pub fn new(
         platform: Platform,
         account: &str,

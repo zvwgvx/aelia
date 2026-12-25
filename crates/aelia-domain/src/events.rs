@@ -242,6 +242,25 @@ pub enum CanonicalCommand {
         rendered_text: String,
         purpose: String,
     },
+    RetainScopedReport {
+        key: String,
+        binding: crate::MemoryBinding,
+        speaker: crate::ActorId,
+        text: String,
+    },
+    CorrectScopedExperience {
+        key: String,
+        binding: crate::MemoryBinding,
+        source_sequence: u64,
+        text: String,
+    },
+    RetainScopedPresentation {
+        key: String,
+        binding: crate::MemoryBinding,
+        delivery: crate::DeliveryId,
+        rendered_text: String,
+        purpose: String,
+    },
     /// Full-envelope commit. `jobs` are inserted into the shared outbox in
     /// the same transaction as the event.
     Envelope {
@@ -258,6 +277,9 @@ impl CanonicalCommand {
             | Self::Experience { key, .. }
             | Self::CorrectLocalExperience { key, .. }
             | Self::RetainLocalPresentation { key, .. }
+            | Self::RetainScopedReport { key, .. }
+            | Self::CorrectScopedExperience { key, .. }
+            | Self::RetainScopedPresentation { key, .. }
             | Self::Envelope { key, .. } => key,
         }
     }

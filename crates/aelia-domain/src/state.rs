@@ -18,6 +18,7 @@
 //!   owned by a separate writer (Task 10); this module only stores the
 //!   `identity_revision` a decision was made against.
 
+use crate::ConversationScope;
 use std::collections::BTreeMap;
 
 /// Runtime affect, decoupled from identity. Always within [-1, 1] per axis.
@@ -59,7 +60,8 @@ impl AffectState {
 
 /// Attention focus and per-topic salience. Salience values live in [0, 1];
 /// topics with no entry have salience 0.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttentionState {
     pub focus_topic: Option<String>,
     pub salience: BTreeMap<String, f32>,
@@ -86,6 +88,13 @@ impl AttentionState {
         self.set_salience(topic, value);
         self
     }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationAttention {
+    pub scope: ConversationScope,
+    pub attention: AttentionState,
 }
 
 /// Scheduler bookkeeping carried in adopted state: cooldown/quota/depth
@@ -250,10 +259,58 @@ impl CognitionConfig {
 pub struct CognitiveState {
     pub revision: u64,
     pub attention: AttentionState,
+    pub conversation_attention: Vec<ConversationAttention>,
     pub affect: AffectState,
     pub affect_updated_at: u64,
     pub scheduler: SchedulerState,
     pub updated_at: u64,
+}
+
+pub const MAX_CONVERSATION_ATTENTION: usize = 64;
+pub const MAX_CONVERSATION_TOPICS: usize = 16;
+
+impl CognitiveState {
+    pub fn attention_for(&self, scope: &AttentionScope) -> Option<&AttentionState> {
+        match scope {
+            AttentionScope::OwnerLocal => Some(&self.attention),
+            AttentionScope::Conversation(scope) => self
+                .conversation_attention
+                .iter()
+                .find(|entry| entry.scope == *scope)
+                .map(|entry| &entry.attention),
+            AttentionScope::Unattributed => None,
+        }
+    }
+
+    pub fn valid_conversation_attention(&self) -> bool {
+        self.conversation_attention.len() <= MAX_CONVERSATION_ATTENTION
+            && self
+                .conversation_attention
+                .iter()
+                .enumerate()
+                .all(|(i, entry)| {
+                    entry.scope.is_valid()
+                        && (entry.scope.platform != crate::Platform::LocalChat
+                            || (entry.scope.account == "operator"
+                                && (entry.scope.kind == crate::ConversationKind::Direct)
+                                    == entry.scope.thread.is_some()))
+                        && !self.conversation_attention[..i]
+                            .iter()
+                            .any(|prior| prior.scope == entry.scope)
+                        && !entry.attention.salience.is_empty()
+                        && entry.attention.salience.len() <= MAX_CONVERSATION_TOPICS
+                        && entry.attention.salience.iter().all(|(topic, strength)| {
+                            !topic.trim().is_empty()
+                                && topic.len() <= 128
+                                && (0.0..=1.0).contains(strength)
+                        })
+                        && entry
+                            .attention
+                            .focus_topic
+                            .as_ref()
+                            .is_none_or(|topic| entry.attention.salience_of(topic) > 0.0)
+                })
+    }
 }
 
 impl Default for CognitiveState {
@@ -261,6 +318,7 @@ impl Default for CognitiveState {
         Self {
             revision: 0,
             attention: AttentionState::default(),
+            conversation_attention: Vec::new(),
             affect: AffectState::NEUTRAL,
             affect_updated_at: 0,
             scheduler: SchedulerState::default(),
@@ -352,6 +410,15 @@ pub struct StateProposal {
     pub after: CognitiveState,
     pub affect_signal: Option<AffectSignal>,
     pub semantic_topic: Option<SemanticTopic>,
+    pub attention_scope: AttentionScope,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttentionScope {
+    #[default]
+    OwnerLocal,
+    Conversation(ConversationScope),
+    Unattributed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -366,6 +433,18 @@ pub struct SemanticTopic {
     pub label: String,
     pub priority: TopicPriority,
     pub addressed: bool,
+}
+
+impl AttentionScope {
+    pub fn for_conversation(scope: Option<&ConversationScope>, audience: &crate::Audience) -> Self {
+        match (scope, audience) {
+            (Some(scope), crate::Audience::Group | crate::Audience::Participant(_)) => {
+                Self::Conversation(scope.clone())
+            }
+            (None, crate::Audience::Group) => Self::OwnerLocal,
+            _ => Self::Unattributed,
+        }
+    }
 }
 
 impl StateProposal {
@@ -386,6 +465,7 @@ impl StateProposal {
             after,
             affect_signal: None,
             semantic_topic: None,
+            attention_scope: AttentionScope::default(),
         }
     }
 }

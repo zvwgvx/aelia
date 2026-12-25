@@ -41,7 +41,7 @@ impl Default for ResourceGovernor {
             max_queued: 32,
             max_waiting_delivery: 32,
             outbox_high_water: 256,
-            max_output_tokens: 32_768,
+            max_output_tokens: 65_536,
             max_wall_ms: 300_000,
         }
     }

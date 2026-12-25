@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use crate::executive::goals::{FollowUpAdvice, FollowUpCandidate, GoalState};
 
-pub const POLICY_REVISION: u32 = 6;
-pub const FOLLOW_UP_POLICY_REVISION: u32 = 7;
+pub const POLICY_REVISION: u32 = 8;
+pub const FOLLOW_UP_POLICY_REVISION: u32 = 9;
 
 pub struct Assessment {
     pub participation: DecisionOutcome,

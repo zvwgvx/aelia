@@ -143,9 +143,10 @@ impl CognitiveScheduler {
 
         // Attention gate: the matched topic must actually clear the
         // declared engagement threshold after the dynamics raise.
-        let (_effect, mut proposal) = self.dynamics.observe_effect(current, input, now);
-        let raised = proposal.after.attention.salience_of(&interest.topic);
-        if raised < cfg.engagement_salience_threshold {
+        let (effect, mut proposal) = self.dynamics.observe_effect(current, input, now);
+        if effect.matched_topic.as_ref() != Some(&interest.topic)
+            || effect.matched_salience < cfg.engagement_salience_threshold
+        {
             return None;
         }
 
