@@ -294,13 +294,8 @@ impl<E: EnginePort> PerceptionGateway<E> {
         let Some(lane) = &self.decisions else {
             return Some((work, None));
         };
-        let Some(disclosure) = work.disclosure.as_ref() else {
-            return Some((
-                work,
-                Some(Err(
-                    aelia_domain::InferenceFailureKind::DisclosureNotAllowed,
-                )),
-            ));
+        let Some(disclosure) = work.disclosure.as_ref().filter(|meta| meta.nonconfidential) else {
+            return Some((work, None));
         };
         let Some(connection) = self.local_terminals.connection(work.terminal) else {
             record_local(report, work.reply, Err(ControllerError::InvalidInput));

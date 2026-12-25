@@ -24,15 +24,15 @@ use aelia_core::ports::perception::IngressPort;
 use aelia_core::state::kernel::{StateKernel, StateKernelError, StateStore};
 use aelia_core::tasks::TransitionError;
 use aelia_domain::{
-    ActorId, AppConfig, AttemptRef, AttemptResult, Audience, CheckpointTransition, CognitionConfig,
-    CognitiveState, CommitError, ConversationScope, DecisionFactor, DecisionOutcome,
-    DecisionReason, DeliveryId, EngineCancelStatus, EngineFailure, EngineHealth, EnginePort,
-    EngineRequest, EngineResult, EntityId, ExecutionBudget, IngressError, IngressReceipt, Interest,
-    LocalPresentationIntent, LocalPresentationReceipt, LocalTerminal, MessageContent, MessageEvent,
-    MessageMetadata, MessageOperation, Origin, ParticipationDecision, PerceptionAudience,
-    PerceptionConfig, Platform, PlatformReceipt, ProviderError, ReplyReference, RouteId,
-    SemanticTopic, SocialContext, StateProposal, TaskCommand, TaskId, TaskOutcome, TaskState,
-    valid_perception_id,
+    ActorId, AppConfig, AttemptRef, AttemptResult, AttentionScope, Audience, CheckpointTransition,
+    CognitionConfig, CognitiveState, CommitError, ConversationScope, DecisionFactor,
+    DecisionOutcome, DecisionReason, DeliveryId, EngineCancelStatus, EngineFailure, EngineHealth,
+    EnginePort, EngineRequest, EngineResult, EntityId, ExecutionBudget, IngressError,
+    IngressReceipt, Interest, LocalPresentationIntent, LocalPresentationReceipt, LocalTerminal,
+    MessageContent, MessageEvent, MessageMetadata, MessageOperation, Origin, ParticipationDecision,
+    PerceptionAudience, PerceptionConfig, Platform, PlatformReceipt, ProviderError, ReplyReference,
+    RouteId, SemanticTopic, SocialContext, StateProposal, TaskCommand, TaskId, TaskOutcome,
+    TaskState, valid_perception_id,
 };
 use aelia_infra::storage::{
     ActionGateway, DeliveryError, DispatchClaim, EngineAttemptDiagnostic, GoalSpec,
@@ -344,6 +344,7 @@ struct Turn<'a> {
     terminal: Option<LocalTerminal>,
     decision: Option<crate::runtime::cognition::decision::DecisionResult>,
     disclosure: Option<&'a crate::runtime::cognition::decision::DecisionTurnMetadata>,
+    deferred_text_expiry: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -354,6 +355,7 @@ pub(crate) struct DeferredText {
     text: String,
     authority: InputAuthority,
     memory_query: Option<String>,
+    deadline: Option<u64>,
     chat_session: Option<u64>,
     pub(crate) terminal: Option<LocalTerminal>,
     disclosure: Option<crate::runtime::cognition::decision::DecisionTurnMetadata>,
@@ -365,6 +367,7 @@ struct WorkingItem {
     observed_at: u64,
     sequence: u64,
     input: bool,
+    scope: Option<ConversationScope>,
     audience: Audience,
     disclosure: Option<crate::runtime::cognition::decision::DecisionTurnMetadata>,
     speaker: Option<ActorId>,
@@ -387,6 +390,36 @@ impl WorkingItem {
             }
             Audience::Unknown => false,
         }
+    }
+
+    fn shares_decision_history(
+        &self,
+        turn: (&str, Option<&str>),
+        session: Option<u64>,
+        now: u64,
+        scope: Option<&ConversationScope>,
+        meta: &crate::runtime::cognition::decision::DecisionTurnMetadata,
+    ) -> bool {
+        self.input
+            && Some(self.session) == session
+            && self.scope.as_ref() == scope
+            && now.saturating_sub(self.observed_at) < WORKING_CONTEXT_TTL_MS
+            && self.disclosure.as_ref().is_some_and(|prior| {
+                prior.topology.audience == meta.topology.audience
+                    && (meta.line.is_none() || prior.line != meta.line)
+            })
+            && self
+                .speaker
+                .as_ref()
+                .is_some_and(|actor| match self.audience {
+                    Audience::Group => true,
+                    Audience::Participant(_) => {
+                        turn.1.is_some()
+                            && actor.as_str() == turn.0
+                            && self.addressed.as_deref() == turn.1
+                    }
+                    Audience::Unknown => false,
+                })
     }
 
     fn size(&self) -> usize {
@@ -421,7 +454,7 @@ pub struct Controller<E: EnginePort> {
     working: VecDeque<WorkingItem>,
     pending_local_reply: Option<(AttemptRef, Option<u64>, Option<LocalTerminal>)>,
     pending_attention: Option<(DeliveryId, LocalTerminal, StateProposal)>,
-    memory_read_binding: Option<aelia_domain::MemoryBinding>,
+    memory_read_bindings: Vec<aelia_domain::MemoryBinding>,
     memory: Option<(
         aelia_domain::MemoryBinding,
         Box<dyn aelia_core::ports::memory::MemoryKernel + Send>,
@@ -474,6 +507,8 @@ impl<E: EnginePort> Controller<E> {
                 .as_deref()
                 .is_some_and(|id| !valid_perception_id(id))
             || !valid_perception_id(&turn.request_id)
+            || !disclosure.nonconfidential
+            || !disclosure.topology.is_valid()
             || turn.text.trim().is_empty()
             || turn.text.len() > MAX_MESSAGE_BYTES
         {
@@ -492,6 +527,7 @@ impl<E: EnginePort> Controller<E> {
         let identity_revision = self.store.identity_revision()?;
         let topics = self.config.decision_public_topics.clone();
         let audience = local_social_audience(Some(disclosure), Some(&turn.speaker));
+        let scope = local_chat_scope(Some(disclosure), &audience);
         let entity = self.config.entity.as_str();
         let mut aliases = std::collections::BTreeMap::new();
         let mut alias = |actual: &str| -> String {
@@ -511,19 +547,14 @@ impl<E: EnginePort> Controller<E> {
             let (Some(meta), Some(actor)) = (&item.disclosure, &item.speaker) else {
                 continue;
             };
-            if Some(item.session) != session
-                || disclosure.line.is_some() && disclosure.line == meta.line
-                || now.saturating_sub(item.observed_at) >= WORKING_CONTEXT_TTL_MS
-                || meta.topology.audience != disclosure.topology.audience
-                || match audience {
-                    Audience::Participant(_) => {
-                        turn.addressed.is_none()
-                            || actor.as_str() != turn.speaker
-                            || item.addressed != turn.addressed
-                    }
-                    Audience::Unknown => true,
-                    Audience::Group => false,
-                }
+            if !meta.nonconfidential
+                || !item.shares_decision_history(
+                    (&turn.speaker, turn.addressed.as_deref()),
+                    session,
+                    now,
+                    scope.as_ref(),
+                    disclosure,
+                )
             {
                 continue;
             }
@@ -573,6 +604,7 @@ impl<E: EnginePort> Controller<E> {
             if let Some(line) = disclosure.topology.reply_to {
                 let opening = self.working.iter().find(|item| {
                     Some(item.session) == session
+                        && item.scope == scope
                         && item.input
                         && item.audience == Audience::Group
                         && item
@@ -583,7 +615,7 @@ impl<E: EnginePort> Controller<E> {
                         && item
                             .disclosure
                             .as_ref()
-                            .is_some_and(|meta| meta.line == Some(line))
+                            .is_some_and(|meta| meta.nonconfidential && meta.line == Some(line))
                 });
                 match opening {
                     Some(item) => self
@@ -610,6 +642,7 @@ impl<E: EnginePort> Controller<E> {
         } else {
             None
         };
+        let attention_scope = AttentionScope::for_conversation(scope.as_ref(), &audience);
         let state = std::collections::BTreeMap::from([
             ("observation".into(), turn.text.clone()),
             (
@@ -631,9 +664,8 @@ impl<E: EnginePort> Controller<E> {
             (
                 "public_focus".into(),
                 current
-                    .attention
-                    .focus_topic
-                    .as_ref()
+                    .attention_for(&attention_scope)
+                    .and_then(|attention| attention.focus_topic.as_ref())
                     .filter(|topic| topics.contains(topic))
                     .cloned()
                     .unwrap_or_default(),
@@ -695,10 +727,13 @@ impl<E: EnginePort> Controller<E> {
             || self.pending_engine.is_some()
             || self.semantic_dispatch_pending(now)
             || self.quiet_until.is_some_and(|until| now < until)
-            || !self
-                .deferred
-                .iter()
-                .any(|entry| entry.disclosure.is_some() && entry.expires_at > now)
+            || !self.deferred.iter().any(|entry| {
+                entry
+                    .disclosure
+                    .as_ref()
+                    .is_some_and(|meta| meta.nonconfidential)
+                    && entry.expires_at > now
+            })
         {
             return Ok(None);
         }
@@ -717,7 +752,8 @@ impl<E: EnginePort> Controller<E> {
         let (Some(disclosure), Some(speaker)) = (&entry.disclosure, &entry.social.speaker) else {
             return Ok(None);
         };
-        if self.store.identity_revision()? != entry.identity_revision {
+        if !disclosure.nonconfidential || self.store.identity_revision()? != entry.identity_revision
+        {
             return Ok(None);
         }
         let input = LocalSubmission {
@@ -772,7 +808,8 @@ impl<E: EnginePort> Controller<E> {
             chat_session: entry.chat_session,
             terminal: entry.terminal,
             decision: Some(result),
-            disclosure: None,
+            disclosure: entry.disclosure.as_ref(),
+            deferred_text_expiry: Some(entry.expires_at),
         };
         let result = self.evaluate_turn(turn, || now);
         self.note_failure(&result);
@@ -859,9 +896,33 @@ impl<E: EnginePort> Controller<E> {
         let deadline = turn
             .deadline
             .unwrap_or_else(|| now.saturating_add(self.config.deadline_ms));
+        let submitted_scope = local_chat_scope(turn.disclosure, &turn.social.audience);
+        let local_scope = if let Some(parent) = turn.closes_defer {
+            let original = self.store.local_chat_scope_for(parent)?;
+            if submitted_scope.is_some() && submitted_scope != original {
+                return Err(ControllerError::InvalidInput);
+            }
+            original
+        } else {
+            submitted_scope
+        };
         if let Some(source_key) = turn.source_key
             && let Some(record) = self.store.participation_for_source(source_key)?
         {
+            if matches!(turn.authority, InputAuthority::Local)
+                && (self
+                    .store
+                    .local_chat_scope_for(&record.decision.decision_id)?
+                    != local_scope
+                    || record.decision.audience != turn.social.audience
+                    || record
+                        .decision
+                        .recipient
+                        .as_ref()
+                        .is_some_and(|recipient| turn.social.speaker.as_ref() != Some(recipient)))
+            {
+                return Err(ControllerError::Task(TransitionError::Conflict));
+            }
             let task = self
                 .store
                 .task_record_for_decision(&record.decision.decision_id)?;
@@ -902,7 +963,37 @@ impl<E: EnginePort> Controller<E> {
             return Ok(outcome);
         }
 
+        if turn.closes_defer.is_none()
+            && let Some(meta) = turn.disclosure
+            && let Some(prior) = meta.topology.reply_to
+            && !self.working.iter().any(|item| {
+                turn.social.speaker.as_ref().is_some_and(|speaker| {
+                    item.shares_decision_history(
+                        (
+                            speaker.as_str(),
+                            turn.social.addressed_entity.as_ref().map(EntityId::as_str),
+                        ),
+                        turn.chat_session,
+                        now,
+                        local_scope.as_ref(),
+                        meta,
+                    ) && item.disclosure.as_ref().is_some_and(|opening| {
+                        opening.line == Some(prior)
+                            && (!meta.nonconfidential || opening.nonconfidential)
+                    })
+                })
+            })
+        {
+            return Err(ControllerError::InvalidInput);
+        }
         let identity_revision = self.store.identity_revision()?;
+        let scope = turn
+            .social
+            .message
+            .as_ref()
+            .map(|message| &message.scope)
+            .or(local_scope.as_ref());
+        let attention_scope = AttentionScope::for_conversation(scope, &turn.social.audience);
         let own = turn.origin == Origin::OwnOutput
             || (matches!(turn.authority, InputAuthority::Local)
                 && turn
@@ -917,6 +1008,26 @@ impl<E: EnginePort> Controller<E> {
             .decision
             .as_ref()
             .and_then(|result| result.as_ref().ok());
+        let interaction = scope
+            .filter(|_| {
+                !own && turn.closes_defer.is_none()
+                    && turn.source_key.is_some()
+                    && turn.text.is_some()
+            })
+            .and_then(|scope| {
+                aelia_core::state::social::SocialObservation::from_ingress(
+                    &self.config.entity,
+                    &turn.social,
+                    scope,
+                    now,
+                )
+            });
+        let relationship = if let Some(observation) = &interaction {
+            self.store
+                .scoped_relationship(observation.scope(), observation.actor(), now)?
+        } else {
+            None
+        };
         let mut proposal = None;
         if let Some(assessment) = assessment.filter(|_| !own && turn.closes_defer.is_none()) {
             let topic = assessment
@@ -930,18 +1041,24 @@ impl<E: EnginePort> Controller<E> {
             proposal = assessment
                 .affect
                 .and_then(|signal| {
-                    self.dynamics.apply_semantic_affect(
+                    self.dynamics.apply_affect_in_scope(
                         current,
                         topic.as_ref(),
                         signal,
+                        &attention_scope,
                         turn.evidence.into(),
                         now,
                     )
                 })
                 .or_else(|| {
                     topic.as_ref().and_then(|stimulus| {
-                        self.dynamics
-                            .attend_to_topic(current, stimulus, turn.evidence.into(), now)
+                        self.dynamics.attend_in_scope(
+                            current,
+                            stimulus,
+                            &attention_scope,
+                            turn.evidence.into(),
+                            now,
+                        )
                     })
                 });
         } else if turn.decision.is_none()
@@ -950,6 +1067,7 @@ impl<E: EnginePort> Controller<E> {
                 .filter(|_| !own && turn.social.speaker.is_some() && turn.closes_defer.is_none())
         {
             let input = ObservationInput::new(text, addressed, false)
+                .with_attention_scope(attention_scope.clone())
                 .with_evidence(vec![turn.evidence.to_owned()]);
             let observation = self
                 .scheduler
@@ -971,7 +1089,7 @@ impl<E: EnginePort> Controller<E> {
         let social =
             self.executive
                 .assessed_social_context(&turn.social, &self.config.entity, assessment);
-        let mut decision = self.executive.evaluate(
+        let mut decision = self.executive.evaluate_in_scope(
             &Observation {
                 social: &social,
                 text: turn.text.unwrap_or_default(),
@@ -989,6 +1107,7 @@ impl<E: EnginePort> Controller<E> {
                 quiet_until: self.quiet_until,
                 grant_refs: &[],
             },
+            &attention_scope,
         );
         if let Some(assessment) = assessment.filter(|_| !own) {
             self.executive.apply_assessment(
@@ -1163,35 +1282,51 @@ impl<E: EnginePort> Controller<E> {
             max_wall_ms: self.config.deadline_ms,
             requires_engine: true,
         });
-        if !own
-            && turn.closes_defer.is_none()
-            && turn.source_key.is_some()
-            && turn.text.is_some()
+        let mut reciprocal = None;
+        if interaction.is_some()
             && matches!(turn.authority, InputAuthority::Platform(_))
             && let Some(query) =
                 PerceptionPolicy::new(&self.config.perception).relationship_query(&turn.social, now)
             && let Some(context) = self.store.relationship_context(&query)?
         {
+            reciprocal = Some(context.evidence_sequence());
             self.executive.apply_relationship(&mut decision, &context);
+        }
+        if let Some(relationship) = &relationship {
+            self.executive
+                .annotate_social_history(&mut decision, relationship);
         }
         if eligible_engine {
             if let Some((binding, _)) = self.memory.as_ref()
                 && turn.memory_query.is_some()
+                && binding.conversation.as_ref() == scope
             {
                 self.store.validate_provider_binding(binding)?;
                 decision.grant_refs.push(memory_grant(binding));
             } else if assessment.is_none_or(|signal| signal.retrieval)
-                && let Some(binding) = &self.memory_read_binding
+                || relationship
+                    .as_ref()
+                    .is_some_and(|view| view.recurring_direct_contact())
             {
-                match self.store.validate_provider_binding(binding) {
-                    Ok(()) => {
-                        decision.grant_refs.push(memory_grant(binding));
-                        if assessment.is_some_and(|signal| !signal.deep_reasoning) {
-                            decision.grant_refs.push("memory-budget:default".into());
+                let permitted_scope = scope.is_some() || turn.disclosure.is_none();
+                if permitted_scope
+                    && let Some(binding) = self
+                        .memory_read_bindings
+                        .iter()
+                        .find(|binding| binding.conversation.as_ref() == scope)
+                {
+                    match self.store.validate_provider_binding(binding) {
+                        Ok(()) => {
+                            decision.grant_refs.push(memory_grant(binding));
+                            if (scope.is_some() || assessment.is_some())
+                                && !assessment.is_some_and(|signal| signal.deep_reasoning)
+                            {
+                                decision.grant_refs.push("memory-budget:default".into());
+                            }
                         }
+                        Err(CommitError::InvalidInput | CommitError::Unavailable) => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(CommitError::InvalidInput | CommitError::Unavailable) => {}
-                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -1236,9 +1371,12 @@ impl<E: EnginePort> Controller<E> {
             && meta.line.is_some()
             && assessment.follow_up.is_some()
             && self.follow_up_allowed(adopted, now)?
-            && let Some(plan) =
-                self.executive
-                    .select_follow_up(assessment, adopted, &self.config.cognition)
+            && let Some(plan) = self.executive.select_follow_up(
+                assessment,
+                adopted,
+                &self.config.cognition,
+                &attention_scope,
+            )
         {
             let eligible = match &plan {
                 FollowUpPlan::Form { topic, .. } => {
@@ -1254,15 +1392,15 @@ impl<E: EnginePort> Controller<E> {
                         self.working.iter().any(|item| {
                             item.sequence == *opening_sequence
                                 && item.session == session
+                                && item.scope == local_scope
                                 && item.input
                                 && item.audience == Audience::Group
                                 && item.speaker == turn.social.speaker
                                 && item.addressed.as_deref() == Some(self.config.entity.as_str())
                                 && now.saturating_sub(item.observed_at) < WORKING_CONTEXT_TTL_MS
-                                && item
-                                    .disclosure
-                                    .as_ref()
-                                    .is_some_and(|meta| meta.line == Some(line))
+                                && item.disclosure.as_ref().is_some_and(|meta| {
+                                    meta.nonconfidential && meta.line == Some(line)
+                                })
                         })
                     });
                     matches_opening && self.store.follow_up_candidate(*opening_sequence, now)
@@ -1271,13 +1409,14 @@ impl<E: EnginePort> Controller<E> {
                 }
             };
             if eligible
-                && let Some(intention) = self.scheduler.follow_up_proposal(
+                && let Some(mut intention) = self.scheduler.follow_up_proposal(
                     current,
                     proposal.as_ref(),
                     turn.evidence,
                     now,
                 )
             {
+                intention.attention_scope = attention_scope;
                 let after = StateKernel::project(current, &intention, now, &self.config.cognition)?;
                 decision.state_revision = after.revision;
                 decision
@@ -1291,7 +1430,7 @@ impl<E: EnginePort> Controller<E> {
             }
         }
         let commit_now = now;
-        let committed = self.store.commit_with_follow_up(
+        let committed = self.store.commit_turn(
             ParticipationCommit {
                 decision: &decision,
                 proposal: proposal.as_ref(),
@@ -1312,6 +1451,10 @@ impl<E: EnginePort> Controller<E> {
                 checkpoint: turn.checkpoint,
             },
             follow_up.as_ref(),
+            local_scope.as_ref(),
+            interaction
+                .as_ref()
+                .map(|observation| (observation, reciprocal)),
         )?;
         self.last_decision = Some(decision.clone());
         self.deferred.retain(|entry| {
@@ -1337,17 +1480,22 @@ impl<E: EnginePort> Controller<E> {
             if self.deferred.len() == MAX_DEFERRED_TEXTS {
                 self.deferred.pop_front();
             }
+            let text_expiry = turn
+                .deferred_text_expiry
+                .unwrap_or_else(|| now.saturating_add(DEFERRED_TEXT_TTL_MS));
+            let limit = if assessment.is_some() {
+                deadline
+            } else {
+                turn.deadline.unwrap_or(u64::MAX)
+            };
             self.deferred.push_back(DeferredText {
                 decision_id: decision.decision_id.clone(),
-                expires_at: if assessment.is_some() {
-                    deadline.min(now.saturating_add(DEFERRED_TEXT_TTL_MS))
-                } else {
-                    now.saturating_add(DEFERRED_TEXT_TTL_MS)
-                },
+                expires_at: text_expiry.min(limit),
                 social: turn.social.clone(),
                 text: text.into(),
                 authority: turn.authority,
                 memory_query: turn.memory_query.map(str::to_owned),
+                deadline: turn.deadline,
                 chat_session: turn.chat_session,
                 terminal: turn.terminal,
                 disclosure: turn.disclosure.cloned(),
@@ -1411,6 +1559,7 @@ impl<E: EnginePort> Controller<E> {
                     observed_at: commit_now,
                     sequence: outcome.sequence,
                     input: true,
+                    scope: local_scope.clone(),
                     audience: turn.social.audience.clone(),
                     disclosure: turn.disclosure.cloned(),
                     speaker: turn.social.speaker,
@@ -1431,7 +1580,7 @@ impl<E: EnginePort> Controller<E> {
                     session,
                     commit_now,
                     outcome.sequence,
-                    (recipient, &outcome.decision.audience),
+                    (recipient, &outcome.decision.audience, local_scope),
                     text,
                 );
             }
@@ -1467,7 +1616,7 @@ impl<E: EnginePort> Controller<E> {
         session: u64,
         now: u64,
         sequence: u64,
-        (recipient, audience): (&ActorId, &Audience),
+        (recipient, audience, scope): (&ActorId, &Audience, Option<ConversationScope>),
         text: &str,
     ) {
         self.remember_working(WorkingItem {
@@ -1475,6 +1624,7 @@ impl<E: EnginePort> Controller<E> {
             observed_at: now,
             sequence,
             input: false,
+            scope,
             audience: audience.clone(),
             disclosure: None,
             speaker: Some(ActorId::new(self.config.entity.as_str())),
@@ -1501,6 +1651,13 @@ impl<E: EnginePort> Controller<E> {
     pub fn into_store(self) -> SqliteStore {
         self.store
     }
+}
+
+fn local_chat_scope(
+    metadata: Option<&crate::runtime::cognition::decision::DecisionTurnMetadata>,
+    audience: &Audience,
+) -> Option<ConversationScope> {
+    ConversationScope::local_chat(metadata?.topology.conversation.as_deref()?, audience).ok()
 }
 
 fn local_social_audience(
@@ -1584,6 +1741,7 @@ fn social_proposal(text: &str) -> Option<(SocialMeaning, Option<String>, Option<
 
 fn changed(current: &CognitiveState, proposal: &StateProposal) -> bool {
     proposal.after.attention != current.attention
+        || proposal.after.conversation_attention != current.conversation_attention
         || proposal.after.affect != current.affect
         || proposal.after.scheduler != current.scheduler
 }
@@ -1648,6 +1806,76 @@ mod decision_tests {
     }
 
     #[test]
+    fn typed_decline_does_not_admit_a_task_or_presentation() {
+        struct ReadyEngine;
+        impl EnginePort for ReadyEngine {
+            fn capabilities(&self) -> aelia_domain::EngineCapabilities {
+                aelia_domain::EngineCapabilities {
+                    native_tools_mediated: true,
+                    capture_off_verified: true,
+                    session_retention_verified: true,
+                    token_budget_verified: true,
+                    ..Default::default()
+                }
+            }
+            fn execute(&mut self, _: &EngineRequest) -> Result<EngineResult, ProviderError> {
+                panic!("a declined turn must not invoke primary reasoning")
+            }
+            fn cancel(&mut self, _: AttemptRef) -> Result<EngineCancelStatus, ProviderError> {
+                Ok(EngineCancelStatus::NoPerTurnCancel)
+            }
+            fn health(&self) -> Result<EngineHealth, ProviderError> {
+                Ok(EngineHealth::Ready)
+            }
+        }
+
+        let entity = EntityId::new("synthetic-entity");
+        let mut controller = Controller::boot_at(
+            ControllerConfig::new(entity.clone(), 1_000),
+            SqliteStore::in_memory(&entity).unwrap(),
+            ReadyEngine,
+            0,
+        )
+        .unwrap();
+        let mut assessment = observe();
+        assessment.explicit_silence = false;
+        assessment.participation = DecisionOutcome::Decline;
+        assessment.addressing = "entity".into();
+        let turn = controller
+            .defer_cognition(
+                &local_turn("one", "declined", "Would you join this discussion?"),
+                None,
+                None,
+                1,
+                Some(Ok(assessment)),
+                None,
+            )
+            .unwrap();
+        assert_eq!(turn.decision.outcome, DecisionOutcome::Decline);
+        assert_eq!(turn.decision.reason, DecisionReason::SemanticDecline);
+        assert!(!turn.decision.needs_reasoning);
+        assert!(turn.decision.recipient.is_none());
+        assert!(turn.decision.grant_refs.is_empty());
+        assert!(turn.task_id.is_none());
+        assert!(turn.local_output.is_none() && turn.presentation.is_none());
+        let store = controller.store();
+        assert_eq!(
+            store
+                .participation(&turn.decision.decision_id)
+                .unwrap()
+                .unwrap()
+                .decision,
+            turn.decision
+        );
+        assert!(
+            store
+                .task_record_for_decision(&turn.decision.decision_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn canonical_quiet_preference_is_local_and_never_vetoes_direct_address() {
         use crate::runtime::cognition::decision::{
             DecisionTurnMetadata, LocalAudience, LocalTopology,
@@ -1686,10 +1914,12 @@ mod decision_tests {
         }
         let meta = DecisionTurnMetadata {
             topology: LocalTopology {
+                conversation: None,
                 audience: LocalAudience::Group,
                 reply_to: None,
             },
             line: Some(1),
+            nonconfidential: true,
         };
         let mut open = local_turn(
             "synthetic-speaker",
@@ -1778,10 +2008,12 @@ mod decision_tests {
             .push(Interest::new("public-gardening", &[]));
         let meta = |line, reply_to| DecisionTurnMetadata {
             topology: LocalTopology {
+                conversation: None,
                 audience: LocalAudience::Group,
                 reply_to,
             },
             line: Some(line),
+            nonconfidential: true,
         };
         let mut assessment = observe();
         assessment.topic = Some(("public-gardening".into(), TopicPriority::Substantive));
@@ -1937,10 +2169,12 @@ mod decision_tests {
         };
         let group = DecisionTurnMetadata {
             topology: LocalTopology {
+                conversation: None,
                 audience: LocalAudience::Group,
                 reply_to: None,
             },
             line: None,
+            nonconfidential: true,
         };
         for (speaker, id, text, session, result) in [
             (
@@ -1981,7 +2215,7 @@ mod decision_tests {
             1,
             1,
             100,
-            (&ActorId::new("one"), &Audience::Group),
+            (&ActorId::new("one"), &Audience::Group, None),
             "derived-reply-marker",
         );
         let projected = controller
@@ -2037,8 +2271,13 @@ mod decision_tests {
         };
         let mut controller = boot_for_decision();
         let metadata = |line, audience, reply_to| DecisionTurnMetadata {
-            topology: LocalTopology { audience, reply_to },
+            topology: LocalTopology {
+                conversation: None,
+                audience,
+                reply_to,
+            },
             line: Some(line),
+            nonconfidential: true,
         };
         for (line, speaker, recipient, session, audience) in [
             (1, "one", "synthetic-entity", 1, LocalAudience::Direct),
@@ -2109,7 +2348,9 @@ mod decision_tests {
         let terminal = LocalTerminal(1);
         let metadata = DecisionTurnMetadata {
             line: Some(1),
+            nonconfidential: true,
             topology: LocalTopology {
+                conversation: Some("reassessment-dyad".into()),
                 audience: LocalAudience::Direct,
                 reply_to: None,
             },
@@ -2145,6 +2386,25 @@ mod decision_tests {
             .finish_reassessment(&entry, 1002, Ok(next))
             .unwrap();
         assert_eq!(resumed.decision.outcome, DecisionOutcome::Respond);
+        let scope = ConversationScope::local_chat(
+            "reassessment-dyad",
+            &Audience::Participant(ActorId::new("one")),
+        )
+        .unwrap();
+        assert_eq!(
+            controller
+                .store
+                .local_chat_scope_for(&resumed.decision.decision_id),
+            Ok(Some(scope.clone()))
+        );
+        assert_eq!(
+            controller
+                .store
+                .social_interactions(&scope, &ActorId::new("one"), None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(
             resumed
                 .decision
@@ -2173,10 +2433,12 @@ mod decision_tests {
         let mut state = controller.current_state().unwrap();
         let metadata = DecisionTurnMetadata {
             topology: LocalTopology {
+                conversation: None,
                 audience: LocalAudience::Group,
                 reply_to: None,
             },
             line: None,
+            nonconfidential: true,
         };
         let mut observe_topic =
             |id: &str, peer: &str, (topic, priority): (&str, TopicPriority), affect, now| {
@@ -2270,6 +2532,54 @@ mod decision_tests {
         assert_eq!(released.attention.salience_of("public-gardening"), 0.0);
         assert_eq!(released.attention.salience_of("public-weather"), 0.0);
         assert_eq!(released.affect, aelia_domain::AffectState::NEUTRAL);
+    }
+
+    #[test]
+    fn even_an_allowlisted_focus_stays_with_the_assessed_conversation() {
+        use crate::runtime::cognition::decision::{
+            DecisionTurnMetadata, LocalAudience, LocalTopology,
+        };
+        let mut controller = boot_for_decision();
+        let meta = |audience| DecisionTurnMetadata {
+            topology: LocalTopology {
+                audience,
+                reply_to: None,
+                conversation: Some("same-label".into()),
+            },
+            nonconfidential: true,
+            line: None,
+        };
+        let direct = meta(LocalAudience::Direct);
+        let group = meta(LocalAudience::Group);
+        let mut assessment = observe();
+        assessment.topic = Some(("public-gardening".into(), TopicPriority::Substantive));
+        let outcome = controller
+            .defer_cognition(
+                &local_turn("fern", "opening", "A report"),
+                Some(1),
+                None,
+                1,
+                Some(Ok(assessment)),
+                Some(&direct),
+            )
+            .unwrap();
+        assert!(outcome.task_id.is_none());
+        for (speaker, metadata, expected) in [
+            ("fern", &direct, "public-gardening"),
+            ("reed", &direct, ""),
+            ("fern", &group, ""),
+        ] {
+            let work = controller
+                .prepare_decision(
+                    &local_turn(speaker, "probe", "An unrelated observation"),
+                    Some(1),
+                    2,
+                    metadata,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(work.request.state["public_focus"], expected);
+        }
     }
 
     #[test]

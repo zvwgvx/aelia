@@ -64,6 +64,7 @@ impl<E: EnginePort> Controller<E> {
         if speaker.is_some_and(|value| !valid_perception_id(value))
             || addressed_entity.is_some_and(|value| !valid_perception_id(value))
             || !valid_perception_id(request_id)
+            || disclosure.is_some_and(|meta| !meta.topology.is_valid())
             || text.trim().is_empty()
             || text.len() > MAX_MESSAGE_BYTES
         {
@@ -100,6 +101,7 @@ impl<E: EnginePort> Controller<E> {
             terminal,
             decision,
             disclosure,
+            deferred_text_expiry: None,
         };
         let result = self.evaluate_turn(turn, clock);
         self.note_failure(&result);
@@ -170,7 +172,7 @@ impl<E: EnginePort> Controller<E> {
         checkpoint: Option<&CheckpointTransition>,
     ) -> Result<IngressReceipt, IngressError> {
         self.require_ready()?;
-        if !event.scope.is_valid() {
+        if !event.scope.is_valid() || event.scope.platform == Platform::LocalChat {
             return Err(IngressError::Invalid);
         }
         if let Some(checkpoint) = checkpoint {
@@ -281,6 +283,7 @@ impl<E: EnginePort> Controller<E> {
             terminal: None,
             decision: None,
             disclosure: None,
+            deferred_text_expiry: None,
         };
         let result = self.evaluate_turn(turn, || now_ms);
         self.note_failure(&result);

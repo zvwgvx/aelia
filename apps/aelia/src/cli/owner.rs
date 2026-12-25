@@ -5,8 +5,8 @@ use aelia::runtime::{
 };
 use aelia::settings::InitSettings;
 use aelia_domain::{
-    BeliefUpdate, CanonicalCommand, CommitError, CommitOutcome, CommitStatus, DeliveryId,
-    MemoryBinding, MemoryReadBudget, Retention, RouteId,
+    Audience, BeliefUpdate, CanonicalCommand, CommitError, CommitOutcome, CommitStatus,
+    ConversationScope, DeliveryId, MemoryBinding, MemoryReadBudget, Retention, RouteId,
 };
 use aelia_infra::storage::{BeliefChange, ExportPackage, SqliteStore};
 use std::{
@@ -22,7 +22,19 @@ pub(super) fn owner_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -
     match operation.to_str() {
         Some("export") => return owner_export_memory(args),
         Some("import") => return owner_import_memory(args),
-        Some("reflect") => return owner_reflect_memory(args),
+        Some("reflect") => return owner_reflect_memory(None, args),
+        Some("reflect-scope") => {
+            let Some(bank) = args.next() else {
+                return usage_error();
+            };
+            let Some(bank) = bank
+                .to_str()
+                .filter(|bank| aelia_domain::valid_perception_id(bank))
+            else {
+                return usage_error();
+            };
+            return owner_reflect_memory(Some(bank), args);
+        }
         _ => {}
     }
     let Some(key) = args.next() else {
@@ -35,7 +47,32 @@ pub(super) fn owner_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -
         return usage_error();
     };
     if operation == "bind" {
-        return owner_bind_memory(key, args);
+        return owner_bind_memory(key, None, args);
+    }
+    if operation == "bind-scope" {
+        let (Some(conversation), Some(audience)) = (args.next(), args.next()) else {
+            return usage_error();
+        };
+        let Some(conversation) = conversation.to_str() else {
+            return usage_error();
+        };
+        let audience = match audience.to_str() {
+            Some("group") => Audience::Group,
+            Some(value) if value.starts_with("peer:") => {
+                Audience::Participant(aelia_domain::ActorId::new(&value[5..]))
+            }
+            _ => return usage_error(),
+        };
+        let Ok(scope) = ConversationScope::local_chat(conversation, &audience) else {
+            return usage_error();
+        };
+        return owner_bind_memory(key, Some(scope), args);
+    }
+    if matches!(
+        operation.to_str(),
+        Some("retain-scope" | "correct-scope" | "retain-scope-presentation")
+    ) {
+        return owner_scoped_memory(operation.to_str().unwrap(), key, args);
     }
     if operation == "retain-presentation" {
         return owner_retain_presentation(key, args);
@@ -80,7 +117,10 @@ pub(super) fn owner_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -
     )
 }
 
-fn owner_reflect_memory(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+fn owner_reflect_memory(
+    bank: Option<&str>,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
     use aelia_core::ports::memory::MemoryKernel;
 
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
@@ -94,14 +134,16 @@ fn owner_reflect_memory(args: impl Iterator<Item = std::ffi::OsString>) -> ExitC
             return Err("The memory.reflect route is disabled.".into());
         }
         let store = open_owner_store(&settings)?;
-        let binding = store
-            .local_memory_binding()?
-            .ok_or("No local memory binding.")?;
+        let binding = if let Some(bank) = bank {
+            scoped_binding(&store, &settings, bank)?
+        } else {
+            store
+                .local_memory_binding()?
+                .ok_or("No local memory binding.")?
+        };
         store.validate_provider_binding(&binding)?;
         let hindsight = prepare_hindsight(&settings)?.ok_or("Hindsight is disabled.")?;
-        if binding.bank != hindsight.bank {
-            return Err("The local memory binding does not match the configured bank.".into());
-        }
+        let worker = hindsight.worker_for(&binding)?;
         let _llm = start_llm_gateway(&settings, false, true)?;
         let mut query = String::new();
         std::io::stdin()
@@ -120,8 +162,7 @@ fn owner_reflect_memory(args: impl Iterator<Item = std::ffi::OsString>) -> ExitC
         if question.len() > 4096 {
             return Err("The reflection question and its instructions exceed 4096 bytes.".into());
         }
-        let proposal = hindsight
-            .kernel
+        let proposal = worker
             .kernel(&store)
             .reflect(&binding, &question, MemoryReadBudget::EXTENDED)
             .map_err(|error| format!("Scoped reflection failed: {error:?}"))?;
@@ -163,9 +204,16 @@ fn owner_reflect_memory(args: impl Iterator<Item = std::ffi::OsString>) -> ExitC
 }
 
 fn owner_export_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
-    if args.next().is_none_or(|arg| arg != "--retained-local") {
-        return usage_error();
-    }
+    let bank = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--retained-local") => None,
+        Some("--retained-scope") => {
+            let Some(bank) = next_bank(&mut args) else {
+                return usage_error();
+            };
+            Some(bank)
+        }
+        _ => return usage_error(),
+    };
     let settings = match existing_owner_state(args) {
         Ok(settings) => settings,
         Err(error) => return failure(&error.to_string()),
@@ -176,9 +224,12 @@ fn owner_export_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> Ex
             &settings.entity,
             settings.config.storage,
         )?;
-        let binding = store
-            .local_memory_binding()?
-            .ok_or(CommitError::InvalidInput)?;
+        let binding = match bank.as_deref() {
+            Some(bank) => scoped_binding(&store, &settings, bank)?,
+            None => store
+                .local_memory_binding()?
+                .ok_or(CommitError::InvalidInput)?,
+        };
         store.export_memory_history(&binding)?.to_json()
     })();
     match result {
@@ -205,6 +256,16 @@ fn owner_import_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> Ex
     if flag != "--ledger-from" || !authority.is_absolute() {
         return usage_error();
     }
+    let mut args = args.peekable();
+    let bank = if args.peek().is_some_and(|arg| arg == "--retained-scope") {
+        args.next();
+        let Some(bank) = next_bank(&mut args) else {
+            return usage_error();
+        };
+        Some(bank)
+    } else {
+        None
+    };
     let settings = match existing_owner_state(args) {
         Ok(settings) => settings,
         Err(error) => return failure(&error.to_string()),
@@ -220,12 +281,22 @@ fn owner_import_memory(mut args: impl Iterator<Item = std::ffi::OsString>) -> Ex
     }
     let result = (|| {
         let package = ExportPackage::from_json(&bytes)?;
+        if package.binding().conversation.is_some() != bank.is_some() {
+            return Err(CommitError::InvalidInput);
+        }
         let (entity, _) = SqliteStore::inspect_existing(authority)?;
         if entity != settings.entity {
             return Err(CommitError::EntityMismatch);
         }
         let authority = SqliteStore::open(authority, &entity)?;
-        open_owner_store(&settings)?.import_memory(&package, &authority)
+        let mut store = open_owner_store(&settings)?;
+        if let Some(bank) = bank.as_deref() {
+            let selected = scoped_binding(&store, &settings, bank)?;
+            if &selected != package.binding() {
+                return Err(CommitError::InvalidInput);
+            }
+        }
+        store.import_memory(&package, &authority)
     })();
     match result {
         Ok(report) => {
@@ -275,6 +346,101 @@ fn owner_retain_presentation(
     )
 }
 
+fn next_bank(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Option<String> {
+    args.next()?
+        .into_string()
+        .ok()
+        .filter(|bank| aelia_domain::valid_perception_id(bank))
+}
+
+fn scoped_binding(
+    store: &SqliteStore,
+    settings: &InitSettings,
+    bank: &str,
+) -> Result<MemoryBinding, CommitError> {
+    let binding = store
+        .memory_binding_for_bank(bank)?
+        .ok_or(CommitError::InvalidInput)?;
+    if binding.conversation.is_none()
+        || !settings.config.memory.hindsight.includes_binding(&binding)
+    {
+        return Err(CommitError::InvalidInput);
+    }
+    Ok(binding)
+}
+
+fn owner_scoped_memory(
+    operation: &str,
+    key: &str,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
+    let (Some(bank), Some(reference)) = (args.next(), args.next()) else {
+        return usage_error();
+    };
+    let (Some(bank), Some(reference)) = (bank.to_str(), reference.to_str()) else {
+        return usage_error();
+    };
+    if !aelia_domain::valid_perception_id(bank) {
+        return usage_error();
+    }
+    let purpose = if operation == "correct-scope" {
+        None
+    } else {
+        if args.next().is_none_or(|flag| flag != "--index-eligible") {
+            return usage_error();
+        }
+        if operation == "retain-scope-presentation" {
+            let Some(purpose) = args.next().and_then(|arg| arg.into_string().ok()) else {
+                return usage_error();
+            };
+            Some(purpose)
+        } else {
+            None
+        }
+    };
+    let Some(first) = args.next() else {
+        return usage_error();
+    };
+    let settings = match existing_owner_state(std::iter::once(first).chain(args)) {
+        Ok(settings) => settings,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let text = match read_experience_text() {
+        Ok(text) => text,
+        Err(message) => return failure(message),
+    };
+    let result = (|| {
+        let mut store = open_owner_store(&settings)?;
+        let binding = scoped_binding(&store, &settings, bank)?;
+        let command = match operation {
+            "retain-scope" => CanonicalCommand::RetainScopedReport {
+                key: key.into(),
+                binding,
+                speaker: aelia_domain::ActorId::new(reference),
+                text,
+            },
+            "correct-scope" => CanonicalCommand::CorrectScopedExperience {
+                key: key.into(),
+                binding,
+                source_sequence: positive_sqlite_id(reference).ok_or(CommitError::InvalidInput)?,
+                text,
+            },
+            "retain-scope-presentation" => CanonicalCommand::RetainScopedPresentation {
+                key: key.into(),
+                binding,
+                delivery: DeliveryId(
+                    positive_sqlite_id(reference).ok_or(CommitError::InvalidInput)?,
+                ),
+                rendered_text: text,
+                purpose: purpose.ok_or(CommitError::InvalidInput)?,
+            },
+            _ => return Err(CommitError::InvalidInput),
+        };
+        store.commit(&command)
+    })();
+    print_experience_receipt(result)
+}
+
 fn read_experience_text() -> Result<String, &'static str> {
     let mut text = String::new();
     if std::io::stdin()
@@ -308,7 +474,11 @@ fn print_experience_receipt(result: Result<CommitOutcome, CommitError>) -> ExitC
     }
 }
 
-fn owner_bind_memory(bank: &str, mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+fn owner_bind_memory(
+    bank: &str,
+    scope: Option<ConversationScope>,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
     let Some(first) = args.next() else {
         return usage_error();
     };
@@ -316,26 +486,26 @@ fn owner_bind_memory(bank: &str, mut args: impl Iterator<Item = std::ffi::OsStri
         Ok(settings) => settings,
         Err(error) => return failure(&error.to_string()),
     };
-    if settings
-        .config
-        .memory
-        .hindsight_bank_id()
-        .is_some_and(|id| id != bank)
+    let binding = MemoryBinding {
+        bank: bank.into(),
+        conversation: scope,
+        revision: 1,
+    };
+    let route = &settings.config.memory.hindsight;
+    if (binding.conversation.is_some()
+        || route.bank_id.is_some()
+        || route.scoped_banks.contains(&binding.bank))
+        && !route.includes_binding(&binding)
     {
-        return failure("The requested bank does not match the configured bank.");
+        return failure("The requested bank does not match the configured scope class.");
     }
     let bind = |mut store: SqliteStore| {
-        if let Some(current) = store.local_memory_binding()? {
+        if let Some(current) = store.memory_binding_for_scope(binding.conversation.as_ref())? {
             if current.bank != bank {
                 return Err(CommitError::IdempotencyConflict);
             }
             return Ok(current.revision);
         }
-        let binding = MemoryBinding {
-            bank: bank.into(),
-            conversation: None,
-            revision: 1,
-        };
         store.bind_memory(&binding)?;
         Ok(binding.revision)
     };
@@ -349,9 +519,15 @@ fn owner_bind_memory(bank: &str, mut args: impl Iterator<Item = std::ffi::OsStri
 }
 
 pub(super) fn owner_belief(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
-    let (Some(operation), Some(id), Some(reference), Some(first)) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
+    let Some(operation) = args.next() else {
+        return usage_error();
+    };
+    if let Some(operation @ ("review-scope" | "contest-scope" | "retract-scope")) =
+        operation.to_str()
+    {
+        return owner_scoped_belief(operation, args);
+    }
+    let (Some(id), Some(reference), Some(first)) = (args.next(), args.next(), args.next()) else {
         return usage_error();
     };
     let Some(id) = id
@@ -402,8 +578,88 @@ pub(super) fn owner_belief(mut args: impl Iterator<Item = std::ffi::OsString>) -
             })
         }
     };
-    match open_owner_store(&settings).and_then(change) {
+    print_belief_receipt(open_owner_store(&settings).and_then(change))
+}
+
+fn owner_scoped_belief(
+    operation: &str,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> ExitCode {
+    let (Some(id), Some(bank), Some(revision)) = (args.next(), args.next(), args.next()) else {
+        return usage_error();
+    };
+    let (Some(id), Some(bank), Some(revision)) = (
+        id.to_str()
+            .filter(|id| aelia_domain::valid_perception_id(id)),
+        bank.to_str()
+            .filter(|id| aelia_domain::valid_perception_id(id)),
+        revision
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&value| value <= i64::MAX as u64),
+    ) else {
+        return usage_error();
+    };
+    if revision == 0 && operation != "review-scope" {
+        return usage_error();
+    }
+    let source = if operation == "retract-scope" {
+        None
+    } else {
+        let Some(source) = args
+            .next()
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(positive_sqlite_id)
+        else {
+            return usage_error();
+        };
+        Some(source)
+    };
+    let settings = match existing_owner_state(args) {
+        Ok(settings) => settings,
+        Err(error) => return failure(&error.to_string()),
+    };
+    let change = |mut store: SqliteStore| {
+        let binding = scoped_binding(&store, &settings, bank)?;
+        let now = now_ms();
+        match (operation, source) {
+            ("review-scope", Some(source)) => {
+                store.review_scoped_report(&binding, id, revision, source, now)
+            }
+            ("contest-scope", Some(source)) => {
+                store.contest_scoped_report(&binding, id, revision, source, now)
+            }
+            ("retract-scope", None) => {
+                let (expected_state, expected_identity) = store.current_revisions()?;
+                store.revise_belief(BeliefChange {
+                    binding: &binding,
+                    id,
+                    expected_revision: revision,
+                    expected_state,
+                    expected_identity,
+                    attempt: None,
+                    now_ms: now,
+                    update: BeliefUpdate::Retract,
+                    max_bytes: 16_384,
+                })
+            }
+            _ => Err(CommitError::InvalidInput),
+        }
+    };
+    print_belief_receipt(open_owner_store(&settings).and_then(change))
+}
+
+fn print_belief_receipt(
+    result: Result<aelia_infra::storage::BeliefRevision, CommitError>,
+) -> ExitCode {
+    match result {
         Ok(revision) => {
+            let status = match revision.status {
+                aelia_domain::BeliefStatus::Adopted => "adopted",
+                aelia_domain::BeliefStatus::Contested => "contested",
+                aelia_domain::BeliefStatus::Retracted => "retracted",
+            };
             println!(
                 "status={status}\nrevision={}\nsequence={}",
                 revision.revision, revision.event_sequence

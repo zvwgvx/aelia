@@ -23,7 +23,7 @@ use crate::runtime::cognition::decision::{
 use crate::runtime::controller::{
     Controller, ControllerError, DeferredText, IngestOutcome, LocalSubmission, execute_engine,
 };
-use crate::runtime::memory::{CognitionMemory, RecallSender};
+use crate::runtime::memory::{CognitionMemory, RecallBackend, RecallSender};
 use aelia_core::{
     observability::{CognitionMetrics, RuntimeStatus},
     perception::PerceptionPolicy,
@@ -78,7 +78,9 @@ pub struct PerceptionGateway<E: EnginePort> {
     telegram: Vec<TelegramLane>,
     telegram_actor_ids: std::collections::HashSet<i64>,
     discord_bots: Vec<(SourceAccount, DiscordBotWorker)>,
-    memory: Option<MemoryLane>,
+    memory: Vec<MemoryLane>,
+    next_memory_lane: usize,
+    memory_backends: Vec<RecallBackend>,
     memory_reads: Option<CognitionMemory>,
     cognition: Option<CognitionLane>,
     affect: Option<crate::runtime::cognition::affect::AffectEvaluator>,
@@ -116,7 +118,9 @@ impl<E: EnginePort> PerceptionGateway<E> {
             telegram: Vec::new(),
             telegram_actor_ids: std::collections::HashSet::new(),
             discord_bots: Vec::new(),
-            memory: None,
+            memory: Vec::new(),
+            next_memory_lane: 0,
+            memory_backends: Vec::new(),
             memory_reads: None,
             cognition: None,
             affect: None,
@@ -197,6 +201,11 @@ impl<E: EnginePort> PerceptionGateway<E> {
         S: FnMut(SourceAccount, Result<IngressReceipt, IngressError>) + Send + 'static,
     {
         let mut gateway = self;
+        if !gateway.memory_backends.is_empty() {
+            gateway.memory_reads = Some(CognitionMemory::start(std::mem::take(
+                &mut gateway.memory_backends,
+            ))?);
+        }
         if let Some(engine) = gateway.controller.take_engine() {
             let recall = gateway.memory_reads.as_ref().map(CognitionMemory::sender);
             gateway.cognition = Some(CognitionLane::start(engine, recall, gateway.affect.take())?);
@@ -312,7 +321,12 @@ impl<E: EnginePort> PerceptionGateway<E> {
                         .focus_topic
                         .as_deref()
                         .map(|topic| state.attention.salience_of(topic)),
-                    tracked_topics: state.attention.salience.len(),
+                    tracked_topics: state.attention.salience.len()
+                        + state
+                            .conversation_attention
+                            .iter()
+                            .map(|entry| entry.attention.salience.len())
+                            .sum::<usize>(),
                     scheduler: state.scheduler,
                 }),
             last_decision: store.last_decision_metrics().ok().flatten(),
@@ -336,7 +350,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
                 .as_ref()
                 .and_then(|lane| lane.active.as_ref())
                 .map(|active| active.attempt.task_id),
-            memory_inflight: self.memory.as_ref().is_some_and(|lane| lane.busy),
+            memory_inflight: self.memory.iter().any(|lane| lane.busy),
             memory_settled: report.memory_settled,
             memory_errors: report.memory_errors,
         }
@@ -452,10 +466,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
                     .cognition
                     .as_ref()
                     .is_none_or(|lane| lane.active.is_none() && lane.late.is_none())
-                && self
-                    .memory
-                    .as_ref()
-                    .is_none_or(|lane| !lane.busy || !lane.ready)
+                && self.memory.iter().all(|lane| !lane.busy || !lane.ready)
             {
                 break;
             } else if !polled {
@@ -522,7 +533,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
             .iter_mut()
             .map(|(_, worker)| worker.shutdown())
             .sum();
-        report.memory_inflight = self.memory.as_ref().is_some_and(|lane| lane.busy);
+        report.memory_inflight = self.memory.iter().any(|lane| lane.busy);
         if let Some(lane) = &mut self.cognition {
             report.engine_inflight = lane.active.is_some() || lane.late.is_some();
             if let Some(active) = lane.active.take() {

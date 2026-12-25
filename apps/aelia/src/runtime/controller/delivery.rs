@@ -105,6 +105,7 @@ impl<E: EnginePort> Controller<E> {
         chat_session: Option<u64>,
         now: u64,
     ) -> Result<Option<LocalPresentationReceipt>, ControllerError> {
+        let decision_id = completion.intent().decision_id.clone();
         let working = chat_session
             .filter(|session| *session == completion.intent().target.terminal.0)
             .zip(completion.text())
@@ -114,12 +115,14 @@ impl<E: EnginePort> Controller<E> {
             .record_local_render(completion, now)
             .map_err(ControllerError::from);
         self.note_failure(&result);
-        if let (Ok(Some(receipt)), Some((session, target, text))) = (&result, working) {
+        if let (Ok(Some(receipt)), Some((session, target, text))) = (&result, working)
+            && let Ok(scope) = self.store.local_chat_scope_for(&decision_id)
+        {
             self.remember_working_reply(
                 session,
                 now,
                 receipt.sequence,
-                (&target.recipient, &target.audience),
+                (&target.recipient, &target.audience, scope),
                 &text,
             );
         }

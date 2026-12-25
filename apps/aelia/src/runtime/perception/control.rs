@@ -319,9 +319,21 @@ impl GatewayControl {
         topology: LocalTopology,
         line: Option<u64>,
     ) -> Result<Receiver<LocalResult>, IngressError> {
-        if topology
-            .reply_to
-            .is_some_and(|prior| prior == 0 || line.is_none_or(|line| prior >= line))
+        self.submit_attributed_turn(terminal, submission, topology, line, true)
+    }
+
+    pub(crate) fn submit_attributed_turn(
+        &self,
+        terminal: LocalTerminal,
+        submission: LocalSubmission,
+        topology: LocalTopology,
+        line: Option<u64>,
+        nonconfidential: bool,
+    ) -> Result<Receiver<LocalResult>, IngressError> {
+        if !topology.is_valid()
+            || topology
+                .reply_to
+                .is_some_and(|prior| prior == 0 || line.is_none_or(|line| prior >= line))
         {
             return Err(IngressError::Invalid);
         }
@@ -329,7 +341,11 @@ impl GatewayControl {
             submission,
             Some(terminal.0),
             Some(terminal),
-            Some(DecisionTurnMetadata { topology, line }),
+            Some(DecisionTurnMetadata {
+                topology,
+                line,
+                nonconfidential,
+            }),
         )
     }
 

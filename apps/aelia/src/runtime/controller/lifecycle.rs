@@ -72,7 +72,7 @@ impl<E: EnginePort> Controller<E> {
             working: VecDeque::new(),
             pending_local_reply: None,
             pending_attention: None,
-            memory_read_binding: None,
+            memory_read_bindings: Vec::new(),
             memory: None,
             lifecycle,
             quiet_until: None,
@@ -255,12 +255,43 @@ impl<E: EnginePort> Controller<E> {
                     entry.memory_query.clone(),
                     entry.chat_session,
                     entry.terminal,
+                    entry.disclosure.clone(),
+                    entry.deadline,
+                    entry.expires_at,
                 )
             });
-            let (social, text, authority, memory_query, chat_session, terminal) = match contents {
-                Some((social, text, authority, query, session, terminal)) => {
-                    (social, Some(text), authority, query, session, terminal)
-                }
+            let (
+                social,
+                text,
+                authority,
+                memory_query,
+                chat_session,
+                terminal,
+                disclosure,
+                deadline,
+                deferred_text_expiry,
+            ) = match contents {
+                Some((
+                    social,
+                    text,
+                    authority,
+                    query,
+                    session,
+                    terminal,
+                    disclosure,
+                    deadline,
+                    expiry,
+                )) => (
+                    social,
+                    Some(text),
+                    authority,
+                    query,
+                    session,
+                    terminal,
+                    disclosure,
+                    deadline,
+                    Some(expiry),
+                ),
                 None => (
                     SocialContext {
                         speaker: None,
@@ -273,6 +304,9 @@ impl<E: EnginePort> Controller<E> {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
                 ),
             };
             let turn = Turn {
@@ -282,7 +316,7 @@ impl<E: EnginePort> Controller<E> {
                 authority,
                 evidence: id,
                 source_key: None,
-                deadline: None,
+                deadline,
                 closes_defer: Some(id),
                 checkpoint: None,
                 memory_query: memory_query.as_deref(),
@@ -294,7 +328,8 @@ impl<E: EnginePort> Controller<E> {
                     .as_deref()
                     .filter(|context| context.starts_with("cds-context:"))
                     .map(|_| Err(aelia_domain::InferenceFailureKind::Cancelled)),
-                disclosure: None,
+                disclosure: disclosure.as_ref(),
+                deferred_text_expiry,
             };
             let started = std::time::Instant::now();
             let outcome = self.evaluate_turn(turn, || {
@@ -322,9 +357,10 @@ impl<E: EnginePort> Controller<E> {
         {
             let snapshot = self.store.state_snapshot()?;
             let current = snapshot.state();
-            if let Some((candidate, proposal)) =
+            if let Some((candidate, mut proposal)) =
                 self.scheduler.review_pending_goals(current, &goal, now)
             {
+                proposal.attention_scope = AttentionScope::Unattributed;
                 let mut decision = ParticipationDecision::new(
                     DecisionOutcome::Act,
                     DecisionReason::PendingGoals,

@@ -297,12 +297,13 @@ fn serve_client(
             request_id: format!("cli-ipc:{}:{turn}", session.terminal.0),
         };
         let started = Instant::now();
-        let result = if nonconfidential {
-            control.submit_nonconfidential_turn(
+        let result = if nonconfidential || input.topology.is_some() {
+            control.submit_attributed_turn(
                 session.terminal,
                 submission,
                 input.topology.unwrap_or_default(),
                 Some(line),
+                nonconfidential,
             )
         } else {
             control.submit_terminal(session.terminal, true, submission)

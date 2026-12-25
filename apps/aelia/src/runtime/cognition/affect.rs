@@ -1,6 +1,7 @@
 use aelia_domain::{
-    AffectSignal, InferenceMessage, InferenceOutput, InferencePort, InferenceRequest,
-    InferenceRole, ReasoningEffort, RouteId,
+    AffectActivation, AffectSignal, AffectValence, InferenceFailureKind, InferenceMessage,
+    InferenceOutput, InferencePort, InferenceRequest, InferenceResponse, InferenceRole,
+    ReasoningEffort, RouteId,
 };
 use aelia_infra::inference::gateway::LlmGateway;
 use std::{sync::Arc, time::Duration};
@@ -44,36 +45,57 @@ impl AffectEvaluator {
             return None;
         }
         let request = request(self.model.clone(), observation);
-        let response = self.runtime.block_on(async {
+        let result = self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 () = cancelled => None,
-                result = tokio::time::timeout(timeout, self.gateway.complete(request)) => result.ok()?.ok(),
+                result = tokio::time::timeout(timeout, self.gateway.complete(request)) => Some(result),
             }
         })?;
-        let [choice] = response.choices.as_slice() else {
-            return None;
+        let signal = match result {
+            Ok(Ok(response)) => signal(&response),
+            Ok(Err(error)) => Err(error.kind),
+            Err(_) => Err(InferenceFailureKind::Timeout),
         };
-        if choice.refusal.is_some()
-            || choice.finish_reason.as_deref() != Some("stop")
-            || !choice.message.tool_calls.is_empty()
-        {
-            return None;
+        match signal {
+            Ok(signal) => Some(signal),
+            Err(kind) => {
+                eprintln!("Cognitive affect unavailable ({kind:?}); no affect signal was adopted.");
+                None
+            }
         }
-        let text = choice.message.text.as_deref()?;
-        parse(text)
     }
+}
+
+fn signal(response: &InferenceResponse) -> Result<AffectSignal, InferenceFailureKind> {
+    use InferenceFailureKind::{InvalidResponse, ProviderRefusal};
+    let [choice] = response.choices.as_slice() else {
+        return Err(InvalidResponse);
+    };
+    if choice.refusal.is_some() {
+        return Err(ProviderRefusal);
+    }
+    if choice.finish_reason.as_deref() != Some("stop") || !choice.message.tool_calls.is_empty() {
+        return Err(InvalidResponse);
+    }
+    choice
+        .message
+        .text
+        .as_deref()
+        .and_then(parse)
+        .ok_or(InvalidResponse)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSignal {
+    valence: AffectValence,
+    activation: AffectActivation,
 }
 
 fn parse(text: &str) -> Option<AffectSignal> {
     if text.len() > 256 {
         return None;
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct WireSignal {
-        valence: aelia_domain::AffectValence,
-        activation: aelia_domain::AffectActivation,
     }
     let signal: WireSignal = serde_json::from_str(text).ok()?;
     Some(AffectSignal {
@@ -113,7 +135,7 @@ fn request(model: String, observation: String) -> InferenceRequest {
             }),
         },
         max_output_tokens: 4096,
-        reasoning_effort: Some(ReasoningEffort::High),
+        reasoning_effort: Some(ReasoningEffort::Medium),
         temperature: None,
         top_p: None,
         stop: Vec::new(),
@@ -123,7 +145,6 @@ fn request(model: String, observation: String) -> InferenceRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aelia_domain::{AffectActivation, AffectValence};
 
     #[test]
     fn evaluator_owns_the_bounded_request_and_rejects_non_signals() {
@@ -132,13 +153,27 @@ mod tests {
             "I finally found my misplaced notebook.".into(),
         );
         assert_eq!(request.route, RouteId::AffectEvaluate);
-        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Medium));
         assert_eq!(request.max_output_tokens, 4096);
         assert_eq!(
             request.messages[1].text.as_deref(),
             Some("I finally found my misplaced notebook.")
         );
         assert!(request.tools.is_empty());
+        let InferenceOutput::JsonSchema { strict, schema, .. } = &request.output else {
+            panic!("affect must request a strict typed object");
+        };
+        assert_eq!(*strict, Some(true));
+        let rules = request.messages[0].text.as_deref().unwrap();
+        for axis in ["valence", "activation"] {
+            for value in schema["properties"][axis]["enum"].as_array().unwrap() {
+                assert!(
+                    rules
+                        .split(|c: char| !c.is_ascii_lowercase())
+                        .any(|word| { word == value.as_str().unwrap() })
+                );
+            }
+        }
         assert_eq!(
             parse(r#"{"valence":"positive","activation":"calming"}"#),
             Some(AffectSignal {
@@ -150,9 +185,58 @@ mod tests {
         for invalid in [
             r#"{"valence":"positive","activation":"calming","state":1}"#,
             r#"{"valence":1,"activation":"neutral"}"#,
+            r#"{"valence":"negative","activation":"heightened"}"#,
             "```json",
         ] {
             assert_eq!(parse(invalid), None);
         }
+    }
+
+    #[test]
+    fn completed_http_response_does_not_establish_a_typed_signal() {
+        let mut response = InferenceResponse {
+            id: None,
+            model: "test".into(),
+            choices: vec![aelia_domain::InferenceChoice {
+                index: 0,
+                message: InferenceMessage {
+                    role: InferenceRole::Assistant,
+                    text: Some(r#"{"valence":"negative","activation":"heightened"}"#.into()),
+                    tool_calls: Vec::new(),
+                    tool_result_for: None,
+                },
+                refusal: None,
+                reasoning_text: None,
+                finish_reason: Some("stop".into()),
+            }],
+            usage: None,
+            requested_effort: Some(ReasoningEffort::Medium),
+            sent_effort: Some(ReasoningEffort::Medium),
+            effective_effort: None,
+        };
+        assert_eq!(
+            signal(&response),
+            Err(InferenceFailureKind::InvalidResponse)
+        );
+        response.choices[0].message.text =
+            Some(r#"{"valence":"negative","activation":"activating"}"#.into());
+        assert_eq!(
+            signal(&response),
+            Ok(AffectSignal {
+                valence: AffectValence::Negative,
+                activation: AffectActivation::Activating,
+                strength_percent: 100,
+            })
+        );
+        response.choices[0].finish_reason = Some("length".into());
+        assert_eq!(
+            signal(&response),
+            Err(InferenceFailureKind::InvalidResponse)
+        );
+        response.choices[0].refusal = Some("not a signal".into());
+        assert_eq!(
+            signal(&response),
+            Err(InferenceFailureKind::ProviderRefusal)
+        );
     }
 }

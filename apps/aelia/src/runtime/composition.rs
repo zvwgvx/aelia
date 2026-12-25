@@ -5,7 +5,7 @@ use super::{
     perception::PerceptionGateway,
 };
 use crate::settings::{InitSettings, owner_root};
-use aelia_domain::{InferenceCaller, MemoryReadBudget, ReasoningEffort, RouteId};
+use aelia_domain::{InferenceCaller, MemoryBinding, MemoryReadBudget, RouteId};
 use aelia_infra::{
     inference::gateway::{
         GatewayEndpoint, GatewayIngress, LlmGateway, OpenAiRoute, ephemeral_caller_key,
@@ -15,6 +15,7 @@ use aelia_infra::{
     transport::HttpTransport,
 };
 use std::{
+    cell::Cell,
     env,
     path::Path,
     sync::Arc,
@@ -35,15 +36,37 @@ pub struct RuntimeFeatures {
 }
 
 pub struct RuntimeClock {
-    anchor: u64,
     started: Instant,
+    offset: Cell<u64>,
 }
 
 impl RuntimeClock {
-    pub fn now(&self) -> u64 {
-        self.anchor
-            .saturating_add(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    fn new(anchor: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            offset: Cell::new(anchor),
+        }
     }
+
+    pub fn now(&self) -> u64 {
+        self.observe(now_ms(), self.started.elapsed())
+    }
+
+    fn observe(&self, wall: u64, elapsed: Duration) -> u64 {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let offset = self.offset.get().max(wall.saturating_sub(elapsed_ms));
+        self.offset.set(offset);
+        offset.saturating_add(elapsed_ms)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_clock_advances_past_suspend_without_rewinding_on_wall_correction() {
+    let clock = RuntimeClock::new(1_000);
+    assert_eq!(clock.observe(1_010, Duration::from_millis(10)), 1_010);
+    assert_eq!(clock.observe(61_020, Duration::from_millis(20)), 61_020);
+    assert_eq!(clock.observe(1_030, Duration::from_millis(30)), 61_030);
 }
 
 type LocalLlm = (Arc<GatewayEndpoint>, Option<String>);
@@ -69,7 +92,10 @@ pub fn start_llm_gateway(
         }
         let route = config.engine.route(id);
         let (context, output) = match id {
-            RouteId::AgentPrimary => (262_144, 32_768),
+            RouteId::AgentPrimary => (
+                u64::from(aelia_infra::engine::dsharness::session::LIVE_CONTEXT_TOKENS),
+                u64::from(aelia_infra::engine::dsharness::session::LIVE_OUTPUT_TOKENS),
+            ),
             RouteId::MemoryExtract => (131_072, 16_384),
             RouteId::MemoryReflect => (262_144, 32_768),
             RouteId::AffectEvaluate => (16_384, 4_096),
@@ -131,7 +157,7 @@ pub fn start_llm_gateway(
         profiles.iter().map(|(id, config)| OpenAiRoute {
             id: *id,
             config,
-            reasoning: ReasoningEffort::High,
+            reasoning: aelia_infra::engine::dsharness::session::LIVE_REASONING_EFFORT,
             developer_role: false,
         }),
         decision,
@@ -261,7 +287,8 @@ pub fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::
             endpoint.library(),
             Duration::from_millis(decision.deadline_ms),
         )?;
-    } else if reasoning && affect.is_enabled() {
+    }
+    if reasoning && affect.is_enabled() {
         let (endpoint, _) = llm.as_ref().ok_or("affect gateway unavailable")?;
         gateway.configure_affect(
             endpoint.library(),
@@ -277,10 +304,7 @@ pub fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::
     }
     Ok((
         gateway,
-        RuntimeClock {
-            anchor,
-            started: Instant::now(),
-        },
+        RuntimeClock::new(anchor),
         RuntimeFeatures { reasoning, memory },
         llm.map(|(endpoint, _)| endpoint),
     ))
@@ -300,9 +324,38 @@ fn disabled_live_engine() -> LiveEngine {
 }
 
 pub struct LiveHindsight {
-    pub bank: String,
-    worker: HindsightWorker<HttpTransport>,
-    pub kernel: HindsightWorker<HttpTransport>,
+    local_bank: Option<String>,
+    scoped_banks: Vec<String>,
+    base_url: String,
+    secret_ref: aelia_domain::SecretRef,
+    reflect_tokens: u32,
+    transport: HttpTransport,
+}
+
+impl LiveHindsight {
+    pub fn worker_for(
+        &self,
+        binding: &MemoryBinding,
+    ) -> Result<HindsightWorker<HttpTransport>, Box<dyn std::error::Error>> {
+        let allowed = if binding.conversation.is_some() {
+            self.scoped_banks.contains(&binding.bank)
+        } else {
+            self.local_bank.as_ref() == Some(&binding.bank)
+        };
+        if !allowed || !binding.is_valid() {
+            return Err(
+                "The exact memory binding does not match a configured Hindsight bank.".into(),
+            );
+        }
+        let config = HindsightConfig::from_route(
+            &self.base_url,
+            Some(binding.bank.clone()),
+            self.secret_ref.clone(),
+        )
+        .and_then(|config| config.with_reflect_output_limit(self.reflect_tokens))
+        .map_err(|error| format!("invalid Hindsight config: {error:?}"))?;
+        Ok(HindsightWorker::new(config, self.transport.clone()))
+    }
 }
 
 pub fn prepare_hindsight(
@@ -316,36 +369,27 @@ pub fn prepare_hindsight(
         .base_url
         .clone()
         .ok_or("memory.hindsight.base_url is required when Hindsight is enabled")?;
-    let bank_id = route
-        .bank_id
-        .clone()
-        .ok_or("memory.hindsight.bank_id is required when Hindsight is enabled")?;
+    if route.bank_id.is_none() && route.scoped_banks.is_empty() {
+        return Err(
+            "memory.hindsight.bank_id or scoped_banks is required when Hindsight is enabled".into(),
+        );
+    }
     let api_key = aelia_infra::transport::resolve_secret(&route.secret_ref)
         .filter(|key| !key.is_empty())
         .ok_or("memory.hindsight credential could not be resolved by secret reference")?;
     let reflect_route = settings.config.engine.route(RouteId::MemoryReflect);
     let reflect_tokens = u32::try_from(reflect_route.max_output_tokens.unwrap_or(32_768))
         .map_err(|_| "memory.reflect max_output_tokens does not fit u32")?;
-    let mut hindsight_config =
-        HindsightConfig::from_route(&base_url, Some(bank_id.clone()), route.secret_ref.clone())
-            .map_err(|error| -> Box<dyn std::error::Error> {
-                format!("invalid Hindsight config: {error:?}").into()
-            })?;
-    hindsight_config = hindsight_config
-        .with_reflect_output_limit(reflect_tokens.min(32_768))
-        .map_err(|error| -> Box<dyn std::error::Error> {
-            format!("invalid reflect limit: {error:?}").into()
-        })?;
-    let transport = || {
-        HttpTransport::with_deadline(base_url.clone(), api_key.clone(), Duration::from_secs(600))
-            .map_err(|error| -> Box<dyn std::error::Error> {
-                format!("Hindsight transport unavailable: {error:?}").into()
-            })
-    };
+    let transport =
+        HttpTransport::with_deadline(base_url.clone(), api_key, Duration::from_secs(600))
+            .map_err(|error| format!("Hindsight transport unavailable: {error:?}"))?;
     Ok(Some(LiveHindsight {
-        bank: bank_id,
-        worker: HindsightWorker::new(hindsight_config.clone(), transport()?),
-        kernel: HindsightWorker::new(hindsight_config, transport()?),
+        local_bank: route.bank_id.clone(),
+        scoped_banks: route.scoped_banks.clone(),
+        base_url,
+        secret_ref: route.secret_ref.clone(),
+        reflect_tokens: reflect_tokens.min(32_768),
+        transport,
     }))
 }
 
@@ -353,27 +397,34 @@ fn register_hindsight(
     hindsight: LiveHindsight,
     gateway: &mut PerceptionGateway<LiveEngine>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let binding = gateway
-        .controller()
-        .store()
-        .local_memory_binding()?
-        .ok_or("canonical state has no local memory binding; run `aelia memory bind` first")?;
-    if binding.bank != hindsight.bank {
-        return Err(format!(
-            "canonical memory binding bank {:?} does not match configured bank {:?}",
-            binding.bank, hindsight.bank
-        )
-        .into());
+    let store = gateway.controller().store();
+    let mut bindings = Vec::new();
+    if let Some(bank) = &hindsight.local_bank {
+        let binding = store
+            .local_memory_binding()?
+            .ok_or("canonical state has no local memory binding; run `aelia memory bind` first")?;
+        if &binding.bank != bank {
+            return Err("canonical local memory binding does not match the configured bank".into());
+        }
+        bindings.push(binding);
     }
-    gateway
-        .register_memory_worker(binding.clone(), hindsight.worker)
-        .map_err(|error| -> Box<dyn std::error::Error> {
-            format!("could not register Hindsight memory worker: {error:?}").into()
+    for bank in &hindsight.scoped_banks {
+        let binding = store.memory_binding_for_bank(bank)?.ok_or_else(|| {
+            format!("no canonical conversation binding for scoped bank {bank:?}; run `aelia memory bind-scope` first")
         })?;
-    gateway
-        .register_local_memory_reads(binding, MemoryReadBudget::EXTENDED, hindsight.kernel)
-        .map_err(|error| -> Box<dyn std::error::Error> {
-            format!("could not register Hindsight memory reads: {error:?}").into()
-        })?;
+        if binding.conversation.is_none() {
+            return Err(format!("scoped bank {bank:?} is bound to owner-local memory").into());
+        }
+        bindings.push(binding);
+    }
+    for binding in bindings {
+        gateway
+            .register_memory_worker(binding.clone(), hindsight.worker_for(&binding)?)
+            .map_err(|error| format!("could not register Hindsight memory worker: {error:?}"))?;
+        let kernel = hindsight.worker_for(&binding)?;
+        gateway
+            .register_local_memory_reads(binding, MemoryReadBudget::EXTENDED, kernel)
+            .map_err(|error| format!("could not register Hindsight memory reads: {error:?}"))?;
+    }
     Ok(())
 }

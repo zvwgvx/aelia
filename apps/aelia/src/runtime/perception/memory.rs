@@ -19,18 +19,16 @@ impl<E: EnginePort> PerceptionGateway<E> {
         budget: aelia_domain::MemoryReadBudget,
         backend: impl aelia_core::ports::memory::MemoryKernel + Send + 'static,
     ) -> Result<(), IngressError> {
-        if self.memory_reads.is_some() || !budget.is_valid() {
+        if self.memory_backends.len() >= aelia_domain::HindsightRouteConfig::MAX_BANKS
+            || !budget.is_valid()
+        {
             return Err(IngressError::Invalid);
         }
         self.controller
-            .store()
-            .validate_provider_binding(&binding)?;
-        if binding.conversation.is_some() {
-            return Err(IngressError::Invalid);
-        }
-        let lane = CognitionMemory::start(binding.clone(), budget, backend)?;
-        self.controller.attach_memory_read_binding(binding)?;
-        self.memory_reads = Some(lane);
+            .attach_memory_read_binding(binding.clone())
+            .map_err(IngressError::from)?;
+        self.memory_backends
+            .push((binding, budget, Box::new(backend)));
         Ok(())
     }
 
@@ -39,7 +37,12 @@ impl<E: EnginePort> PerceptionGateway<E> {
         binding: aelia_domain::MemoryBinding,
         worker: W,
     ) -> Result<(), IngressError> {
-        if self.memory.is_some() {
+        if self.memory.len() >= aelia_domain::HindsightRouteConfig::MAX_BANKS
+            || self.memory.iter().any(|lane| {
+                lane.binding.bank == binding.bank
+                    || lane.binding.conversation == binding.conversation
+            })
+        {
             return Err(IngressError::Invalid);
         }
         self.controller
@@ -58,7 +61,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
                 }
             })
             .map_err(|_| IngressError::Unavailable)?;
-        self.memory = Some(MemoryLane {
+        self.memory.push(MemoryLane {
             binding,
             work,
             receipts,
@@ -72,10 +75,31 @@ impl<E: EnginePort> PerceptionGateway<E> {
         Ok(())
     }
     pub(super) fn service_memory(&mut self, now: u64, may_claim: bool, report: &mut ExitReport) {
-        let Some(lane) = &mut self.memory else {
+        if let Some(lane) = self.memory.iter_mut().find(|lane| lane.busy && lane.ready) {
+            lane.settle(&mut self.controller, now, report);
+        }
+        if !may_claim || self.memory.iter().any(|lane| lane.busy && lane.ready) {
             return;
-        };
-        if lane.pending.is_none() && lane.busy && lane.ready {
+        }
+        for _ in 0..self.memory.len() {
+            let index = self.next_memory_lane;
+            self.next_memory_lane = (index + 1) % self.memory.len();
+            if self.memory[index].claim(&mut self.controller, now, report) {
+                break;
+            }
+        }
+    }
+}
+
+impl MemoryLane {
+    fn settle<E: EnginePort>(
+        &mut self,
+        controller: &mut Controller<E>,
+        now: u64,
+        report: &mut ExitReport,
+    ) {
+        let lane = self;
+        if lane.pending.is_none() {
             match lane.receipts.try_recv() {
                 Ok(completion) => lane.pending = Some(completion),
                 Err(TryRecvError::Disconnected) => {
@@ -88,7 +112,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
         if let Some(completion) = lane.pending.as_ref()
             && Instant::now() >= lane.next_settlement
         {
-            match self.controller.settle_memory_work(completion, now) {
+            match controller.settle_memory_work(completion, now) {
                 Ok(()) => {
                     lane.pending = None;
                     lane.busy = false;
@@ -110,23 +134,33 @@ impl<E: EnginePort> PerceptionGateway<E> {
                 }
             }
         }
-        if !may_claim || lane.busy || !lane.ready || Instant::now() < lane.next_claim {
-            return;
+    }
+
+    fn claim<E: EnginePort>(
+        &mut self,
+        controller: &mut Controller<E>,
+        now: u64,
+        report: &mut ExitReport,
+    ) -> bool {
+        if self.busy || !self.ready || Instant::now() < self.next_claim {
+            return false;
         }
-        lane.next_claim = Instant::now() + Duration::from_millis(50);
-        match self.controller.claim_memory_work(&lane.binding, now) {
+        self.next_claim = Instant::now() + Duration::from_millis(50);
+        match controller.claim_memory_work(&self.binding, now) {
             Ok(Some(work)) => {
-                lane.busy = true;
-                if lane.work.try_send(work).is_err() {
-                    lane.ready = false;
-                    report.memory_errors += 1;
+                if self.work.try_send(work).is_ok() {
+                    self.busy = true;
+                    return true;
                 }
+                self.ready = false;
+                report.memory_errors += 1;
             }
             Ok(None) | Err(aelia_domain::CommitError::Busy) => {}
             Err(_) => {
-                lane.ready = false;
+                self.ready = false;
                 report.memory_errors += 1;
             }
         }
+        false
     }
 }

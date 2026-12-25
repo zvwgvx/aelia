@@ -109,7 +109,7 @@ fn help() -> ExitCode {
         "AELIA runtime\n\nUsage: aelia [--help | --version]\n       aelia init <absolute-state-dir> [entity-id]\n       aelia init --config <file> [--state-dir <absolute-state-dir>] [--entity-id <id>] [--config-key <dotted.path> <value>]\n       aelia inspect <absolute-state-dir>\n       aelia local-text <speaker> <addressed-entity> <text>\n       aelia local-text --state-dir <absolute-state-dir> <speaker> <addressed-entity> <text>\n       aelia local-text --config <file> [--state-dir <absolute-state-dir>] <speaker> <addressed-entity> <text>\n       aelia checkpoint [--retained-local] <absolute-state-dir> <new-absolute-dir>\n       aelia restore [--ledger-from <absolute-authority-state-dir>] <absolute-checkpoint-dir> <new-absolute-state-dir>"
     );
     println!(
-        "       aelia memory export --retained-local <absolute-state-dir> [entity-id] > package.json\n       aelia memory import --ledger-from <absolute-authority-state-dir> <absolute-target-state-dir> [entity-id] < package.json"
+        "       aelia memory export --retained-local <absolute-state-dir> [entity-id] > package.json\n       aelia memory export --retained-scope <bank> --config <file> > package.json\n       aelia memory import --ledger-from <absolute-authority-state-dir> <absolute-target-state-dir> [entity-id] < package.json\n       aelia memory import --ledger-from <absolute-authority-state-dir> --retained-scope <bank> --config <target-file> < package.json"
     );
     println!("       aelia memory reflect --config <file> < question.txt");
     println!(
@@ -123,10 +123,16 @@ fn help() -> ExitCode {
     );
     println!("       aelia memory bind <bank-id> <absolute-state-dir> [entity-id]");
     println!(
+        "       aelia memory bind-scope <bank-id> <conversation> <group|peer:ID> --config <file>\n       aelia memory retain-scope <key> <bank-id> <speaker> --index-eligible --config <file> < report\n       aelia memory retain-scope-presentation <key> <bank-id> <delivery-id> --index-eligible <purpose> --config <file> < exact-rendered-text\n       aelia memory correct-scope <key> <bank-id> <source-sequence> --config <file> < correction\n       aelia memory reflect-scope <bank-id> --config <file> < question.txt"
+    );
+    println!(
         "       aelia belief adopt <belief-id> <source-sequence> <absolute-state-dir> [entity-id]"
     );
     println!(
         "       aelia belief retract <belief-id> <belief-revision> <absolute-state-dir> [entity-id]"
+    );
+    println!(
+        "       aelia belief review-scope <belief-id> <bank-id> <expected-revision> <source-sequence> --config <file>\n       aelia belief contest-scope <belief-id> <bank-id> <expected-revision> <counter-source-sequence> --config <file>\n       aelia belief retract-scope <belief-id> <bank-id> <expected-revision> --config <file>"
     );
     println!(
         "       For memory and belief commands, the state and entity may instead be selected with init-style flags."

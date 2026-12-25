@@ -10,13 +10,15 @@ impl<E: EnginePort> Controller<E> {
         binding: aelia_domain::MemoryBinding,
     ) -> Result<(), ControllerError> {
         if self.memory.is_some()
-            || self.memory_read_binding.is_some()
-            || binding.conversation.is_some()
+            || self
+                .memory_read_bindings
+                .iter()
+                .any(|current| current.conversation == binding.conversation)
         {
             return Err(ControllerError::InvalidInput);
         }
         self.store.validate_provider_binding(&binding)?;
-        self.memory_read_binding = Some(binding);
+        self.memory_read_bindings.push(binding);
         Ok(())
     }
     pub(crate) fn claim_memory_work(
@@ -114,9 +116,10 @@ impl<E: EnginePort> Controller<E> {
             return Err(ProviderError::InvalidRequest.into());
         }
         let mut check = self.memory_window(request.attempt, binding, timeout, &mut now)?;
-        let result = memory.recall_bounded(binding, query, budget, check()?);
-        check()?;
+        let result = memory.recall_bounded(binding, query, budget, check()?.0);
+        let (_, reviewed_at) = check()?;
         let evidence = self.filter_attempt_evidence(binding, budget, result?, published)?;
+        let evidence = self.with_belief_reviews(binding, budget, evidence, reviewed_at)?;
         check()?;
         Ok(evidence)
     }
@@ -150,6 +153,7 @@ impl<E: EnginePort> Controller<E> {
                 text: current.approved_text,
                 provenance: source,
                 time: current.time,
+                reviews: Vec::new(),
             };
             let size = item.evidence_bytes();
             if size > available
@@ -163,6 +167,46 @@ impl<E: EnginePort> Controller<E> {
             }
             available -= size;
             evidence.push(item);
+        }
+        Ok(evidence)
+    }
+
+    pub(crate) fn with_belief_reviews(
+        &self,
+        binding: &aelia_domain::MemoryBinding,
+        budget: aelia_domain::MemoryReadBudget,
+        mut evidence: Vec<aelia_domain::EngineMemoryEvidence>,
+        now: u64,
+    ) -> Result<Vec<aelia_domain::EngineMemoryEvidence>, ProviderError> {
+        if evidence.is_empty() {
+            return Ok(evidence);
+        }
+        let sources: Vec<_> = evidence.iter().map(|item| &item.provenance).collect();
+        let reviews = self
+            .store
+            .recalled_belief_reviews(binding, &sources, now)
+            .map_err(|_| ProviderError::Unavailable)?;
+        let mut available = budget.max_bytes.saturating_sub(
+            evidence
+                .iter()
+                .map(aelia_domain::EngineMemoryEvidence::evidence_bytes)
+                .sum(),
+        );
+        for review in reviews {
+            let Some(item) = evidence
+                .iter_mut()
+                .find(|item| review.supporting.contains(&item.provenance))
+            else {
+                continue;
+            };
+            let base = item.evidence_bytes();
+            item.reviews.push(review);
+            let cost = item.evidence_bytes().saturating_sub(base);
+            if cost <= available {
+                available -= cost;
+            } else {
+                item.reviews.pop();
+            }
         }
         Ok(evidence)
     }
@@ -222,7 +266,7 @@ impl<E: EnginePort> Controller<E> {
         )?;
         let report =
             aelia_core::memory::investigation::investigate(binding, plan, |query, budget| {
-                let timeout = check()?;
+                let (timeout, _) = check()?;
                 let result = memory.recall_bounded(binding, query, budget, timeout);
                 check()?;
                 let mut current = Vec::new();
@@ -262,7 +306,8 @@ impl<E: EnginePort> Controller<E> {
         binding: &'a aelia_domain::MemoryBinding,
         timeout: Duration,
         now: &'a mut impl FnMut() -> u64,
-    ) -> Result<impl FnMut() -> Result<Duration, InvestigationError> + 'a, InvestigationError> {
+    ) -> Result<impl FnMut() -> Result<(Duration, u64), InvestigationError> + 'a, InvestigationError>
+    {
         if timeout.is_zero() {
             return Err(InvestigationError::Deadline);
         }
@@ -284,7 +329,7 @@ impl<E: EnginePort> Controller<E> {
             if remaining.is_zero() {
                 return Err(InvestigationError::Deadline);
             }
-            Ok(remaining)
+            Ok((remaining, logical_now))
         })
     }
 
@@ -301,10 +346,31 @@ impl<E: EnginePort> Controller<E> {
         Ok(context)
     }
 
-    fn memory_authority(
+    pub(crate) fn unregistered_memory_outcome(
         &self,
         attempt: AttemptRef,
-        binding: &aelia_domain::MemoryBinding,
+        now: u64,
+    ) -> aelia_domain::EngineMemoryOutcome {
+        use aelia_domain::EngineMemoryOutcome as Outcome;
+        let (context, deadline) = match self.current_memory_attempt(attempt) {
+            Ok(current) => current,
+            Err(error) => return memory_error(error.into()),
+        };
+        if now >= deadline {
+            return Outcome::Deadline;
+        }
+        match self.store.memory_binding_for_scope(context.scope.as_ref()) {
+            Ok(Some(binding)) if context.grant_refs.contains(&memory_grant(&binding)) => {
+                Outcome::Unavailable
+            }
+            Ok(_) => Outcome::Denied,
+            Err(_) => Outcome::Unavailable,
+        }
+    }
+
+    fn current_memory_attempt(
+        &self,
+        attempt: AttemptRef,
     ) -> Result<(aelia_domain::TaskContext, u64), ProviderError> {
         self.require_ready()
             .map_err(|_| ProviderError::Unavailable)?;
@@ -334,15 +400,27 @@ impl<E: EnginePort> Controller<E> {
         {
             return Err(ProviderError::StaleAttempt);
         }
-        self.store
-            .validate_provider_binding(binding)
-            .map_err(|_| ProviderError::ScopeDenied)?;
+        Ok((context, record.deadline))
+    }
+
+    fn memory_authority(
+        &self,
+        attempt: AttemptRef,
+        binding: &aelia_domain::MemoryBinding,
+    ) -> Result<(aelia_domain::TaskContext, u64), ProviderError> {
+        let (context, deadline) = self.current_memory_attempt(attempt)?;
         if context.scope != binding.conversation
             || !context.grant_refs.contains(&memory_grant(binding))
         {
             return Err(ProviderError::ScopeDenied);
         }
-        Ok((context, record.deadline))
+        self.store
+            .validate_provider_binding(binding)
+            .map_err(|error| match error {
+                CommitError::InvalidInput => ProviderError::ScopeDenied,
+                _ => ProviderError::Unavailable,
+            })?;
+        Ok((context, deadline))
     }
 
     pub fn reflect_memory(
@@ -387,7 +465,7 @@ impl<E: EnginePort> Controller<E> {
     {
         if binding.conversation.is_some()
             || self.memory.is_some()
-            || self.memory_read_binding.is_some()
+            || !self.memory_read_bindings.is_empty()
         {
             return Err(ControllerError::InvalidInput);
         }

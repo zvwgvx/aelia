@@ -145,11 +145,14 @@ impl<E: EnginePort> Controller<E> {
             }
         }
         let base_rules = aelia_core::context::prompts::LOCAL_REASONING.rules;
+        let attention_scope =
+            AttentionScope::for_conversation(context.scope.as_ref(), &outcome.decision.audience);
+        let attention = state.attention_for(&attention_scope);
         let decision_backed = context
             .context_ref
             .as_deref()
             .is_some_and(|id| id.starts_with("cds-context:"));
-        let rules = if decision_backed {
+        let mut rules = if decision_backed {
             let guidance = if outcome
                 .decision
                 .rationale_factors
@@ -160,12 +163,12 @@ impl<E: EnginePort> Controller<E> {
             } else {
                 "Use a direct conversational draft; do not re-evaluate participation."
             };
-            let focus = state
-                .attention
-                .focus_topic
-                .as_ref()
+            let focus = attention
+                .and_then(|attention| attention.focus_topic.as_ref())
                 .filter(|topic| self.config.decision_public_topics.contains(topic));
-            let focus_salience = focus.map_or(0.0, |topic| state.attention.salience_of(topic));
+            let focus_salience = attention
+                .zip(focus)
+                .map_or(0.0, |(attention, topic)| attention.salience_of(topic));
             let focus = focus.map_or("none", String::as_str);
             format!(
                 "{base_rules}\nExecutive has already admitted this reply. Write the reply draft as plain text in the current speaker's language, without social classification or protocol fields. {guidance}\nAdopted state: valence={:.2}; arousal={:.2}; public_focus={focus}; focus_salience={focus_salience:.2}. Use this to guide continuity and tone, not as facts about the speaker or as a reason to ignore the current subject.",
@@ -173,26 +176,20 @@ impl<E: EnginePort> Controller<E> {
             )
         } else if self.config.semantic_dialogue {
             let goal_due = self.store.next_goal_review(now)?.is_some();
-            let focus_salience = state
-                .attention
-                .focus_topic
-                .as_deref()
-                .map(|topic| state.attention.salience_of(topic))
-                .unwrap_or(0.0);
-            let topics: Vec<_> = state
-                .attention
-                .salience
-                .iter()
+            let focus = attention
+                .and_then(|attention| attention.focus_topic.as_deref())
+                .filter(|name| valid_semantic_topic(name));
+            let focus_salience = attention
+                .zip(focus)
+                .map_or(0.0, |(attention, topic)| attention.salience_of(topic));
+            let topics: Vec<_> = attention
+                .into_iter()
+                .flat_map(|attention| &attention.salience)
                 .filter(|(name, _)| valid_semantic_topic(name))
                 .take(aelia_core::cognition::MAX_SEMANTIC_TOPICS)
                 .map(|(name, strength)| format!("{name}:{strength:.2}"))
                 .collect();
-            let focus = state
-                .attention
-                .focus_topic
-                .as_deref()
-                .filter(|name| valid_semantic_topic(name))
-                .unwrap_or("none");
+            let focus = focus.unwrap_or("none");
             format!(
                 "{base_rules}\n{}\nAdopted state: valence={:.2}; arousal={:.2}; focus={focus}; focus_salience={focus_salience:.2}; goal_review_due={goal_due}; tracked_topics={}.\nFor exact echo requests the JSON reply field must contain only the requested text. Attention is a hint for continuity, not a reason to ignore a new subject.",
                 aelia_core::context::prompts::SOCIAL_DIALOGUE.rules,
@@ -203,6 +200,14 @@ impl<E: EnginePort> Controller<E> {
         } else {
             base_rules.to_owned()
         };
+        if outcome
+            .decision
+            .rationale_factors
+            .iter()
+            .any(|factor| factor.as_str() == "scoped-recurring-contact")
+        {
+            rules.push_str("\nPrevious observations establish recurring contact in this exact audience. Avoid needless re-introduction. Do not assume trust, closeness, agreement, or permission to discuss another conversation.");
+        }
         let builder = ContextBuilder::new(&rules, &identity_text, identity.revision);
         self.expire_working(now);
         let working: Vec<_> = self
@@ -211,6 +216,7 @@ impl<E: EnginePort> Controller<E> {
             .filter(|item| {
                 Some(item.session) == chat_session
                     && item.sequence < outcome.sequence
+                    && item.scope == context.scope
                     && item
                         .shares_reasoning_audience(&outcome.decision.audience, &self.config.entity)
             })
@@ -400,6 +406,14 @@ impl<E: EnginePort> Controller<E> {
                         && finished < task.deadline
                     {
                         let current = self.store.current_state()?;
+                        let scope = AttentionScope::for_conversation(
+                            task.context
+                                .as_ref()
+                                .ok_or(CommitError::Unavailable)?
+                                .scope
+                                .as_ref(),
+                            &decision.audience,
+                        );
                         let topic = topic.map(|topic| SemanticTopic {
                             label: topic.label,
                             priority: topic.priority,
@@ -407,19 +421,21 @@ impl<E: EnginePort> Controller<E> {
                         });
                         affect
                             .and_then(|signal| {
-                                self.dynamics.apply_semantic_affect(
+                                self.dynamics.apply_affect_in_scope(
                                     &current,
                                     topic.as_ref(),
                                     signal,
+                                    &scope,
                                     decision.decision_id.clone(),
                                     finished,
                                 )
                             })
                             .or_else(|| {
                                 topic.as_ref().and_then(|stimulus| {
-                                    self.dynamics.attend_to_topic(
+                                    self.dynamics.attend_in_scope(
                                         &current,
                                         stimulus,
+                                        &scope,
                                         decision.decision_id.clone(),
                                         finished,
                                     )
@@ -564,7 +580,12 @@ impl<E: EnginePort> Controller<E> {
                 session,
                 finished,
                 outcome.sequence,
-                (recipient, &outcome.decision.audience),
+                (
+                    recipient,
+                    &outcome.decision.audience,
+                    self.store
+                        .local_chat_scope_for(&outcome.decision.decision_id)?,
+                ),
                 text,
             );
         }

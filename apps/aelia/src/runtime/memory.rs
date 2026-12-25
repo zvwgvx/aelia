@@ -143,6 +143,7 @@ impl CapabilitySink for RecallSink<'_> {
 }
 
 struct RecallWork {
+    backend: usize,
     query: String,
     budget: MemoryReadBudget,
     expires: Instant,
@@ -158,13 +159,19 @@ struct PendingRecall {
     cancelled: std::sync::Arc<AtomicBool>,
 }
 
+pub(crate) type RecallBackend = (
+    MemoryBinding,
+    MemoryReadBudget,
+    Box<dyn MemoryKernel + Send>,
+);
+
 pub(crate) struct CognitionMemory {
-    binding: MemoryBinding,
-    budget: MemoryReadBudget,
+    bindings: Vec<(MemoryBinding, MemoryReadBudget)>,
     sender: RecallSender,
     requests: Receiver<RecallRequest>,
     jobs: SyncSender<RecallWork>,
     results: Receiver<Result<Vec<RecalledEvidence>, InvestigationError>>,
+    active_attempt: Option<AttemptRef>,
     attempt: Option<AttemptMemory>,
     pending: Option<PendingRecall>,
     busy: bool,
@@ -172,20 +179,20 @@ pub(crate) struct CognitionMemory {
 
 struct AttemptMemory {
     attempt: AttemptRef,
+    backend: usize,
     session_id: Option<String>,
     budget: AttemptMemoryBudget,
 }
 
 impl CognitionMemory {
-    pub(crate) fn start(
-        binding: MemoryBinding,
-        budget: MemoryReadBudget,
-        mut backend: impl MemoryKernel + Send + 'static,
-    ) -> Result<Self, IngressError> {
+    pub(crate) fn start(mut backends: Vec<RecallBackend>) -> Result<Self, IngressError> {
         let (send, requests) = mpsc::sync_channel(1);
         let (jobs, work) = mpsc::sync_channel::<RecallWork>(1);
         let (finished, results) = mpsc::sync_channel(1);
-        let scope = binding.clone();
+        let bindings = backends
+            .iter()
+            .map(|(binding, budget, _)| (binding.clone(), *budget))
+            .collect();
         thread::Builder::new()
             .name("aelia-memory-recall".into())
             .spawn(move || {
@@ -195,10 +202,12 @@ impl CognitionMemory {
                         Err(InvestigationError::Deadline)
                     } else if work.cancelled.load(Ordering::Acquire) {
                         Err(ProviderError::StaleAttempt.into())
-                    } else {
+                    } else if let Some((binding, _, backend)) = backends.get_mut(work.backend) {
                         backend
-                            .recall_bounded(&scope, &work.query, work.budget, remaining)
+                            .recall_bounded(binding, &work.query, work.budget, remaining)
                             .map_err(Into::into)
+                    } else {
+                        Err(ProviderError::ScopeDenied.into())
                     };
                     if finished.send(result).is_err() {
                         break;
@@ -207,12 +216,12 @@ impl CognitionMemory {
             })
             .map_err(|_| IngressError::Unavailable)?;
         Ok(Self {
-            binding,
-            budget,
+            bindings,
             sender: send,
             requests,
             jobs,
             results,
+            active_attempt: None,
             attempt: None,
             pending: None,
             busy: false,
@@ -238,16 +247,14 @@ impl CognitionMemory {
     ) -> bool {
         self.attempt.as_ref().is_none_or(|active| {
             let published = active.budget.published();
+            let (binding, _) = &self.bindings[active.backend];
             active.attempt != attempt
                 || published.is_empty()
                 || (controller
-                    .memory_read_deadline(attempt, &self.binding, now)
+                    .memory_read_deadline(attempt, binding, now)
                     .is_ok()
                     && published.iter().all(|source| {
-                        controller
-                            .store()
-                            .memory_evidence_current(&self.binding, source)
-                            == Ok(true)
+                        controller.store().memory_evidence_current(binding, source) == Ok(true)
                     }))
         })
     }
@@ -258,15 +265,27 @@ impl CognitionMemory {
         active: Option<AttemptRef>,
         now: u64,
     ) {
-        if self.attempt.as_ref().map(|memory| memory.attempt) != active {
+        if self.active_attempt != active {
             self.interrupt();
-            self.attempt = active.map(|attempt| {
-                let budget = controller.attempt_recall_budget(attempt, self.budget);
-                AttemptMemory {
+            self.active_attempt = active;
+            self.attempt = active.and_then(|attempt| {
+                let context = controller
+                    .store()
+                    .task(attempt.task_id)
+                    .ok()
+                    .flatten()?
+                    .context?;
+                let backend = self
+                    .bindings
+                    .iter()
+                    .position(|(binding, _)| binding.conversation == context.scope)?;
+                let budget = controller.attempt_recall_budget(attempt, self.bindings[backend].1);
+                Some(AttemptMemory {
                     attempt,
+                    backend,
                     session_id: None,
                     budget: AttemptMemoryBudget::new(budget),
-                }
+                })
             });
         }
         if self.busy {
@@ -316,26 +335,28 @@ impl CognitionMemory {
         } = work;
         let attempt = request.attempt;
         let result = (|| {
-            let active = self
-                .attempt
-                .as_mut()
-                .filter(|active| active.attempt == request.attempt)
-                .ok_or(EngineMemoryOutcome::StaleAttempt)?;
-            if request.session_id != session_id
+            if self.active_attempt != Some(attempt)
+                || request.session_id != session_id
                 || !valid_perception_id(&session_id)
-                || active
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| id != &session_id)
             {
                 return Err(EngineMemoryOutcome::StaleAttempt);
             }
+            let Some(active) = self.attempt.as_mut() else {
+                return Err(controller.unregistered_memory_outcome(attempt, now));
+            };
+            if active
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id != &session_id)
+            {
+                return Err(EngineMemoryOutcome::StaleAttempt);
+            }
+            let deadline = controller
+                .memory_read_deadline(attempt, &self.bindings[active.backend].0, now)
+                .map_err(memory_error)?;
             if self.busy {
                 return Err(EngineMemoryOutcome::Unavailable);
             }
-            let deadline = controller
-                .memory_read_deadline(request.attempt, &self.binding, now)
-                .map_err(memory_error)?;
             let wall = Duration::from_millis(deadline.saturating_sub(now));
             let started = Instant::now();
             let expires = started.checked_add(wall).unwrap_or(expires).min(expires);
@@ -347,6 +368,7 @@ impl CognitionMemory {
             let cancelled = std::sync::Arc::new(AtomicBool::new(false));
             self.jobs
                 .try_send(RecallWork {
+                    backend: active.backend,
                     query: request.query,
                     budget,
                     expires,
@@ -381,7 +403,16 @@ impl CognitionMemory {
         if now >= pending.deadline || Instant::now() >= pending.expires {
             return Err(InvestigationError::Deadline);
         }
-        if controller.memory_read_deadline(pending.attempt, &self.binding, now)? != pending.deadline
+        let active = self
+            .attempt
+            .as_ref()
+            .filter(|active| active.attempt == pending.attempt)
+            .ok_or(ProviderError::StaleAttempt)?;
+        if controller.memory_read_deadline(
+            pending.attempt,
+            &self.bindings[active.backend].0,
+            now,
+        )? != pending.deadline
         {
             return Err(ProviderError::StaleAttempt.into());
         }
@@ -406,7 +437,7 @@ impl CognitionMemory {
                     .ok_or(ProviderError::StaleAttempt)?;
                 controller
                     .filter_attempt_evidence(
-                        &self.binding,
+                        &self.bindings[active.backend].0,
                         pending.budget,
                         items,
                         active.budget.published(),
@@ -414,6 +445,13 @@ impl CognitionMemory {
                     .map_err(InvestigationError::from)
             })
             .and_then(|evidence| {
+                let active = self.attempt.as_ref().ok_or(ProviderError::StaleAttempt)?;
+                let evidence = controller.with_belief_reviews(
+                    &self.bindings[active.backend].0,
+                    pending.budget,
+                    evidence,
+                    now,
+                )?;
                 self.check_read(controller, pending, now)?;
                 Ok(evidence)
             });

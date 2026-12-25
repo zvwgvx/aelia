@@ -33,6 +33,7 @@ attention_salience_threshold = 0
 enabled = false
 # base_url = "http://127.0.0.1:8888"
 # bank_id = "local-aelia"
+scoped_banks = []
 # api_key_ref = "env:HINDSIGHT_API_KEY"
 
 [actions]

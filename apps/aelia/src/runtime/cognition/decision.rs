@@ -9,6 +9,16 @@ pub struct LocalTopology {
     pub audience: LocalAudience,
     #[serde(default)]
     pub reply_to: Option<u64>,
+    #[serde(default)]
+    pub conversation: Option<String>,
+}
+
+impl LocalTopology {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.conversation.as_deref().is_none_or(|id| {
+            self.audience != LocalAudience::Unknown && aelia_domain::valid_perception_id(id)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -32,6 +42,7 @@ use tokio::sync::{oneshot, watch};
 pub(crate) struct DecisionTurnMetadata {
     pub topology: LocalTopology,
     pub line: Option<u64>,
+    pub nonconfidential: bool,
 }
 
 pub(crate) type DecisionResult = Result<Assessment, InferenceFailureKind>;
