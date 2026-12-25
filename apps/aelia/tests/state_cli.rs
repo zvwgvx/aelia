@@ -305,7 +305,7 @@ fn service_validates_provider_and_clients_never_boot_an_unverified_runtime() {
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let expected = if command == "serve" {
-            "agent.primary model must be nvidia/qwen/qwen4-35b-a3b"
+            "agent.primary model must be cx/gpt-6-luna"
         } else {
             "Cannot connect to AELIA Service"
         };
@@ -555,6 +555,244 @@ fn explicit_owner_belief_review_tracks_correction_and_retraction() {
 }
 
 #[test]
+fn scoped_belief_commands_require_the_writer_and_exact_bank_and_redact_after_correction() {
+    use aelia_domain::{
+        Audience, BeliefConfidence, BeliefStatus, ConversationScope, EntityId, MemoryBinding,
+    };
+    use aelia_infra::storage::SqliteStore;
+    use std::{io::Write, process::Stdio};
+
+    let dir = support::private_temp();
+    let path = dir.path().join("state");
+    let config = dir.path().join("scope.toml");
+    std::fs::write(
+        &config,
+        format!("entity_id='scope-observer'\nstate_dir={path:?}\n[memory.hindsight]\nscoped_banks=['yard-group','yard-fern']\n"),
+    )
+    .unwrap();
+    let run = |args: &[&str], input: Option<&[u8]>| {
+        let mut args = args.to_vec();
+        args.extend(["--config", config.to_str().unwrap()]);
+        match input {
+            Some(text) => {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_aelia"))
+                    .env_clear()
+                    .current_dir(dir.path())
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(text).unwrap();
+                child.wait_with_output().unwrap()
+            }
+            None => cli(dir.path(), &args),
+        }
+    };
+    let receipt = |out: std::process::Output, prefix: &str| -> String {
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let sequence = text
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert!(sequence.parse::<u64>().unwrap() > 0);
+        sequence.to_owned()
+    };
+    for args in [
+        &["init"][..],
+        &["memory", "bind-scope", "yard-group", "yard", "group"],
+        &["memory", "bind-scope", "yard-fern", "yard", "peer:fern"],
+    ] {
+        let out = run(args, None);
+        assert!(out.status.success(), "{out:?}");
+    }
+    let record = |bank, speaker, input| {
+        receipt(
+            run(
+                &[
+                    "memory",
+                    "retain-scope",
+                    speaker,
+                    bank,
+                    speaker,
+                    "--index-eligible",
+                ],
+                Some(input),
+            ),
+            "status=applied\nsequence=",
+        )
+    };
+    let first = record("yard-group", "reed", b"The practice tag was amber.");
+    let counter = record("yard-group", "moss", b"The practice tag was teal.");
+    let private = record("yard-fern", "fern", b"The private marker was lilac.");
+    let review = [
+        "belief",
+        "review-scope",
+        "yard-tag",
+        "yard-group",
+        "0",
+        &first,
+    ];
+    let contest = [
+        "belief",
+        "contest-scope",
+        "yard-tag",
+        "yard-group",
+        "1",
+        &counter,
+    ];
+    let entity = EntityId::new("scope-observer");
+    let locked = SqliteStore::open(&path, &entity).unwrap();
+    let head = locked.head().unwrap();
+    let refused = run(&review, None);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("WriterAlreadyOpen"));
+    assert_eq!(locked.head().unwrap(), head);
+    drop(locked);
+
+    receipt(run(&review, None), "status=adopted\nrevision=1\nsequence=");
+    let before = SqliteStore::inspect_existing(&path).unwrap().1;
+    for (args, error) in [
+        (&review[..], "current revision is 1"),
+        (
+            &[
+                "belief",
+                "contest-scope",
+                "yard-tag",
+                "yard-group",
+                "1",
+                &private,
+            ],
+            "InvalidInput",
+        ),
+        (
+            &[
+                "belief",
+                "review-scope",
+                "yard-tag",
+                "yard-fern",
+                "1",
+                &private,
+            ],
+            "InvalidInput",
+        ),
+        (
+            &[
+                "belief",
+                "review-scope",
+                "foreign",
+                "yard-fern",
+                "0",
+                &first,
+            ],
+            "InvalidInput",
+        ),
+    ] {
+        let refused = run(args, None);
+        assert!(
+            !refused.status.success() && refused.stdout.is_empty(),
+            "{refused:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(error),
+            "{refused:?}"
+        );
+        assert_eq!(SqliteStore::inspect_existing(&path).unwrap().1, before);
+    }
+    receipt(
+        run(&contest, None),
+        "status=contested\nrevision=2\nsequence=",
+    );
+    let binding = MemoryBinding {
+        bank: "yard-group".into(),
+        revision: 1,
+        conversation: Some(ConversationScope::local_chat("yard", &Audience::Group).unwrap()),
+    };
+    let store = SqliteStore::open(&path, &entity).unwrap();
+    let contested = store
+        .belief_revision(&binding, "yard-tag", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(contested.status, BeliefStatus::Contested);
+    assert_eq!(contested.confidence, BeliefConfidence::Disputed);
+    assert_eq!(
+        contested.supporting[0].source_revision,
+        first.parse::<u64>().unwrap()
+    );
+    assert_eq!(
+        contested.contradicting[0].source_revision,
+        counter.parse::<u64>().unwrap()
+    );
+    drop(store);
+
+    let correction = receipt(
+        run(
+            &[
+                "memory",
+                "correct-scope",
+                "yard-correction",
+                "yard-group",
+                &first,
+            ],
+            Some(b"The tag colour at the reported time was unknown."),
+        ),
+        "status=applied\nsequence=",
+    );
+    let refused = run(
+        &["belief", "retract-scope", "yard-tag", "yard-group", "1"],
+        None,
+    );
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("current revision is 2"));
+    receipt(
+        run(
+            &["belief", "retract-scope", "yard-tag", "yard-group", "2"],
+            None,
+        ),
+        "status=retracted\nrevision=3\nsequence=",
+    );
+    receipt(
+        run(
+            &[
+                "belief",
+                "review-scope",
+                "yard-tag",
+                "yard-group",
+                "3",
+                &correction,
+            ],
+            None,
+        ),
+        "status=adopted\nrevision=4\nsequence=",
+    );
+    let store = SqliteStore::open(&path, &entity).unwrap();
+    for revision in [1, 2] {
+        let old = store
+            .belief_revision(&binding, "yard-tag", revision)
+            .unwrap()
+            .unwrap();
+        assert!(old.redacted && old.proposition.is_none());
+    }
+    let current = store
+        .belief_revision(&binding, "yard-tag", 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.confidence, BeliefConfidence::Provisional);
+    assert_eq!(
+        current.proposition.as_deref(),
+        Some("Operator correction: The tag colour at the reported time was unknown.")
+    );
+    assert_eq!(
+        current.supporting[0].source_revision,
+        correction.parse::<u64>().unwrap()
+    );
+    assert!(current.contradicting.is_empty());
+}
+
+#[test]
 fn owner_memory_transfer_preserves_review_history_and_reconciles_old_packages() {
     use aelia_domain::{BeliefStatus, EntityId};
     use aelia_infra::storage::{ExportPackage, SqliteStore};
@@ -675,6 +913,154 @@ fn owner_memory_transfer_preserves_review_history_and_reconciles_old_packages() 
     assert_eq!(restored.status, BeliefStatus::Retracted);
     assert_eq!(store.identity_projection().unwrap().revision, 1);
     assert_eq!(store.memory_diagnostics(0).unwrap().current_projections, 0);
+}
+
+#[test]
+fn owner_scoped_memory_transfer_requires_an_explicit_matching_configured_bank() {
+    use aelia_domain::{BeliefStatus, EntityId};
+    use aelia_infra::storage::SqliteStore;
+    use std::{io::Write, process::Stdio};
+
+    let dir = support::private_temp();
+    let source = dir.path().join("authority");
+    let target = dir.path().join("target");
+    let source_config = dir.path().join("authority.toml");
+    let target_config = dir.path().join("target.toml");
+    let unlisted_config = dir.path().join("unlisted.toml");
+    for (path, config, banks) in [
+        (&source, &source_config, "['yard-group','yard-fern']"),
+        (&target, &target_config, "['yard-group','yard-fern']"),
+        (&target, &unlisted_config, "['yard-fern']"),
+    ] {
+        std::fs::write(config, format!(
+            "entity_id='portable-observer'\nstate_dir={path:?}\n[memory.hindsight]\nscoped_banks={banks}\n"
+        )).unwrap();
+    }
+    let run = |config: &std::path::Path, args: &[&str], input: Option<&[u8]>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aelia"));
+        command
+            .env_clear()
+            .current_dir(dir.path())
+            .args(args)
+            .arg("--config")
+            .arg(config);
+        if let Some(bytes) = input {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            command.output().unwrap()
+        }
+    };
+    let checked = |out: std::process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    for config in [&source_config, &target_config] {
+        checked(run(config, &["init"], None));
+        for (bank, audience) in [("yard-group", "group"), ("yard-fern", "peer:fern")] {
+            checked(run(
+                config,
+                &["memory", "bind-scope", bank, "yard", audience],
+                None,
+            ));
+        }
+    }
+    for (bank, speaker, bytes) in [
+        (
+            "yard-group",
+            "reed",
+            b"The group test marker was copper.".as_slice(),
+        ),
+        (
+            "yard-fern",
+            "fern",
+            b"The DM test marker was alabaster.".as_slice(),
+        ),
+    ] {
+        checked(run(
+            &source_config,
+            &[
+                "memory",
+                "retain-scope",
+                speaker,
+                bank,
+                speaker,
+                "--index-eligible",
+            ],
+            Some(bytes),
+        ));
+    }
+    checked(run(
+        &source_config,
+        &["belief", "review-scope", "marker", "yard-group", "0", "1"],
+        None,
+    ));
+    let export = ["memory", "export", "--retained-scope", "yard-group"];
+    let bytes = checked(run(&source_config, &export, None));
+    assert!(!String::from_utf8_lossy(&bytes).contains("alabaster"));
+    let package: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(package["version"], 3);
+    let authority = source.to_str().unwrap();
+    let import = [
+        "memory",
+        "import",
+        "--ledger-from",
+        authority,
+        "--retained-scope",
+        "yard-group",
+    ];
+    let before = SqliteStore::inspect_existing(&target).unwrap().1;
+    for (config, args) in [
+        (&target_config, &import[..4]),
+        (
+            &target_config,
+            &[
+                "memory",
+                "import",
+                "--ledger-from",
+                authority,
+                "--retained-scope",
+                "yard-fern",
+            ],
+        ),
+        (&unlisted_config, &import[..]),
+    ] {
+        let out = run(config, args, Some(&bytes));
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert_eq!(SqliteStore::inspect_existing(&target).unwrap().1, before);
+    }
+    let entity = EntityId::new("portable-observer");
+    let locked = SqliteStore::open(&source, &entity).unwrap();
+    assert!(!run(&source_config, &export, None).status.success());
+    assert!(!run(&target_config, &import, Some(&bytes)).status.success());
+    drop(locked);
+    assert_eq!(
+        checked(run(&target_config, &import, Some(&bytes))),
+        b"experiences=1\nbeliefs=1\nsuppressed=0\nduplicates=0\n"
+    );
+    let store = SqliteStore::open(&target, &entity).unwrap();
+    let binding = store
+        .memory_binding_for_bank("yard-group")
+        .unwrap()
+        .unwrap();
+    let revision = store
+        .belief_revision(&binding, "marker", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(revision.status, BeliefStatus::Adopted);
+    assert_eq!(
+        revision.proposition.as_deref(),
+        Some("reed reported: The group test marker was copper.")
+    );
+    assert_eq!(store.memory_diagnostics(0).unwrap().current_projections, 0);
+    assert_eq!(store.memory_diagnostics(0).unwrap().queued_retains, 1);
+    assert_eq!(store.read_retained(1).unwrap(), None);
 }
 
 #[test]

@@ -2,10 +2,10 @@ mod support;
 
 use aelia_domain::{
     ActorId, Audience, BeliefConfidence, BeliefConfidenceMethod, BeliefReason, BeliefStatus,
-    BeliefUpdate, BeliefValidity, CanonicalCommand, CognitionConfig, CommitError, DecisionOutcome,
-    DecisionReason, EntityId, ExecutionBudget, MemoryBinding, MemoryOperationStatus,
-    ParticipationDecision, Provenance, ReflectionProposal, Retention, StorageConfig, TaskCommand,
-    TaskOutcome, TaskState,
+    BeliefUpdate, BeliefValidity, CanonicalCommand, CognitionConfig, CommitError,
+    ConversationScope, DecisionOutcome, DecisionReason, EntityId, ExecutionBudget, MemoryBinding,
+    MemoryOperationStatus, ParticipationDecision, Provenance, ReflectionProposal, Retention,
+    StorageConfig, TaskCommand, TaskOutcome, TaskState,
 };
 use aelia_infra::storage::{
     BeliefAdoption, BeliefChange, BeliefRevision, ExportPackage, MemoryJobResult,
@@ -232,6 +232,276 @@ fn portable_history_keeps_canonical_revisions_and_refreshes_imported_status() {
             reviewed.event_sequence as i64,
             withdrawn.event_sequence as i64
         ]
+    );
+}
+
+#[test]
+fn scoped_portable_history_rebuilds_only_exact_current_evidence() {
+    let dir = support::private_temp();
+    let entity = EntityId::new("scoped-portable");
+    let mut origin = SqliteStore::in_memory(&entity).unwrap();
+    let group = scoped_binding(&mut origin, "studio-group", Audience::Group);
+    let dm = scoped_binding(
+        &mut origin,
+        "studio-fern",
+        Audience::Participant(ActorId::new("fern")),
+    );
+    let first = scoped_report(&mut origin, &group, "reed", "The kiln sensor read 73.");
+    let counter = scoped_report(&mut origin, &group, "moss", "The kiln sensor read 31.");
+    let private = scoped_report(&mut origin, &dm, "fern", "The private lamp code is Q42.");
+    let unrelated = binding(&mut origin);
+    recorded(&mut origin, &unrelated, "local-only");
+    let adopted = origin
+        .revise_belief(change(&group, 0, 0, adopt(&first, "Reed's sensor report")))
+        .unwrap();
+    let contested = origin
+        .contest_scoped_report(&group, "seal", 1, counter.source_revision, 110)
+        .unwrap();
+    let times = origin
+        .current_memory_source(&group, &first)
+        .unwrap()
+        .unwrap()
+        .time;
+    assert!(times.recorded_at_ms.is_some());
+    assert_eq!((times.occurred_at_ms, times.observed_at_ms), (None, None));
+    assert!(matches!(
+        origin.export_memory(&group),
+        Err(CommitError::InvalidInput)
+    ));
+    let package = history_package(&origin, &group);
+    let json: Value = serde_json::from_slice(&package.to_json().unwrap()).unwrap();
+    assert_eq!(json["version"], 3);
+    assert_eq!(json["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(json["history"].as_array().unwrap().len(), 2);
+    assert!(!json.to_string().contains("Q42"));
+    assert!(!json.to_string().contains("local-only"));
+
+    let mut target = SqliteStore::open(dir.path(), &entity).unwrap();
+    target.bind_memory(&group).unwrap();
+    target.bind_memory(&dm).unwrap();
+    assert_eq!(
+        target
+            .import_memory(&history_package(&origin, &dm), &origin)
+            .unwrap()
+            .experiences,
+        1
+    );
+    let before = target.head().unwrap();
+    let mut wrong_scope = json.clone();
+    wrong_scope["binding"]["conversation"] = serde_json::to_value(&dm.conversation).unwrap();
+    let mut wrong_revision = json.clone();
+    wrong_revision["binding"]["revision"] = Value::from(2);
+    let mut altered_time = json.clone();
+    altered_time["sources"][0][4]["time"]["occurred_at_ms"] = Value::from(7);
+    let mut altered_review = json.clone();
+    altered_review["history"][1][7]["reviewed_at_ms"] = Value::from(700);
+    let mut foreign_source = json.clone();
+    let foreign: Value = serde_json::from_slice(
+        &origin
+            .export_memory_history(&dm)
+            .unwrap()
+            .to_json()
+            .unwrap(),
+    )
+    .unwrap();
+    foreign_source["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(foreign["sources"][0].clone());
+    for (value, error) in [
+        (wrong_scope, CommitError::InvalidInput),
+        (wrong_revision, CommitError::InvalidInput),
+        (altered_time, CommitError::IdempotencyConflict),
+        (altered_review, CommitError::IdempotencyConflict),
+        (foreign_source, CommitError::IdempotencyConflict),
+    ] {
+        let forged = ExportPackage::from_json(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(target.import_memory(&forged, &origin), Err(error));
+        assert_eq!(target.head().unwrap(), before);
+    }
+    let report = target.import_memory(&package, &origin).unwrap();
+    assert_eq!((report.experiences, report.beliefs), (2, 2));
+    assert_eq!(
+        target.import_memory(&package, &origin).unwrap().duplicates,
+        4
+    );
+    assert_eq!(target.memory_diagnostics(0).unwrap().current_projections, 0);
+    assert!(
+        target
+            .current_memory_source(&group, &first)
+            .unwrap()
+            .is_none()
+    );
+    assert_transferred(&target, &group, &adopted);
+    assert_transferred(&target, &group, &contested);
+    for (binding, source, text) in [
+        (&group, &first, "reed reported: The kiln sensor read 73."),
+        (&group, &counter, "moss reported: The kiln sensor read 31."),
+        (
+            &dm,
+            &private,
+            "fern reported: The private lamp code is Q42.",
+        ),
+    ] {
+        let job = target.claim_memory_job(binding, 10, 100).unwrap().unwrap();
+        assert_eq!(job.provenance(), source);
+        assert_eq!(
+            target
+                .memory_job_text(binding, &job, 10)
+                .unwrap()
+                .as_deref(),
+            Some(text)
+        );
+        target
+            .finish_memory_job(
+                job,
+                MemoryJobResult::Retain {
+                    operation_ref: format!("reindex-{}", source.source_revision),
+                    status: MemoryOperationStatus::Completed,
+                },
+                11,
+            )
+            .unwrap();
+    }
+    let evidence = target
+        .current_memory_source(&group, &first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.time, times);
+    assert!(
+        target
+            .current_memory_source(&group, &private)
+            .unwrap()
+            .is_none()
+    );
+    assert!(target.current_memory_source(&dm, &first).unwrap().is_none());
+    assert!(
+        target
+            .recalled_belief_reviews(&group, &[&first], 115)
+            .unwrap()
+            .is_empty()
+    );
+    let reviews = target
+        .recalled_belief_reviews(&group, &[&first, &counter], 115)
+        .unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].status, BeliefStatus::Contested);
+    assert_eq!(reviews[0].review.reviewed_at_ms, Some(110));
+    assert!(reviews[0].outside_validity_window);
+
+    let corrected = origin
+        .commit(&CanonicalCommand::CorrectScopedExperience {
+            key: "sensor-correction".into(),
+            binding: group.clone(),
+            source_sequence: counter.source_revision,
+            text: "The second sensor reading was for a different kiln.".into(),
+        })
+        .unwrap()
+        .sequence
+        .unwrap();
+    let reviewed = origin
+        .review_scoped_report(&group, "seal", 2, corrected, 120)
+        .unwrap();
+    assert_eq!(
+        target.import_memory(&package, &origin),
+        Err(CommitError::IdempotencyConflict)
+    );
+    drop(target);
+    let mut target = SqliteStore::open(dir.path(), &entity).unwrap();
+    assert!(
+        target
+            .current_memory_source(&group, &counter)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        target
+            .current_memory_source(&dm, &private)
+            .unwrap()
+            .is_some()
+    );
+    assert_transferred(&target, &group, &adopted);
+    let redacted = target.belief_revision(&group, "seal", 2).unwrap().unwrap();
+    assert!(redacted.redacted && redacted.proposition.is_none());
+    assert_eq!(redacted.contradicting, [counter.clone()]);
+    let fresh = history_package(&origin, &group);
+    let report = target.import_memory(&fresh, &origin).unwrap();
+    assert_eq!((report.experiences, report.beliefs), (1, 1));
+    assert_transferred(&target, &group, &reviewed);
+    let deletion = target.claim_memory_job(&group, 20, 100).unwrap().unwrap();
+    assert_eq!(
+        deletion.kind(),
+        aelia_infra::storage::MemoryWorkKind::Delete
+    );
+    assert_eq!(deletion.provenance(), &counter);
+    assert!(target.claim_memory_job(&dm, 20, 100).unwrap().is_none());
+    assert!(matches!(
+        target.export_memory_history(&group),
+        Err(CommitError::InvalidInput)
+    ));
+
+    let mut clean = SqliteStore::in_memory(&entity).unwrap();
+    clean.bind_memory(&group).unwrap();
+    let report = clean.import_memory(&fresh, &origin).unwrap();
+    assert_eq!((report.experiences, report.beliefs), (2, 3));
+    let redacted = clean.belief_revision(&group, "seal", 2).unwrap().unwrap();
+    assert!(redacted.redacted && redacted.proposition.is_none());
+    assert_transferred(&clean, &group, &reviewed);
+}
+
+#[test]
+fn scoped_import_and_new_contact_have_distinct_provenance_after_sequence_overlap() {
+    let entity = EntityId::new("scoped-continuation");
+    let mut origin = SqliteStore::in_memory(&entity).unwrap();
+    let group = scoped_binding(&mut origin, "studio-group", Audience::Group);
+    origin
+        .commit(&CanonicalCommand::Experience {
+            key: "before-report".into(),
+            source: "fixture".into(),
+            text: "Owner only".into(),
+            retention: Retention::Journal,
+        })
+        .unwrap();
+    let original = scoped_report(&mut origin, &group, "reed", "Original report");
+    let package = history_package(&origin, &group);
+    let mut target = SqliteStore::in_memory(&entity).unwrap();
+    target.bind_memory(&group).unwrap();
+    assert_eq!(
+        target.import_memory(&package, &origin).unwrap().experiences,
+        1
+    );
+    let job = target.claim_memory_job(&group, 1, 100).unwrap().unwrap();
+    assert_eq!(job.provenance(), &original);
+    target
+        .finish_memory_job(
+            job,
+            MemoryJobResult::Retain {
+                operation_ref: "rebuild-first".into(),
+                status: MemoryOperationStatus::Completed,
+            },
+            2,
+        )
+        .unwrap();
+    let later = scoped_report(&mut target, &group, "moss", "Independent later report");
+    assert_eq!(original.source_revision, later.source_revision);
+    assert_ne!(original.source_id, later.source_id);
+    origin.suppress_source(original.source_revision).unwrap();
+    assert_eq!(
+        target.import_memory(&package, &origin).unwrap().suppressed,
+        1
+    );
+    assert!(
+        target
+            .current_memory_source(&group, &original)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        target
+            .current_memory_source_text(&group, &later)
+            .unwrap()
+            .as_deref(),
+        Some("moss reported: Independent later report")
     );
 }
 
@@ -603,7 +873,10 @@ fn schema_28_upgrade_preserves_only_the_surviving_belief_without_inventing_revie
     drop(store);
     let raw = Connection::open(dir.path().join("canonical.sqlite3")).unwrap();
     raw.execute_batch(
-        "DROP TABLE local_presentations;
+        "DROP INDEX participation_message_changes;
+        DROP TABLE social_interactions;
+        ALTER TABLE participation DROP COLUMN local_scope_json;
+        DROP TABLE local_presentations;
         DROP TRIGGER memory_retain_enqueued;
         ALTER TABLE outbox DROP COLUMN enqueued_at_ms;
         ALTER TABLE outbox DROP COLUMN observed_indexed_at_ms;
@@ -668,7 +941,7 @@ fn schema_28_upgrade_preserves_only_the_surviving_belief_without_inventing_revie
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        31
+        33
     );
 }
 
@@ -878,6 +1151,45 @@ fn recorded(store: &mut SqliteStore, binding: &MemoryBinding, key: &str) -> Prov
             job,
             MemoryJobResult::Retain {
                 operation_ref: format!("{key}-op"),
+                status: MemoryOperationStatus::Completed,
+            },
+            2,
+        )
+        .unwrap();
+    evidence
+}
+
+fn scoped_binding(store: &mut SqliteStore, bank: &str, audience: Audience) -> MemoryBinding {
+    let binding = MemoryBinding {
+        bank: bank.into(),
+        conversation: Some(ConversationScope::local_chat("studio", &audience).unwrap()),
+        revision: 1,
+    };
+    store.bind_memory(&binding).unwrap();
+    binding
+}
+
+fn scoped_report(
+    store: &mut SqliteStore,
+    binding: &MemoryBinding,
+    speaker: &str,
+    text: &str,
+) -> Provenance {
+    store
+        .commit(&CanonicalCommand::RetainScopedReport {
+            key: format!("report-{speaker}"),
+            binding: binding.clone(),
+            speaker: ActorId::new(speaker),
+            text: text.into(),
+        })
+        .unwrap();
+    let job = store.claim_memory_job(binding, 1, 100).unwrap().unwrap();
+    let evidence = job.provenance().clone();
+    store
+        .finish_memory_job(
+            job,
+            MemoryJobResult::Retain {
+                operation_ref: format!("retain-{speaker}"),
                 status: MemoryOperationStatus::Completed,
             },
             2,

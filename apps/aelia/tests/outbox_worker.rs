@@ -1045,6 +1045,249 @@ fn paused_coordinator_finishes_inflight_memory_without_starting_the_next_job() {
 }
 
 #[test]
+fn coordinator_processes_two_exact_scoped_banks_and_reconciles_only_the_corrected_source() {
+    use aelia::runtime::controller::{Controller, ControllerConfig, DisabledEngine};
+    use aelia::runtime::perception::PerceptionGateway;
+    use aelia_domain::{ActorId, Audience, ConversationScope};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    struct ScopedApi {
+        bank: &'static str,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl ProviderTransport for ScopedApi {
+        fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+            assert_eq!(path, format!("/v1/default/banks/{}/memories", self.bank));
+            let item = &body["items"][0];
+            assert_eq!(item["metadata"]["scope"], self.bank);
+            assert_eq!(item["tags"], json!([self.bank]));
+            let text = item["content"].as_str().unwrap();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((self.bank.into(), text.into()));
+            Ok(json!({"success":true,"operation_id":body["operation_id"],"status":"completed"}))
+        }
+
+        fn delete_json(&self, path: &str) -> Result<Value, DeleteTransportError> {
+            let prefix = format!("/v1/default/banks/{}/documents/", self.bank);
+            let id = path.strip_prefix(&prefix).unwrap().replace("%23", "#");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((self.bank.into(), format!("delete {id}")));
+            Ok(json!({"success":true,"document_id":id,"memory_units_deleted":1}))
+        }
+    }
+
+    let dir = support::private_temp();
+    let entity = EntityId::new("aelia");
+    let direct =
+        ConversationScope::local_chat("shared-label", &Audience::Participant(ActorId::new("fern")))
+            .unwrap();
+    let group = ConversationScope::local_chat("shared-label", &Audience::Group).unwrap();
+    let bind = |bank: &str, scope| MemoryBinding {
+        bank: bank.into(),
+        revision: 1,
+        conversation: Some(scope),
+    };
+    let direct_bank = bind("direct-bank", direct.clone());
+    let group_bank = bind("group-bank", group.clone());
+    let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
+    for binding in [&direct_bank, &group_bank] {
+        store.bind_memory(binding).unwrap();
+        assert_eq!(
+            store
+                .memory_binding_for_bank(&binding.bank)
+                .unwrap()
+                .as_ref(),
+            Some(binding)
+        );
+        assert_eq!(
+            store
+                .memory_binding_for_scope(binding.conversation.as_ref())
+                .unwrap()
+                .as_ref(),
+            Some(binding)
+        );
+    }
+    assert!(
+        store
+            .bind_memory(&bind("direct-bank", group.clone()))
+            .is_err()
+    );
+    let retain = |key: &str, binding: &MemoryBinding, speaker: &str, text: &str| {
+        CanonicalCommand::RetainScopedReport {
+            key: key.into(),
+            binding: binding.clone(),
+            speaker: ActorId::new(speaker),
+            text: text.into(),
+        }
+    };
+    assert_eq!(
+        store.commit(&retain(
+            "bad-peer",
+            &direct_bank,
+            "reed",
+            "not Fern's report"
+        )),
+        Err(CommitError::InvalidInput)
+    );
+    let private = store
+        .commit(&retain(
+            "private",
+            &direct_bank,
+            "fern",
+            "synthetic private preference",
+        ))
+        .unwrap()
+        .sequence
+        .unwrap();
+    let shared = store
+        .commit(&retain(
+            "group",
+            &group_bank,
+            "reed",
+            "synthetic group report",
+        ))
+        .unwrap()
+        .sequence
+        .unwrap();
+    assert_eq!(store.read_retained(private).unwrap(), None);
+    assert_eq!(store.read_scoped_retained(private, &group).unwrap(), None);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let dispatch = |store, expected| {
+        let controller = Controller::boot(
+            ControllerConfig::new(entity.clone(), 1_000),
+            store,
+            DisabledEngine,
+        )
+        .unwrap();
+        let mut gateway = PerceptionGateway::new(controller);
+        for (binding, bank) in [(&direct_bank, "direct-bank"), (&group_bank, "group-bank")] {
+            let worker = || {
+                HindsightWorker::new(
+                    HindsightConfig::from_route(
+                        "http://127.0.0.1:1",
+                        Some(bank.into()),
+                        aelia_domain::SecretRef::Env("TEST_KEY".into()),
+                    )
+                    .unwrap(),
+                    ScopedApi {
+                        bank,
+                        calls: calls.clone(),
+                    },
+                )
+            };
+            gateway
+                .register_memory_worker(binding.clone(), worker())
+                .unwrap();
+            assert!(
+                gateway
+                    .register_memory_worker(binding.clone(), worker())
+                    .is_err()
+            );
+        }
+        let (control, runner) = gateway.start(|| 100, |_, _| {}).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = control
+                .status()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap();
+            assert_eq!(status.memory_errors, 0);
+            if status.memory_settled == expected {
+                break;
+            }
+            assert!(Instant::now() < until);
+        }
+        control
+            .drain(Instant::now() + Duration::from_millis(200))
+            .unwrap();
+        let report = runner.join().unwrap();
+        assert_eq!(report.memory_settled, expected);
+        assert_eq!(report.memory_errors, 0);
+        assert!(!report.memory_inflight);
+        SqliteStore::open(dir.path(), &entity).unwrap()
+    };
+    store = dispatch(store, 2);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            (
+                "direct-bank".into(),
+                "fern reported: synthetic private preference".into()
+            ),
+            (
+                "group-bank".into(),
+                "reed reported: synthetic group report".into()
+            ),
+        ]
+    );
+    let correction = |binding: &MemoryBinding| CanonicalCommand::CorrectScopedExperience {
+        key: "correction".into(),
+        binding: binding.clone(),
+        source_sequence: private,
+        text: "Fern withdrew the synthetic private preference.".into(),
+    };
+    let before = store.head().unwrap();
+    assert_eq!(
+        store.commit(&correction(&group_bank)),
+        Err(CommitError::InvalidInput)
+    );
+    assert_eq!(store.head().unwrap(), before);
+    let replacement = store
+        .commit(&correction(&direct_bank))
+        .unwrap()
+        .sequence
+        .unwrap();
+    assert_eq!(store.read_scoped_retained(private, &direct).unwrap(), None);
+    store = dispatch(store, 2);
+    assert_eq!(
+        calls.lock().unwrap()[2..],
+        [
+            (
+                "direct-bank".into(),
+                format!("delete aelia:{private}@{private}#0")
+            ),
+            (
+                "direct-bank".into(),
+                "Operator correction: Fern withdrew the synthetic private preference.".into()
+            ),
+        ]
+    );
+    let provenance = |binding: &MemoryBinding, seq| aelia_domain::Provenance {
+        source_id: format!("aelia:{seq}"),
+        source_revision: seq,
+        deletion_generation: 0,
+        scope: binding.bank.clone(),
+    };
+    assert!(
+        !store
+            .memory_evidence_current(&direct_bank, &provenance(&direct_bank, private))
+            .unwrap()
+    );
+    assert!(
+        store
+            .memory_evidence_current(&direct_bank, &provenance(&direct_bank, replacement))
+            .unwrap()
+    );
+    assert!(
+        store
+            .memory_evidence_current(&group_bank, &provenance(&group_bank, shared))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .memory_evidence_current(&group_bank, &provenance(&group_bank, replacement))
+            .unwrap()
+    );
+}
+
+#[test]
 fn portable_memory_preserves_adopted_revision_and_applies_the_current_tombstone_ledger() {
     let dir = support::private_temp();
     let (mut authority, sequence, binding) = source(&dir);

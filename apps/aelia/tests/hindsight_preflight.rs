@@ -1315,14 +1315,14 @@ fn new_live_bank(
 
 #[test]
 #[ignore = "requires a fresh pinned generative Hindsight deployment using the approved 9Router route"]
-fn conformance_qwen4_extraction_scoped_recall_and_reflection() {
+fn conformance_luna_extraction_scoped_recall_and_reflection() {
     use aelia_domain::Provenance;
 
     let env = require_env();
     let (binding, worker) = new_live_bank(&env, &env.bank_a, Duration::from_secs(10));
     let client = LiveClient::new(&env);
     let dir = support::private_temp();
-    let entity = EntityId::new("qwen4-memory-probe");
+    let entity = EntityId::new("luna-memory-probe");
     let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
     store.bind_memory(&binding).unwrap();
     let binding = worker.sync_bank_policy(&mut store, &binding).unwrap();
@@ -1417,7 +1417,7 @@ fn conformance_qwen4_extraction_scoped_recall_and_reflection() {
     assert_eq!(client.get(&doc_path).unwrap().0, 404);
     assert!(!store.memory_evidence_current(&binding, &source).unwrap());
     eprintln!(
-        "generative Qwen4 memory: index_ms={index_ms:.3} grounded_recall_ms={recall_ms:.3} attributed_reflect_ms={reflection_ms:.3}"
+        "generative Luna memory: index_ms={index_ms:.3} grounded_recall_ms={recall_ms:.3} attributed_reflect_ms={reflection_ms:.3}"
     );
 }
 
@@ -1587,7 +1587,7 @@ fn conformance_delete_survives_provider_outage() {
 
 #[test]
 #[ignore = "requires a fresh pinned generative Hindsight deployment using the approved 9Router route"]
-fn conformance_qwen4_mental_model_refresh_after_restart() {
+fn conformance_luna_mental_model_refresh_after_restart() {
     use aelia_domain::Provenance;
     use aelia_infra::storage::ModelRefreshState;
 
@@ -1780,13 +1780,13 @@ fn conformance_qwen4_mental_model_refresh_after_restart() {
         Some(ProviderError::Unavailable)
     );
     eprintln!(
-        "generative Qwen4 mental model: creation_ms={creation_ms:.3} refresh_ms={refresh_ms:.3} scoped_readback_ms={read_ms:.3}"
+        "generative Luna mental model: creation_ms={creation_ms:.3} refresh_ms={refresh_ms:.3} scoped_readback_ms={read_ms:.3}"
     );
 }
 
 #[test]
-#[ignore = "requires pinned DSH, the approved Qwen4 route, and a fresh pinned generative Hindsight deployment"]
-fn conformance_qwen4_native_tool_returns_scoped_memory_in_the_original_turn() {
+#[ignore = "requires pinned DSH, the approved primary route, and a fresh pinned generative Hindsight deployment"]
+fn conformance_luna_native_tool_returns_scoped_memory_in_the_original_turn() {
     use aelia::runtime::controller::{
         Controller, ControllerConfig, DisabledEngine, TaskMemorySink,
     };
@@ -1987,7 +1987,7 @@ fn conformance_qwen4_native_tool_returns_scoped_memory_in_the_original_turn() {
         })
         .collect();
     eprintln!(
-        "pinned Qwen4 mediation: index_ms={index_ms:.3} turn_ms={elapsed_ms:.3} callbacks={status:?} outcome={result:?}"
+        "pinned primary mediation: index_ms={index_ms:.3} turn_ms={elapsed_ms:.3} callbacks={status:?} outcome={result:?}"
     );
     let store = open();
     assert_eq!(store.head().unwrap(), before);
@@ -2499,6 +2499,193 @@ fn conformance_rebuild_from_restored_eligible_sources_only() {
     );
     eprintln!(
         "independent rebuild: imported_sources=1 belief_revisions=2 indexed=1 retain_to_grounded_read_ms={indexed_ms:.3}"
+    );
+}
+
+#[test]
+#[ignore = "live Hindsight: requires a fresh disposable pinned chunks-only stack"]
+fn conformance_scoped_portable_history_fresh_reindex() {
+    use aelia_domain::{ActorId, Audience, CommitError, ConversationScope, Provenance};
+    use aelia_infra::storage::ExportPackage;
+
+    let env = require_env();
+    let dir = support::private_temp();
+    let target_path = dir.path().join("target");
+    let entity = EntityId::new("scoped-rebuild-fixture");
+    let mut authority = SqliteStore::in_memory(&entity).unwrap();
+    let (mut group, group_worker) = new_live_bank(&env, &env.bank_a, Duration::from_secs(2));
+    let (mut dm, dm_worker) = new_live_bank(&env, &env.bank_b, Duration::from_secs(2));
+    group.conversation = Some(ConversationScope::local_chat("yard", &Audience::Group).unwrap());
+    dm.conversation = Some(
+        ConversationScope::local_chat("yard", &Audience::Participant(ActorId::new("fern")))
+            .unwrap(),
+    );
+    for binding in [&group, &dm] {
+        authority.bind_memory(binding).unwrap();
+    }
+    let original = "The synthetic Lark weather station stored the anemometer in locker JT63.";
+    let opposing = "The synthetic Lark weather station stored the anemometer in locker XB54.";
+    let private = "The synthetic Tern workshop stored the dye gauge in drawer NM27.";
+    let report = |store: &mut SqliteStore, binding: &MemoryBinding, speaker: &str, text: &str| {
+        store
+            .commit(&CanonicalCommand::RetainScopedReport {
+                key: format!("report-{speaker}"),
+                binding: binding.clone(),
+                speaker: ActorId::new(speaker),
+                text: text.into(),
+            })
+            .unwrap()
+            .sequence
+            .unwrap()
+    };
+    let first = report(&mut authority, &group, "reed", original);
+    let second = report(&mut authority, &group, "moss", opposing);
+    let third = report(&mut authority, &dm, "fern", private);
+    authority
+        .review_scoped_report(&group, "locker", 0, first, 1)
+        .unwrap();
+    authority
+        .contest_scoped_report(&group, "locker", 1, second, 2)
+        .unwrap();
+    let snapshot = |store: &SqliteStore, binding: &MemoryBinding| {
+        let bytes = store
+            .export_memory_history(binding)
+            .unwrap()
+            .to_json()
+            .unwrap();
+        ExportPackage::from_json(&bytes).unwrap()
+    };
+    let stale_group = snapshot(&authority, &group);
+    let correction = "The first report was corrected: the anemometer was in locker KP81.";
+    let current = authority
+        .commit(&CanonicalCommand::CorrectScopedExperience {
+            key: "correct-reed".into(),
+            binding: group.clone(),
+            source_sequence: first,
+            text: correction.into(),
+        })
+        .unwrap()
+        .sequence
+        .unwrap();
+    let expected = authority
+        .review_scoped_report(&group, "locker", 2, current, 3)
+        .unwrap();
+    let fresh = snapshot(&authority, &group);
+    let dm_package = snapshot(&authority, &dm);
+    let mut target = SqliteStore::open(&target_path, &entity).unwrap();
+    for (binding, worker) in [(&group, &group_worker), (&dm, &dm_worker)] {
+        target.bind_memory(binding).unwrap();
+        assert_eq!(
+            &worker.sync_bank_policy(&mut target, binding).unwrap(),
+            binding
+        );
+    }
+    assert_eq!(
+        target.import_memory(&stale_group, &authority),
+        Err(CommitError::IdempotencyConflict)
+    );
+    assert_eq!(target.head().unwrap().sequence, 0);
+    let imported = target.import_memory(&fresh, &authority).unwrap();
+    assert_eq!((imported.experiences, imported.beliefs), (2, 3));
+    let imported = target.import_memory(&dm_package, &authority).unwrap();
+    assert_eq!((imported.experiences, imported.beliefs), (1, 0));
+    assert_eq!(target.memory_diagnostics(0).unwrap().current_projections, 0);
+    assert_eq!(target.memory_diagnostics(0).unwrap().queued_retains, 3);
+
+    let source = |binding: &MemoryBinding, sequence| Provenance {
+        source_id: format!("{}:{sequence}", entity.as_str()),
+        source_revision: sequence,
+        deletion_generation: 0,
+        scope: binding.bank.clone(),
+    };
+    let client = LiveClient::new(&env);
+    let status = |bank: &str, source: &Provenance| {
+        let id = document_id_for(source).replace('#', "%23");
+        client
+            .get(&format!("/v1/default/banks/{bank}/documents/{id}"))
+            .unwrap()
+            .0
+    };
+    let retained = [
+        (&group, &group_worker, second, opposing),
+        (&group, &group_worker, current, correction),
+        (&dm, &dm_worker, third, private),
+    ];
+    for (binding, _, sequence, _) in retained {
+        assert_eq!(status(&binding.bank, &source(binding, sequence)), 404);
+    }
+    let started = Instant::now();
+    let clock = || started.elapsed().as_millis() as u64 + 1;
+    for (binding, worker, sequence, text) in retained {
+        assert_eq!(
+            wait_for_evidence(&mut target, worker, binding, text, &clock),
+            source(binding, sequence)
+        );
+    }
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    drop(target);
+    let target = SqliteStore::open(&target_path, &entity).unwrap();
+    let mut actual = target
+        .belief_revision(&group, "locker", 3)
+        .unwrap()
+        .unwrap();
+    actual.event_sequence = expected.event_sequence;
+    assert!(actual == expected);
+    for revision in [1, 2] {
+        let row = target
+            .belief_revision(&group, "locker", revision)
+            .unwrap()
+            .unwrap();
+        assert!(row.redacted && row.proposition.is_none());
+    }
+    for (binding, worker, sequence, text) in retained {
+        let provenance = source(binding, sequence);
+        let foreign = if binding == &group {
+            &dm.bank
+        } else {
+            &group.bank
+        };
+        assert_eq!(status(&binding.bank, &provenance), 200);
+        assert_eq!(status(foreign, &provenance), 404);
+        let hits = worker
+            .kernel(&target)
+            .recall(binding, text, MemoryReadBudget::RECALL)
+            .unwrap();
+        assert!(
+            hits.iter()
+                .any(|item| item.provenance == provenance && item.text.contains(text))
+        );
+        assert!(
+            hits.iter()
+                .all(|item| item.provenance.scope == binding.bank && !item.text.contains(original))
+        );
+        let canonical = target
+            .current_memory_source(binding, &provenance)
+            .unwrap()
+            .unwrap();
+        assert!(canonical.time.recorded_at_ms.is_some());
+        assert_eq!(
+            (canonical.time.occurred_at_ms, canonical.time.observed_at_ms),
+            (None, None)
+        );
+    }
+    for bank in [&group.bank, &dm.bank] {
+        assert_eq!(status(bank, &source(&group, first)), 404);
+    }
+    let diagnostics = target.memory_diagnostics(clock()).unwrap();
+    assert_eq!(
+        (
+            diagnostics.queued_retains,
+            diagnostics.leased_retains,
+            diagnostics.delete_backlog,
+            diagnostics.current_projections,
+            diagnostics.uncertain_jobs,
+            diagnostics.dead_letter_jobs
+        ),
+        (0, 0, 0, 3, 0, 0)
+    );
+    eprintln!(
+        "scoped rebuild: sources=3 redacted_revisions=2 current_revisions=1 fresh_retain_to_grounded_reads_ms={elapsed:.3}"
     );
 }
 

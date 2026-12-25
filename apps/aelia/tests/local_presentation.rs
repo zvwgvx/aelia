@@ -176,6 +176,147 @@ fn semantic_focus_is_adopted_only_by_the_fenced_terminal_claim() {
 }
 
 #[test]
+fn reasoning_attention_stays_in_the_exact_conversation_after_restart() {
+    use aelia::runtime::cognition::decision::{LocalAudience, LocalTopology};
+
+    let dir = support::private_temp();
+    let entity = EntityId::new("aelia");
+    let mut config = ControllerConfig::new(entity.clone(), 1_000);
+    config.semantic_dialogue = true;
+    let turn = |control: &GatewayControl, terminal, id, speaker: &str, topology, text: &str| {
+        let submission = LocalSubmission {
+            speaker: speaker.into(),
+            addressed: Some("aelia".into()),
+            text: text.into(),
+            request_id: format!("attention:{id}"),
+        };
+        let answer = match topology {
+            Some(topology) => {
+                control.submit_nonconfidential_turn(terminal, submission, topology, None)
+            }
+            None => control.submit_terminal(terminal, true, submission),
+        }
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+        let claim = control
+            .claim_presentation(
+                answer.presentation.unwrap().delivery_id,
+                terminal,
+                answer.local_output.unwrap(),
+            )
+            .unwrap()
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        let (rendered, receipt) =
+            claim.render(&mut Vec::new(), |out, text| writeln!(out, "{text}"));
+        rendered.unwrap();
+        assert!(
+            control
+                .record_presentation(receipt, Some(terminal.0))
+                .unwrap()
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+    };
+    let direct = LocalTopology {
+        conversation: Some("same-label".into()),
+        audience: LocalAudience::Direct,
+        reply_to: None,
+    };
+    let group = LocalTopology {
+        audience: LocalAudience::Group,
+        ..direct.clone()
+    };
+    let store = SqliteStore::open(dir.path(), &entity).unwrap();
+    let fixture = engine::Fixture(|request: &EngineRequest| {
+        Ok(engine::complete(
+            request,
+            r#"{"meaning":"request","reply":"fixture reply","topic":{"label":"private-lantern","priority":"substantive"}}"#,
+        ))
+    });
+    let controller = Controller::boot_at(config.clone(), store, fixture, 0).unwrap();
+    let (control, runner) = PerceptionGateway::new(controller)
+        .start(|| 1, |_, _| {})
+        .unwrap();
+    let terminal = control
+        .attach_terminal()
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap()
+        .terminal;
+    turn(
+        &control,
+        terminal,
+        1,
+        "fern",
+        Some(direct.clone()),
+        "Discuss an item.",
+    );
+    control.drain(Instant::now() + WAIT).unwrap();
+    runner.join().unwrap();
+
+    let (seen, requests) = mpsc::channel();
+    let fixture = engine::Fixture(move |request: &EngineRequest| {
+        seen.send((
+            request.system_prompt.clone().unwrap(),
+            request.prompt.clone(),
+        ))
+        .unwrap();
+        Ok(engine::complete(
+            request,
+            r#"{"meaning":"request","reply":"fixture reply","topic":null}"#,
+        ))
+    });
+    let store = SqliteStore::open(dir.path(), &entity).unwrap();
+    let controller = Controller::boot_at(config, store, fixture, 2).unwrap();
+    let (control, runner) = PerceptionGateway::new(controller)
+        .start(|| 2, |_, _| {})
+        .unwrap();
+    let terminal = control
+        .attach_terminal()
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap()
+        .terminal;
+    for (id, speaker, topology) in [
+        (2, "fern", Some(group)),
+        (3, "reed", Some(direct.clone())),
+        (4, "fern", None),
+        (5, "fern", Some(direct)),
+    ] {
+        turn(
+            &control,
+            terminal,
+            id,
+            speaker,
+            topology,
+            "Continue, please.",
+        );
+    }
+    control.drain(Instant::now() + WAIT).unwrap();
+    runner.join().unwrap();
+
+    for audience in ["group", "different peer", "unscoped"] {
+        let (system, prompt) = requests.recv_timeout(WAIT).unwrap();
+        assert!(
+            !system.contains("private-lantern") && !prompt.contains("private-lantern"),
+            "attention crossed into {audience}"
+        );
+    }
+    let (system, prompt) = requests.recv_timeout(WAIT).unwrap();
+    assert!(system.contains("focus=private-lantern"));
+    assert!(system.contains("tracked_topics=private-lantern:"));
+    assert!(!prompt.contains("Discuss an item."));
+}
+
+#[test]
 fn typed_affect_and_attention_commit_together_after_terminal_claim() {
     use aelia_domain::{ReasoningEffort, RouteConfig, RouteId, SecretRef};
     use aelia_infra::inference::gateway::{GatewayEndpoint, LlmGateway, OpenAiRoute};
@@ -202,7 +343,7 @@ fn typed_affect_and_attention_commit_together_after_terminal_claim() {
             [OpenAiRoute {
                 id: RouteId::AffectEvaluate,
                 config: &route,
-                reasoning: ReasoningEffort::High,
+                reasoning: ReasoningEffort::Medium,
                 developer_role: false,
             }],
             false,
@@ -252,7 +393,7 @@ fn typed_affect_and_attention_commit_together_after_terminal_claim() {
             request["messages"][1]["content"],
             "I'm thrilled I finished the map!"
         );
-        assert_eq!(request["reasoning_effort"], "high");
+        assert_eq!(request["reasoning_effort"], "medium");
         assert_eq!(request["max_tokens"], 4_096);
         assert_eq!(request["response_format"]["json_schema"]["strict"], true);
         assert!(request.get("tools").is_none());

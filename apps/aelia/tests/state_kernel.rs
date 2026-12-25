@@ -3,7 +3,7 @@ mod support;
 use aelia_core::cognition::{CognitiveDynamics, ObservationInput};
 use aelia_core::executive::scheduler::CognitiveScheduler;
 use aelia_core::executive::{CognitiveView, Executive, Observation};
-use aelia_core::state::kernel::{StateKernel, StateKernelError};
+use aelia_core::state::kernel::{StateKernel, StateKernelError, StateStore};
 use aelia_domain::{
     ActorId, AffectState, Audience, CanonicalCommand, CognitionConfig, CognitiveState,
     DecisionOutcome, EntityId, Interest, ProposalOrigin, SchedulerState, SocialContext,
@@ -300,6 +300,7 @@ fn stale_state_proposal_is_rejected_without_partial_mutation() {
         after: stale_after,
         semantic_topic: None,
         affect_signal: None,
+        attention_scope: aelia_domain::AttentionScope::OwnerLocal,
     };
     assert_eq!(
         kernel.apply(stale, 11),
@@ -903,6 +904,102 @@ fn adoption_rejects_scheduler_quota_and_depth_escapes() {
     );
 
     assert_eq!(kernel.current_state().unwrap().revision, 1);
+}
+
+#[test]
+fn scoped_attention_can_only_be_adopted_with_its_ingress_and_decay_cannot_move_it() {
+    use aelia_domain::{
+        AttentionScope, CommitError, ConversationScope, DecisionReason, ParticipationDecision,
+    };
+    use aelia_infra::storage::{ParticipationCommit, ParticipationError};
+
+    let entity = EntityId::new(ENTITY);
+    let mut store = SqliteStore::in_memory(&entity).unwrap();
+    let cfg = config();
+    let dynamics = CognitiveDynamics::new(cfg.clone());
+    let audience = Audience::Participant(ActorId::new("fern"));
+    let direct = ConversationScope::local_chat("shared-label", &audience).unwrap();
+    let group = ConversationScope::local_chat("shared-label", &Audience::Group).unwrap();
+    let scope = AttentionScope::Conversation(direct.clone());
+    let snapshot = store.state_snapshot().unwrap();
+    let input = ObservationInput::new("piano music", true, false)
+        .with_attention_scope(scope.clone())
+        .with_evidence(vec!["fixture-ingress".into()]);
+    let proposal = dynamics.observe(snapshot.state(), &input, 10);
+    let before = store.head().unwrap();
+    assert_eq!(
+        StateKernel::new(&mut store, cfg.clone()).apply(proposal.clone(), 10),
+        Err(StateKernelError::InvalidProposal)
+    );
+    let commit = |store: &mut SqliteStore, audience, scope: &ConversationScope| {
+        let mut decision = ParticipationDecision::new(
+            DecisionOutcome::Observe,
+            DecisionReason::NotAddressed,
+            None,
+            audience,
+            false,
+            None,
+        );
+        decision.decision_id = "scoped-attention".into();
+        decision.state_revision = 1;
+        decision.identity_revision = 1;
+        store.commit_turn(
+            ParticipationCommit {
+                decision: &decision,
+                proposal: Some(&proposal),
+                snapshot: &snapshot,
+                cognition: &cfg,
+                now_ms: 10,
+                source_key: Some("local:fixture-ingress"),
+                message: None,
+                policy_revision: None,
+                closes_defer: None,
+                reviewed_goal: None,
+                task_deadline: None,
+                task_budget: None,
+                checkpoint: None,
+            },
+            None,
+            Some(scope),
+            None,
+        )
+    };
+    assert_eq!(
+        commit(&mut store, Audience::Group, &group),
+        Err(ParticipationError::Store(CommitError::InvalidInput))
+    );
+    assert_eq!(store.head().unwrap(), before);
+    commit(&mut store, audience, &direct).unwrap();
+    let current = store.current_state().unwrap();
+    assert_eq!(current.revision, 1);
+    assert_eq!(
+        current.attention_for(&scope).unwrap().salience_of("music"),
+        1.0
+    );
+    assert!(
+        current
+            .attention_for(&AttentionScope::Conversation(group.clone()))
+            .is_none()
+    );
+
+    let mut moved = dynamics.decay(&current, 60_010);
+    moved.after.conversation_attention[0].scope = group;
+    let mut kernel = StateKernel::new(&mut store, cfg);
+    assert_eq!(
+        kernel.apply(moved, 60_010),
+        Err(StateKernelError::InvalidProposal)
+    );
+    assert_eq!(kernel.current_state().unwrap(), current);
+    kernel
+        .apply(dynamics.decay(&current, 60_010), 60_010)
+        .unwrap();
+    let after = kernel.current_state().unwrap();
+    assert_eq!(after.revision, 2);
+    assert_eq!(
+        after.attention_for(&scope).unwrap().salience_of("music"),
+        0.5
+    );
+    assert!(after.attention.salience.is_empty());
 }
 
 #[test]

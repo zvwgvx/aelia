@@ -289,7 +289,7 @@ fn chat_working_context_is_attributed_scoped_and_not_recovered_from_disk() {
 }
 
 #[test]
-fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
+fn reasoning_history_respects_named_group_and_direct_peer_within_one_terminal() {
     use aelia::runtime::{
         cognition::decision::{LocalAudience, LocalTopology},
         controller::LocalSubmission,
@@ -307,10 +307,13 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
         seen.send(request.prompt.clone()).unwrap();
         Ok(engine::complete(request, "scope-test reply"))
     });
-    let (control, runner) =
-        PerceptionGateway::new(controller(SqliteStore::in_memory(&entity).unwrap(), engine))
-            .start(|| 1, |_, _| {})
-            .unwrap();
+    let dir = support::private_temp();
+    let (control, runner) = PerceptionGateway::new(controller(
+        SqliteStore::open(dir.path(), &entity).unwrap(),
+        engine,
+    ))
+    .start(|| 1, |_, _| {})
+    .unwrap();
     let wait = Duration::from_secs(2);
     let session = control
         .attach_terminal()
@@ -318,7 +321,10 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
         .recv_timeout(wait)
         .unwrap()
         .unwrap();
-    let submit = |line, speaker: &str, addressed: &str, audience, text: &str| {
+    let submit = |line,
+                  (speaker, addressed): (&str, &str),
+                  (audience, conversation, reply_to): (_, Option<&str>, _),
+                  text: &str| {
         control
             .submit_nonconfidential_turn(
                 session.terminal,
@@ -329,8 +335,9 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
                     request_id: format!("audience:{line}"),
                 },
                 LocalTopology {
+                    conversation: conversation.map(str::to_owned),
                     audience,
-                    reply_to: None,
+                    reply_to,
                 },
                 Some(line),
             )
@@ -361,43 +368,51 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
                 .is_some()
         );
     };
-    let observed = submit(
-        1,
-        "fern",
-        "moss",
-        LocalAudience::Group,
-        "synthetic group marker GR-70",
-    )
-    .unwrap();
+    use aelia_domain::{ActorId, Audience, CanonicalCommand, CommitError, ConversationScope};
+    let group_a = (LocalAudience::Group, Some("garden-a"), None);
+    let group_b = (LocalAudience::Group, Some("garden-b"), None);
+    let dyad = (LocalAudience::Direct, Some("same-label"), None);
+    let observed = submit(1, ("fern", "moss"), group_a, "synthetic group marker GR-70").unwrap();
     assert_eq!(observed.decision.outcome, DecisionOutcome::Observe);
-    acknowledge(
-        submit(
-            2,
-            "fern",
-            "aelia",
-            LocalAudience::Direct,
-            "synthetic private marker DR-71",
-        )
-        .unwrap(),
-    );
-    let direct = prompts.recv_timeout(wait).unwrap();
-    assert!(!direct.contains("GR-70"));
-    let peer = submit(
-        3,
-        "reed",
-        "aelia",
-        LocalAudience::Direct,
-        "Question from a different peer",
+    let other = submit(
+        2,
+        ("clover", "reed"),
+        group_b,
+        "different group marker GR-72",
     )
     .unwrap();
+    assert_eq!(other.decision.outcome, DecisionOutcome::Observe);
+    let duplicate = submit(1, ("fern", "moss"), group_a, "synthetic group marker GR-70").unwrap();
+    assert_eq!(duplicate.status, LocalTurnStatus::Duplicate);
+    assert_eq!(duplicate.sequence, observed.sequence);
+    assert!(matches!(
+        submit(1, ("fern", "moss"), group_b, "scope collision"),
+        Err(ControllerError::Task(TransitionError::Conflict))
+    ));
+    assert!(matches!(
+        submit(
+            3,
+            ("clover", "aelia"),
+            (group_b.0, group_b.1, Some(1)),
+            "Foreign reply"
+        ),
+        Err(ControllerError::InvalidInput)
+    ));
+    let first_direct =
+        submit(4, ("fern", "aelia"), dyad, "synthetic private marker DR-71").unwrap();
+    let first_task = first_direct.task_id.unwrap();
+    let first_delivery = first_direct.presentation.as_ref().unwrap().delivery_id;
+    acknowledge(first_direct);
+    let direct = prompts.recv_timeout(wait).unwrap();
+    assert!(!direct.contains("GR-70") && !direct.contains("GR-72"));
+    let peer = submit(5, ("reed", "aelia"), dyad, "Question from a different peer").unwrap();
     let peer_prompt = prompts.recv_timeout(wait).unwrap();
     assert!(!peer_prompt.contains("DR-71") && !peer_prompt.contains("scope-test reply"));
     acknowledge(peer);
     let followup = submit(
-        4,
-        "fern",
-        "aelia",
-        LocalAudience::Direct,
+        6,
+        ("fern", "aelia"),
+        (dyad.0, dyad.1, Some(4)),
         "Follow-up from the same peer",
     )
     .unwrap();
@@ -406,22 +421,26 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
     assert!(!followup_prompt.contains("GR-70") && !followup_prompt.contains("different peer"));
     acknowledge(followup);
     let group = submit(
-        5,
-        "moss",
-        "aelia",
-        LocalAudience::Group,
+        7,
+        ("moss", "aelia"),
+        (group_a.0, group_a.1, Some(1)),
         "Group follow-up question",
     )
     .unwrap();
+    assert_eq!(group.decision.audience, Audience::Group);
+    assert_eq!(group.decision.recipient, Some(ActorId::new("moss")));
     let group_prompt = prompts.recv_timeout(wait).unwrap();
     assert!(group_prompt.contains("GR-70"));
-    assert!(!group_prompt.contains("DR-71") && !group_prompt.contains("scope-test reply"));
+    assert!(
+        !group_prompt.contains("DR-71")
+            && !group_prompt.contains("GR-72")
+            && !group_prompt.contains("scope-test reply")
+    );
     acknowledge(group);
     let unknown = submit(
-        6,
-        "fern",
-        "aelia",
-        LocalAudience::Unknown,
+        8,
+        ("fern", "aelia"),
+        (LocalAudience::Unknown, None, None),
         "Question with unknown audience",
     );
     let unknown_prompt = prompts.recv_timeout(wait).unwrap();
@@ -433,18 +452,140 @@ fn reasoning_history_respects_audience_and_direct_peer_within_one_terminal() {
     assert!(matches!(unknown, Err(ControllerError::InvalidInput)));
     control.drain(Instant::now() + wait).unwrap();
     assert!(!runner.join().unwrap().engine_inflight);
+
+    let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
+    let fern = ActorId::new("fern");
+    let reed = ActorId::new("reed");
+    let group = ConversationScope::local_chat("garden-a", &Audience::Group).unwrap();
+    let other_group = ConversationScope::local_chat("garden-b", &Audience::Group).unwrap();
+    let direct =
+        ConversationScope::local_chat("same-label", &Audience::Participant(fern.clone())).unwrap();
+    assert_eq!(
+        store.social_interactions(&group, &fern, None, 10).unwrap()[0].event_sequence,
+        observed.sequence
+    );
+    assert_eq!(
+        store
+            .social_interactions(&group, &fern, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .social_interactions(&other_group, &fern, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .social_interactions(&direct, &reed, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .scoped_relationship(&direct, &fern, 1)
+            .unwrap()
+            .unwrap()
+            .observed_interactions,
+        2
+    );
+    assert_eq!(
+        store
+            .task(first_task)
+            .unwrap()
+            .unwrap()
+            .context
+            .unwrap()
+            .scope,
+        Some(direct.clone())
+    );
+    let raw = rusqlite::Connection::open_with_flags(
+        dir.path().join("canonical.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let scoped_receipt: (String, String, String) = raw
+        .query_row(
+            "SELECT e.visibility,e.conversation_id,e.conversation_thread FROM events e
+         JOIN local_presentations p ON p.receipt_sequence=e.sequence WHERE p.delivery_id=?1",
+            [i64::try_from(first_delivery.0).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        scoped_receipt,
+        ("private".into(), "same-label".into(), "fern".into())
+    );
+    let head = store.head().unwrap();
+    assert!(matches!(
+        store.commit(&CanonicalCommand::RetainLocalPresentation {
+            key: "no-scope-promotion".into(),
+            delivery: first_delivery,
+            rendered_text: "scope-test reply".into(),
+            purpose: "synthetic test".into(),
+        }),
+        Err(CommitError::InvalidInput)
+    ));
+    assert_eq!(store.head().unwrap(), head);
+    let direct_binding = aelia_domain::MemoryBinding {
+        bank: "fern-bank".into(),
+        conversation: Some(direct.clone()),
+        revision: 1,
+    };
+    let group_binding = aelia_domain::MemoryBinding {
+        bank: "garden-bank".into(),
+        conversation: Some(group.clone()),
+        revision: 1,
+    };
+    store.bind_memory(&direct_binding).unwrap();
+    store.bind_memory(&group_binding).unwrap();
+    let retain = |binding: aelia_domain::MemoryBinding, text: &str| {
+        CanonicalCommand::RetainScopedPresentation {
+            key: "scoped-receipt".into(),
+            binding,
+            delivery: first_delivery,
+            rendered_text: text.into(),
+            purpose: "synthetic test".into(),
+        }
+    };
+    for command in [
+        retain(group_binding, "scope-test reply"),
+        retain(direct_binding.clone(), "altered"),
+    ] {
+        assert_eq!(store.commit(&command), Err(CommitError::InvalidInput));
+        assert_eq!(store.head().unwrap(), head);
+    }
+    let command = retain(direct_binding, "scope-test reply");
+    let sequence = store.commit(&command).unwrap().sequence.unwrap();
+    assert_eq!(
+        store.commit(&command).unwrap().status,
+        aelia_domain::CommitStatus::Duplicate
+    );
+    assert_eq!(store.read_retained(sequence).unwrap(), None);
+    assert_eq!(store.read_scoped_retained(sequence, &group).unwrap(), None);
+    assert_eq!(
+        store
+            .read_scoped_retained(sequence, &direct)
+            .unwrap()
+            .as_deref(),
+        Some(
+            "Canonical local presentation receipt: aelia displayed the message 'scope-test reply' for the synthetic test."
+        )
+    );
 }
 
 #[test]
 fn canonical_admission_preserves_the_requested_primary_budget() {
     let entity = EntityId::new("aelia");
     let mut config = ControllerConfig::new(entity.clone(), 300_000);
-    config.max_output_tokens = 32_768;
+    config.max_output_tokens = 65_536;
     let mut controller = Controller::boot(
         config,
         SqliteStore::in_memory(&entity).unwrap(),
         engine::Fixture(|request: &EngineRequest| {
-            assert_eq!(request.max_output_tokens, 32_768);
+            assert_eq!(request.max_output_tokens, 65_536);
             assert_eq!(request.deadline_unix_ms, 300_001);
             Ok(engine::complete(request, "fixture reply"))
         }),
@@ -468,13 +609,13 @@ fn canonical_admission_preserves_the_requested_primary_budget() {
         .unwrap();
     let budget = record.context.unwrap().budget;
     assert_eq!(budget.max_wall_ms, 300_000);
-    assert_eq!(budget.max_output_tokens, 32_768);
+    assert_eq!(budget.max_output_tokens, 65_536);
 }
 
 #[test]
 fn canonical_admission_still_refuses_over_budget_before_calling_the_engine() {
     let entity = EntityId::new("aelia");
-    for (tokens, deadline) in [(32_769, 300_000), (32_768, 300_001)] {
+    for (tokens, deadline) in [(65_537, 300_000), (65_536, 300_001)] {
         let mut config = ControllerConfig::new(entity.clone(), deadline);
         config.max_output_tokens = tokens;
         let mut controller = Controller::boot(

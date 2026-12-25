@@ -10,7 +10,7 @@ fn serve_validates_provider_configuration_but_chat_only_connects() {
     for (provider, expected) in [
         (
             "[engine.routes.\"agent.primary\"]\nenabled=true\napi_key_ref='env:TEST_ENGINE_KEY'\n",
-            "agent.primary model must be nvidia/qwen/qwen4-35b-a3b",
+            "agent.primary model must be cx/gpt-6-luna",
         ),
         (
             "[memory.hindsight]\nenabled=true\napi_key_ref='env:TEST_MEMORY_KEY'\n",

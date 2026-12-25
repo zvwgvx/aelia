@@ -404,6 +404,7 @@ fn only_a_current_exact_scope_acknowledgement_projects_social_continuity() {
         );
     };
     check(message("linked", 106), true);
+    check(message("repeated-link", 106), true);
     check(
         MessageEvent {
             actor: Some(ActorId::new("different-actor")),
@@ -413,7 +414,7 @@ fn only_a_current_exact_scope_acknowledgement_projects_social_continuity() {
     );
     check(
         MessageEvent {
-            scope: other_scope,
+            scope: other_scope.clone(),
             ..message("other-thread", 108)
         },
         false,
@@ -432,16 +433,114 @@ fn only_a_current_exact_scope_acknowledgement_projects_social_continuity() {
         },
         false,
     );
-    check(
-        MessageEvent {
-            message_id: opening.message_id.clone(),
-            operation: MessageOperation::Edit,
-            reply_to: ReplyReference::None,
-            ..message("opening-edited", 111)
-        },
-        false,
+    let actor = opening.speaker.as_ref().unwrap();
+    let evidence = |controller: &Controller<fixture::NoEngine>| {
+        controller
+            .store()
+            .social_interactions(&opening.scope, actor, None, 32)
+            .unwrap()
+    };
+    let linked = evidence(&controller);
+    assert_eq!(
+        linked
+            .iter()
+            .filter(|row| row.reciprocal_sequence.is_some())
+            .count(),
+        1
     );
-    check(message("after-edit", 112), false);
+    assert!(
+        linked
+            .iter()
+            .any(|row| row.reciprocal_sequence == Some(sequence as u64))
+    );
+    let version = |id, scope, now| MessageEvent {
+        scope,
+        message_id: opening.message_id.clone(),
+        operation: MessageOperation::Edit,
+        reply_to: ReplyReference::None,
+        ..message(id, now)
+    };
+    assert_eq!(
+        controller.ingest(version("foreign-edit", other_scope, 111)),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    assert_eq!(evidence(&controller), linked);
+    assert_eq!(
+        controller.ingest(MessageEvent {
+            message_id: "historical-reply-delete".into(),
+            operation: MessageOperation::Delete,
+            content: MessageContent::NoneForDelete,
+            reply_to: ReplyReference::None,
+            ..message("unrelated-delete", 112)
+        }),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    assert_eq!(evidence(&controller), linked);
+    assert_eq!(
+        controller.ingest(MessageEvent {
+            message_id: "fixture-reply".into(),
+            operation: MessageOperation::Delete,
+            content: MessageContent::NoneForDelete,
+            reply_to: ReplyReference::None,
+            ..message("acknowledged-response-deleted", 113)
+        }),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    let removed_reply = evidence(&controller);
+    assert_eq!(removed_reply.len(), linked.len());
+    assert!(
+        removed_reply
+            .iter()
+            .any(|row| row.event_sequence == record.sequence)
+    );
+    assert!(
+        removed_reply
+            .iter()
+            .all(|row| row.reciprocal_sequence.is_none())
+    );
+    assert_eq!(
+        controller.ingest(message("after-response-delete", 114)),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    assert!(
+        !controller
+            .store()
+            .last_participation()
+            .unwrap()
+            .unwrap()
+            .decision
+            .evidence_refs
+            .contains(&format!("event:{sequence}"))
+    );
+    let before_edit = evidence(&controller).len();
+    assert_eq!(
+        controller.ingest(version("opening-edited", opening.scope.clone(), 115)),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    drop(controller.into_store());
+    let schema_32 = Connection::open(dir.path().join("canonical.sqlite3")).unwrap();
+    schema_32
+        .execute_batch("DROP INDEX participation_message_changes; PRAGMA user_version=32;")
+        .unwrap();
+    drop(schema_32);
+    let store = SqliteStore::open(dir.path(), &aelia_domain::EntityId::new("aelia")).unwrap();
+    let mut controller = boot(store, &config);
+    let revised = evidence(&controller);
+    assert_eq!(revised.len(), before_edit - 1);
+    assert!(
+        revised
+            .iter()
+            .all(|row| row.event_sequence != record.sequence && row.reciprocal_sequence.is_none())
+    );
+    assert_eq!(
+        controller.ingest(message("after-edit", 116)),
+        Ok(IngressReceipt::AcceptedTransient)
+    );
+    assert!(
+        evidence(&controller)
+            .iter()
+            .all(|row| row.reciprocal_sequence.is_none())
+    );
     let local = controller
         .ingest_text(
             "51",

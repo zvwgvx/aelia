@@ -127,7 +127,11 @@ fn follow_up_commit_fences_goal_and_scheduler_together_across_reopen() {
             None,
         );
         decision.decision_id = format!("decision:{}", head.sequence + 1);
-        decision.context_ref = Some(format!("cds-context:7:{}", decision.decision_id));
+        decision.context_ref = Some(format!(
+            "cds-context:{}:{}",
+            aelia_core::cognition::decision::FOLLOW_UP_POLICY_REVISION,
+            decision.decision_id
+        ));
         decision.state_revision = after.revision;
         decision.identity_revision = store.identity_revision().unwrap();
         store.commit_with_follow_up(

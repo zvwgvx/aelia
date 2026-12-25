@@ -253,6 +253,58 @@ fn upgrade_legacy_local_db_preserves_events_foreign_keys_and_revisions() {
 }
 
 #[test]
+fn legacy_attention_without_scope_is_not_released_as_owner_local() {
+    let dir = support::private_temp();
+    let entity = EntityId::new("aelia");
+    let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
+    use aelia_core::cognition::CognitiveDynamics;
+    use aelia_domain::{
+        AffectActivation, AffectSignal, AffectValence, SemanticTopic, TopicPriority,
+    };
+
+    let cfg = CognitionConfig::default();
+    let signal = AffectSignal {
+        valence: AffectValence::Positive,
+        activation: AffectActivation::Activating,
+        strength_percent: 100,
+    };
+    let proposal = CognitiveDynamics::new(cfg.clone())
+        .apply_semantic_affect(
+            &store.current_state().unwrap(),
+            Some(&SemanticTopic {
+                label: "legacy-topic".into(),
+                priority: TopicPriority::Substantive,
+                addressed: true,
+            }),
+            signal,
+            "fixture".into(),
+            10,
+        )
+        .unwrap();
+    StateKernel::new(&mut store, cfg)
+        .apply(proposal, 10)
+        .unwrap();
+    drop(store);
+
+    let conn = Connection::open(dir.path().join("canonical.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE cognitive_state SET payload=json_remove(payload, '$.conversation_attention')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let store = SqliteStore::open(dir.path(), &entity).unwrap();
+    let state = store.current_state().unwrap();
+    assert_eq!(
+        (state.revision, state.updated_at, state.affect_updated_at),
+        (1, 10, 10)
+    );
+    assert_eq!(state.affect, aelia_domain::AffectState::new(0.08, 0.06));
+    assert!(state.attention.focus_topic.is_none());
+    assert!(state.attention.salience.is_empty() && state.conversation_attention.is_empty());
+}
+
+#[test]
 fn cognitive_topic_with_quotes_backslashes_and_unicode_roundtrips() {
     let dir = support::private_temp();
     let entity = EntityId::new("aelia");

@@ -12,7 +12,7 @@ use aelia_core::{
     ports::memory::MemoryKernel,
 };
 use aelia_domain::{
-    ActorId, AttemptRef, Audience, CanonicalCommand, CapabilitySink, CognitionConfig,
+    ActorId, AttemptRef, Audience, CanonicalCommand, CapabilitySink, CognitionConfig, CommitError,
     DecisionOutcome, DecisionReason, EngineCancelStatus, EngineCapabilities, EngineHealth,
     EngineMemoryOutcome, EngineMemoryRequest, EnginePort, EngineRequest, EngineResult, EntityId,
     ExecutionBudget, MemoryBinding, MemoryOperationStatus, MemoryReadBudget, MemorySourceTime,
@@ -214,7 +214,7 @@ fn controller_checks_current_provenance_and_reuses_the_running_attempt() {
     let report = controller
         .investigate_memory_plan(
             attempt,
-            &mut ReadFixture(|query: &str, _: MemoryReadBudget, time: Duration| {
+            &mut ReadFixture::local(|query: &str, _: MemoryReadBudget, time: Duration| {
                 calls.push((query.to_owned(), time));
                 Ok(match query {
                     INITIAL => vec![extracted.clone(), stale.clone()],
@@ -257,7 +257,7 @@ fn controller_deadline_discards_partial_evidence_and_stops_reading() {
     let mut calls = Vec::new();
     let result = controller.investigate_memory_plan(
         attempt,
-        &mut ReadFixture(|query: &str, _: MemoryReadBudget, time: Duration| {
+        &mut ReadFixture::local(|query: &str, _: MemoryReadBudget, time: Duration| {
             calls.push((query.to_owned(), time));
             if query == INITIAL {
                 clock.set(105);
@@ -284,7 +284,7 @@ fn controller_deadline_discards_partial_evidence_and_stops_reading() {
 #[test]
 fn controller_refuses_ungranted_cancelled_or_expired_attempts_before_recall() {
     let (controller, attempt, _) = running_investigation(false);
-    let mut memory = ReadFixture(|_: &str, _: MemoryReadBudget, _: Duration| {
+    let mut memory = ReadFixture::local(|_: &str, _: MemoryReadBudget, _: Duration| {
         panic!("unauthorized provider read")
     });
     assert!(matches!(
@@ -344,7 +344,7 @@ fn mediated_recall_preserves_current_lineage_and_shares_attempt_budget() {
     let (sent, reads) = std::sync::mpsc::channel();
     let mut sink = TaskMemorySink::new(
         controller,
-        ReadFixture(
+        ReadFixture::local(
             move |query: &str, budget: MemoryReadBudget, timeout: Duration| {
                 assert_eq!(query, INITIAL);
                 assert!(!timeout.is_zero() && timeout <= Duration::from_millis(50));
@@ -435,7 +435,7 @@ fn mediated_recall_charges_canonical_time_against_the_shared_byte_budget() {
     let (sent, reads) = std::sync::mpsc::channel();
     let mut sink = TaskMemorySink::new(
         controller,
-        ReadFixture(move |_: &str, budget: MemoryReadBudget, _: Duration| {
+        ReadFixture::local(move |_: &str, budget: MemoryReadBudget, _: Duration| {
             let call = usize::from(budget.max_bytes < total);
             sent.send(budget.max_bytes).unwrap();
             Ok(vec![evidence[call].clone()])
@@ -470,7 +470,7 @@ fn mediated_recall_separates_ungranted_and_late_results() {
     let request = bridge_request(&controller, attempt);
     let mut denied = TaskMemorySink::new(
         controller,
-        ReadFixture(|_: &str, _: MemoryReadBudget, _: Duration| {
+        ReadFixture::local(|_: &str, _: MemoryReadBudget, _: Duration| {
             panic!("ungranted provider access")
         }),
         binding(),
@@ -491,7 +491,7 @@ fn mediated_recall_separates_ungranted_and_late_results() {
     let provider_clock = clock.clone();
     let mut sink = TaskMemorySink::new(
         controller,
-        ReadFixture(move |_: &str, _: MemoryReadBudget, _: Duration| {
+        ReadFixture::local(move |_: &str, _: MemoryReadBudget, _: Duration| {
             provider_clock.store(150, Relaxed);
             Ok(evidence.clone())
         }),
@@ -598,7 +598,7 @@ fn coordinator_native_recall_requires_an_admitted_local_turn_and_filters_lineage
     let (seen, reads) = mpsc::channel();
     let expected = exact.provenance.clone();
     let expected_contradiction = contradicting.provenance.clone();
-    let provider = ReadFixture(
+    let provider = ReadFixture::local(
         move |query: &str, budget: MemoryReadBudget, timeout: Duration| {
             assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(2));
             seen.send(budget).unwrap();
@@ -702,6 +702,322 @@ fn coordinator_native_recall_requires_an_admitted_local_turn_and_filters_lineage
 }
 
 #[test]
+fn reviewed_evidence_changes_scoped_recall_across_restarts() {
+    use aelia::runtime::cognition::decision::{LocalAudience, LocalTopology};
+    use aelia_domain::{BeliefStatus, BeliefUpdate, BeliefValidity, ConversationScope};
+    use aelia_infra::storage::BeliefChange;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let dir = support::private_temp();
+    let entity = EntityId::new("review-observer");
+    let mut store = SqliteStore::open(dir.path(), &entity).unwrap();
+    let scoped = |bank: &str, label: &str, audience: Audience| MemoryBinding {
+        bank: bank.into(),
+        conversation: Some(ConversationScope::local_chat(label, &audience).unwrap()),
+        revision: 1,
+    };
+    let group = scoped("review-group", "yard", Audience::Group);
+    let dyad = scoped(
+        "review-dyad",
+        "yard",
+        Audience::Participant(ActorId::new("fern")),
+    );
+    let other = scoped("review-other", "loft", Audience::Group);
+    for binding in [&group, &dyad, &other] {
+        store.bind_memory(binding).unwrap();
+    }
+    let record = |store: &mut SqliteStore, binding: &MemoryBinding, speaker: &str, text: &str| {
+        let sequence = store
+            .commit(&CanonicalCommand::RetainScopedReport {
+                key: format!("report-{speaker}-{}", binding.bank),
+                binding: binding.clone(),
+                speaker: ActorId::new(speaker),
+                text: text.into(),
+            })
+            .unwrap()
+            .sequence
+            .unwrap();
+        let job = store.claim_memory_job(binding, 1, 1_000).unwrap().unwrap();
+        let source = job.provenance().clone();
+        assert_eq!(source.source_revision, sequence);
+        store
+            .finish_memory_job(
+                job,
+                MemoryJobResult::Retain {
+                    operation_ref: format!("index-{sequence}"),
+                    status: MemoryOperationStatus::Completed,
+                },
+                2,
+            )
+            .unwrap();
+        (
+            sequence,
+            RecalledEvidence {
+                bank_id: binding.bank.clone(),
+                text: "discard this provider paraphrase".into(),
+                provenance: source,
+                provider_id: None,
+            },
+        )
+    };
+    let (first, intact) = record(&mut store, &group, "reed", "The practice seal was intact.");
+    let (second, broken) = record(&mut store, &group, "moss", "The practice seal was broken.");
+    let (private_src, private) = record(&mut store, &dyad, "fern", "The spare tag was lilac.");
+    let (_, foreign) = record(&mut store, &other, "clover", "The other tray was empty.");
+    let adopted = store
+        .review_scoped_report(&group, "yard-seal", 0, first, 10)
+        .unwrap();
+    store
+        .review_scoped_report(&dyad, "private-tag", 0, private_src, 10)
+        .unwrap();
+    let head = store.head().unwrap();
+    assert!(matches!(
+        store.contest_scoped_report(&group, "yard-seal", 1, private_src, 12),
+        Err(CommitError::InvalidInput)
+    ));
+    assert_eq!(store.head().unwrap(), head);
+    assert_eq!(
+        adopted.proposition.as_deref(),
+        Some("reed reported: The practice seal was intact.")
+    );
+
+    let source = store
+        .current_memory_source(&group, &intact.provenance)
+        .unwrap()
+        .unwrap();
+    let raw_only = aelia_domain::EngineMemoryEvidence {
+        text: source.approved_text,
+        provenance: intact.provenance.clone(),
+        time: source.time,
+        reviews: Vec::new(),
+    };
+    let session =
+        |store,
+         phase: u64,
+         expected: Option<BeliefStatus>,
+         group_rows: Vec<RecalledEvidence>,
+         group_max_bytes: Option<usize>| {
+            let (seen, evidence) = mpsc::channel();
+            let engine = MediatedEngine(
+                move |request: &EngineRequest, sink: &mut dyn CapabilitySink| {
+                    let result = sink.investigate(
+                        callback(request.attempt, "recall-review"),
+                        Duration::from_secs(2),
+                    );
+                    seen.send(result).unwrap();
+                    Ok(engine::complete(request, "Fixture response."))
+                },
+            );
+            let mut gateway = PerceptionGateway::new(
+                Controller::boot_at(
+                    ControllerConfig::new(entity.clone(), 5_000),
+                    store,
+                    engine,
+                    phase,
+                )
+                .unwrap(),
+            );
+            let have_rows = !group_rows.is_empty();
+            for (binding, items) in [
+                (&group, group_rows),
+                (&dyad, vec![private.clone()]),
+                (&other, vec![foreign.clone()]),
+            ] {
+                let mut budget = MemoryReadBudget::EXTENDED;
+                if binding == &group
+                    && let Some(max_bytes) = group_max_bytes
+                {
+                    budget.max_bytes = max_bytes;
+                }
+                let provider = ReadFixture(
+                    move |_: &str, budget: MemoryReadBudget, _: Duration| {
+                        assert_eq!(budget.max_recall_tokens, 8192);
+                        Ok(items.clone())
+                    },
+                    Some(binding.clone()),
+                );
+                gateway
+                    .register_local_memory_reads(binding.clone(), budget, provider)
+                    .unwrap();
+            }
+            let (control, runner) = gateway.start(move || phase, |_, _| {}).unwrap();
+            let wait = Duration::from_secs(3);
+            let terminal = control
+                .attach_terminal()
+                .unwrap()
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap()
+                .terminal;
+            for (speaker, label, audience, expected_bank) in [
+                ("reed", "yard", LocalAudience::Group, &group),
+                ("fern", "yard", LocalAudience::Direct, &dyad),
+                ("clover", "loft", LocalAudience::Group, &other),
+            ] {
+                let turn = control
+                    .submit_nonconfidential_turn(
+                        terminal,
+                        LocalSubmission {
+                            speaker: speaker.into(),
+                            addressed: Some(entity.as_str().into()),
+                            text: "What was reported?".into(),
+                            request_id: format!("review-{phase}-{speaker}"),
+                        },
+                        LocalTopology {
+                            audience,
+                            conversation: Some(label.into()),
+                            reply_to: None,
+                        },
+                        None,
+                    )
+                    .unwrap()
+                    .recv_timeout(wait)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(turn.decision.outcome, DecisionOutcome::Respond);
+                let memory_grants: Vec<_> = turn
+                    .decision
+                    .grant_refs
+                    .iter()
+                    .filter(|grant| grant.starts_with("memory:"))
+                    .collect();
+                assert_eq!(memory_grants, [&format!("memory:{}:1", expected_bank.bank)]);
+                let result = evidence.recv_timeout(wait).unwrap();
+                match result {
+                    EngineMemoryOutcome::Evidence(items) => {
+                        assert!(items.iter().all(|item| item.provenance.scope
+                            == expected_bank.bank
+                            && !item.text.contains("paraphrase")
+                            && item.time.occurred_at_ms.is_none()
+                            && item.time.recorded_at_ms.is_some()));
+                        let reviews: Vec<_> = items.iter().flat_map(|item| &item.reviews).collect();
+                        if expected_bank == &group {
+                            if group_max_bytes.is_some() {
+                                assert!(items.as_slice() == std::slice::from_ref(&raw_only));
+                            }
+                            assert_eq!(reviews.len(), usize::from(expected.is_some()));
+                            if let Some(status) = expected {
+                                let review = reviews[0];
+                                assert_eq!(review.belief_id, "yard-seal");
+                                assert_eq!(review.status, status);
+                                assert_eq!(review.outside_validity_window, phase >= 40);
+                                if status == BeliefStatus::Contested {
+                                    assert_eq!(review.supporting, [intact.provenance.clone()]);
+                                    assert_eq!(review.contradicting, [broken.provenance.clone()]);
+                                }
+                            }
+                            assert!(items.iter().all(|item| !item.text.contains("lilac")));
+                        } else if expected_bank == &dyad {
+                            assert_eq!(reviews.len(), 1);
+                            assert_eq!(reviews[0].belief_id, "private-tag");
+                        } else {
+                            assert!(reviews.is_empty());
+                        }
+                    }
+                    EngineMemoryOutcome::Empty if expected_bank == &group && !have_rows => {}
+                    _ => panic!("expected scoped recall for {}", expected_bank.bank),
+                }
+                let claim = control
+                    .claim_presentation(
+                        turn.presentation.unwrap().delivery_id,
+                        terminal,
+                        turn.local_output.unwrap(),
+                    )
+                    .unwrap()
+                    .recv_timeout(wait)
+                    .unwrap()
+                    .unwrap();
+                let (written, receipt) = claim.render(&mut Vec::new(), |out, text| {
+                    std::io::Write::write_all(out, text.as_bytes())
+                });
+                written.unwrap();
+                assert!(
+                    control
+                        .record_presentation(receipt, Some(terminal.0))
+                        .unwrap()
+                        .recv_timeout(wait)
+                        .unwrap()
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            control.drain(Instant::now() + wait).unwrap();
+            assert!(!runner.join().unwrap().engine_inflight);
+            SqliteStore::open(dir.path(), &entity).unwrap()
+        };
+    store = session(
+        store,
+        15,
+        Some(BeliefStatus::Adopted),
+        vec![intact.clone(), private.clone()],
+        None,
+    );
+    store = session(
+        store,
+        16,
+        None,
+        vec![intact.clone()],
+        Some(raw_only.evidence_bytes()),
+    );
+    let disputed = store
+        .contest_scoped_report(&group, "yard-seal", 1, second, 20)
+        .unwrap();
+    assert_eq!(disputed.status, BeliefStatus::Contested);
+    store = session(store, 25, None, vec![intact.clone()], None);
+    store = session(
+        store,
+        26,
+        Some(BeliefStatus::Contested),
+        vec![intact.clone(), broken.clone()],
+        None,
+    );
+    let (expected_state, expected_identity) = store.current_revisions().unwrap();
+    store
+        .revise_belief(BeliefChange {
+            binding: &group,
+            id: "yard-seal",
+            expected_revision: 2,
+            expected_state,
+            expected_identity,
+            attempt: None,
+            now_ms: 30,
+            max_bytes: 4096,
+            update: BeliefUpdate::Adopt {
+                proposition: "The later report describes a broken seal.".into(),
+                supporting: vec![broken.provenance.clone()],
+                validity: BeliefValidity {
+                    valid_from_ms: Some(20),
+                    valid_to_ms: Some(40),
+                },
+            },
+        })
+        .unwrap();
+    store = session(
+        store,
+        40,
+        Some(BeliefStatus::Adopted),
+        vec![broken.clone()],
+        None,
+    );
+    store
+        .commit(&CanonicalCommand::CorrectScopedExperience {
+            key: "yard-correction".into(),
+            binding: group.clone(),
+            source_sequence: second,
+            text: "The seal status at the reported time was unknown.".into(),
+        })
+        .unwrap();
+    drop(session(
+        store,
+        45,
+        None,
+        vec![intact.clone(), broken.clone()],
+        None,
+    ));
+}
+
+#[test]
 fn coordinator_control_fences_a_held_recall_without_waiting_for_the_provider() {
     use aelia_core::tasks::TransitionError;
     use std::sync::mpsc;
@@ -713,7 +1029,7 @@ fn coordinator_control_fences_a_held_recall_without_waiting_for_the_provider() {
     let (started, entered) = mpsc::sync_channel(1);
     let (release, held) = mpsc::sync_channel(1);
     let (finished, done) = mpsc::sync_channel(1);
-    let provider = ReadFixture(move |_: &str, _: MemoryReadBudget, _: Duration| {
+    let provider = ReadFixture::local(move |_: &str, _: MemoryReadBudget, _: Duration| {
         started.send(()).unwrap();
         held.recv_timeout(Duration::from_secs(4)).unwrap();
         finished.send(()).unwrap();
@@ -784,7 +1100,13 @@ fn submission(id: &str, addressed: Option<&str>, text: &str) -> LocalSubmission 
     }
 }
 
-struct ReadFixture<F>(F);
+struct ReadFixture<F>(F, Option<MemoryBinding>);
+
+impl<F> ReadFixture<F> {
+    fn local(read: F) -> Self {
+        Self(read, None)
+    }
+}
 
 impl<F> MemoryKernel for ReadFixture<F>
 where
@@ -806,7 +1128,10 @@ where
         budget: MemoryReadBudget,
         timeout: Duration,
     ) -> Result<Vec<RecalledEvidence>, ProviderError> {
-        assert_eq!(*binding, self::binding());
+        match &self.1 {
+            Some(expected) => assert_eq!(binding, expected),
+            None => assert_eq!(*binding, self::binding()),
+        }
         (self.0)(query, budget, timeout)
     }
 
