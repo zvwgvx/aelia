@@ -330,6 +330,12 @@ On 2026-12-16 the same two cases exercised [portable format 2](aelia-recovery.md
 
 To repeat the current format-2 scenario, run the two opt-in cases in order against fresh pinned loopback stacks with the same private absolute `AELIA_HINDSIGHT_REBUILD_DIR` (initially empty) and a disposable `AELIA_HINDSIGHT_REBUILD_BANK` (`rebuild-…`). Do not attach them to a shared service. No inference, production activation or claim of general history portability changed.
 
+### Named Chat rebuild from portable history (2026-12-25)
+
+`conformance_scoped_portable_history_fresh_reindex` passed **1/1** on a new loopback Hindsight **1.3.2** stack with PostgreSQL **18.7**, pgvector **1.0.0**, and the pinned embedding and reranker. The target refused a stale group package against the current native authority. Two format-3 packages imported three eligible sources into a same-label group and DM, plus three canonical group belief revisions, two already redacted. The target had no provider projections before sending fresh retain work. After SQLite reopen, each retained document was HTTP 200 in its own bank and HTTP 404 in the other; the superseded document was 404 in both. Grounded reads returned the approved reports with their original provenance; historical redactions and the current adopted revision survived. Three retains and grounded reads took **1,684.472 ms** in this run; this is not a latency distribution.
+
+This `LivePass` is for [format-3](aelia-recovery.md#named-chat-portable-history) transfer and chunks-only rebuild. The source authority was synthetic SQLite, not an existing provider index. No model route was dispatched or reconfigured; the test does not establish generative reindex equivalence, platform archive restore, or production cutover. The test-owned containers, network, volume, SQLite state and test executable were removed, and Colima was stopped.
+
 ### Generative unblock checklist (G-H1 → LivePass, per scope)
 
 Supply values out-of-band through the environment (never in repo files):

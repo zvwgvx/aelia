@@ -1,6 +1,6 @@
 # Provider integration evidence and remaining limitations
 
-**Owner directive (2026-12-16):** Real `nvidia/qwen/qwen4-35b-a3b` through the approved 9Router route and real Hindsight/PostgreSQL are mandatory for FIRST LIVING INSTANCE on the ordinary configured CLI. Qwen4 supersedes Muse Ember for all new inference; the Ember entries below are historical measurements. The [live evaluation](aelia-evaluation.md#qwen4-live-runs-2026-12-16) records Qwen4 Chat, extraction, scoped recall and reflection separately from release limitations. Do not put private data, credentials or existing operating state in a synthetic evaluation.
+**Owner directive (2026-12-24):** All four generative inference routes use `cx/gpt-6-luna` at medium effort through the approved 9Router route. Primary has 524288 context and 65536 output tokens; extraction, reflection and affect retain their route-specific budgets. Real Hindsight/PostgreSQL remains required. Earlier Qwen4 and Ember measurements are historical and do not establish Luna compatibility. The [live evaluation](aelia-evaluation.md#qwen4-live-runs-2026-12-16) records Qwen4 Chat, extraction, scoped recall and reflection separately from release limitations. Do not put private data, credentials or existing operating state in a synthetic evaluation.
 
 | Provider | Evaluation pin | Public evidence | Remaining limitations (affected operation or release scope) |
 |---|---|---|---|

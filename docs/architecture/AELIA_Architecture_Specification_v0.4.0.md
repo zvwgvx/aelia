@@ -19,6 +19,7 @@ Tài liệu này định nghĩa kiến trúc mục tiêu để **triển khai l�
 
 - **Accepted direction**: triển khai mới toàn bộ AELIA; Core sở hữu lifecycle, identity authority và state; DSHarness là execution engine chính thức qua Engine Port; ưu tiên Hindsight cho cognitive memory trong Phase I; AELIA sở hữu trải nghiệm và khả năng chuyển giao ký ức; MemOS/native memory nằm ngoài phạm vi build ban đầu.
 - **Accepted inference direction (2026-12-17)**: AELIA LLM Gateway là tầng gọi model dùng chung cho DSHarness, Hindsight và các module cognition; module khởi tạo request sở hữu nội dung và tác vụ. Chi tiết tại mục 10 và ADR-019.
+- **Framework milestone direction (2026-12-25)**: AELIA là cognitive architecture framework theo mô hình single-entity, multi-user. Mỗi runtime duy trì một cá thể với một canonical writer; không hỗ trợ multi-entity trong milestone này. `meii` là reference entity riêng, không phải định danh hay persona mặc định của framework. Identity & Personality v0.1 đã deprecated. Không dùng backstory, persona hay quan hệ bịa sẵn; profile của reference entity được cung cấp riêng sau khi framework sẵn sàng. Trải nghiệm có provenance có thể thay đổi cognition và hành vi về sau mà không đánh đồng tri thức, trải nghiệm, niềm tin, ý định và hành động thực tế.
 - **Proposed contracts**: module decomposition, state-first persistence, participation và social decisions, bounded persona evolution, memory investigation, policy, deployment và ngưỡng nghiệm thu. Chúng là hướng thiết kế của bản v0.4.0, chưa phải hành vi đã được kiểm chứng bằng implementation.
 - **Optional candidate**: AgentSoul có thể cung cấp identity/personality projection sau khi đánh giá nhu cầu; không phải dependency bắt buộc. Identity authority thuộc AELIA dù chọn adapter nào. Baseline native identity adapter ở Phase I là đề xuất implementation tối thiểu.
 - **Validation required**: phiên bản và API thực tế của DSHarness/AgentSoul/Hindsight, khả năng tách identity khỏi memory, giao thức tích hợp, model route, phần cứng và chi phí inference.
@@ -1096,7 +1097,7 @@ Các scenario kiểm tra contract trên synthetic/non-sensitive fixtures và pin
 
 - DSHarness, Hindsight extraction/reflect và direct cognition gọi gateway qua integration thật trên route đã cấu hình; test xác định request owner và không tạo agent loop thứ hai.
 - Đối chiếu request/response tại boundary: messages, system/developer semantics, tool definitions/results, structured output, streaming, budgets và reasoning effort được giữ ý nghĩa hoặc trả unsupported capability có chẩn đoán; không silently downgrade/fallback.
-- Live test Qwen4/9Router với `high` dùng nội dung tổng hợp và đối chiếu request thực tế; phân biệt tham số đã gửi với việc upstream xác nhận hay không xác nhận hiệu lực. Lỗi 422, timeout và rate limit được báo chính xác, không né filter.
+- Live test Luna/9Router với `medium` dùng nội dung tổng hợp và đối chiếu request thực tế; phân biệt tham số đã gửi với việc upstream xác nhận hay không xác nhận hiệu lực. Lỗi 422, timeout và rate limit được báo chính xác, không né filter.
 - Credential không xuất hiện trong log, prompt hoặc Git; caller isolation, local endpoint access, egress và scope được kiểm chứng. Kiểm tra DSH/Hindsight tương thích trên phiên bản pin và bảo toàn state/bank của owner.
 
 ### 17.1.2 Decision System acceptance
