@@ -42,6 +42,7 @@ fn failure(kind: Kind, detail: &'static str) -> InferenceFailure {
 
 #[derive(Clone)]
 pub struct LlmGateway {
+    telemetry: Option<crate::runtime_telemetry::RuntimeTelemetry>,
     client: reqwest::Client,
     routes: BTreeMap<RouteId, Arc<Route>>,
 }
@@ -115,6 +116,14 @@ pub struct OpenAiRoute<'a> {
 }
 
 impl LlmGateway {
+    pub fn with_runtime_telemetry(
+        mut self,
+        telemetry: Option<crate::runtime_telemetry::RuntimeTelemetry>,
+    ) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     pub fn new<'a>(
         routes: impl IntoIterator<Item = OpenAiRoute<'a>>,
         allow_remote: bool,
@@ -225,6 +234,7 @@ impl LlmGateway {
         Ok(Self {
             client,
             routes: configured,
+            telemetry: None,
         })
     }
 
@@ -361,6 +371,7 @@ fn label(kind: Kind) -> &'static str {
 }
 
 struct Trace {
+    telemetry: Option<crate::runtime_telemetry::RuntimeTelemetry>,
     start: Instant,
     number: u64,
     caller: InferenceCaller,
@@ -380,8 +391,13 @@ struct Trace {
 }
 
 impl Trace {
-    fn new(caller: InferenceCaller, route: &Route) -> Self {
+    fn new(
+        caller: InferenceCaller,
+        route: &Route,
+        telemetry: Option<crate::runtime_telemetry::RuntimeTelemetry>,
+    ) -> Self {
         Self {
+            telemetry,
             start: Instant::now(),
             number: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
             caller,
@@ -402,11 +418,21 @@ impl Trace {
     }
     fn end(&mut self, outcome: &'static str) {
         self.finished = true;
+        let elapsed = self.start.elapsed();
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.observed_gateway(
+                self.number,
+                self.dispatch_elapsed_ms,
+                self.headers_elapsed_ms,
+                elapsed,
+                outcome,
+            );
+        }
         let effort = |value: Option<ReasoningEffort>| value.map(ReasoningEffort::as_str);
         eprintln!(
             "llm_gateway {}",
             json!({"request":self.number, "caller":self.caller.as_str(), "route":self.route.as_str(),
-            "model":self.model, "latency_ms":self.start.elapsed().as_millis(), "outcome":outcome, "upstream_status":self.status,
+            "model":self.model, "latency_ms":elapsed.as_millis(), "outcome":outcome, "upstream_status":self.status,
             "duplicate_rejected":self.repeated,
             "dispatch_elapsed_ms":self.dispatch_elapsed_ms, "headers_elapsed_ms":self.headers_elapsed_ms,
             "requested_effort":effort(self.requested), "sent_effort":effort(self.sent), "effective_effort":"unknown",

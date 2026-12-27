@@ -88,6 +88,7 @@ pub struct PerceptionGateway<E: EnginePort> {
     pending_decision: Option<(LocalIngressWork, PendingDecision)>,
     pending_reassessment: Option<(DeferredText, PendingDecision)>,
     reply_failures: u64,
+    telemetry: Option<aelia_infra::runtime_telemetry::RuntimeTelemetry>,
     timings: Option<mpsc::SyncSender<IngressTiming>>,
     local_terminals: LocalTerminals,
     pending_replies: std::collections::VecDeque<(String, u64)>,
@@ -128,6 +129,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
             pending_decision: None,
             pending_reassessment: None,
             reply_failures: 0,
+            telemetry: None,
             timings: None,
             local_terminals: LocalTerminals::default(),
             pending_replies: std::collections::VecDeque::new(),
@@ -218,6 +220,17 @@ impl<E: EnginePort> PerceptionGateway<E> {
         Ok((control, thread))
     }
 
+    pub(super) fn set_runtime_telemetry(
+        &mut self,
+        telemetry: aelia_infra::runtime_telemetry::RuntimeTelemetry,
+    ) {
+        self.telemetry = Some(telemetry);
+    }
+
+    pub fn runtime_telemetry(&self) -> Option<aelia_infra::runtime_telemetry::RuntimeTelemetry> {
+        self.telemetry.clone()
+    }
+
     pub fn set_ingress_timings(&mut self, sink: SyncSender<IngressTiming>) {
         self.timings = Some(sink);
     }
@@ -229,15 +242,23 @@ impl<E: EnginePort> PerceptionGateway<E> {
         started: Instant,
         receipt: Result<IngressReceipt, IngressError>,
     ) {
-        if !self.prefix_open
-            && receipt == Ok(IngressReceipt::AcceptedTransient)
-            && let Some(sink) = &self.timings
-            && let Some(transaction) = self.controller.store().last_participation_timing()
+        if self.prefix_open
+            || receipt != Ok(IngressReceipt::AcceptedTransient)
+            || (self.timings.is_none() && self.telemetry.is_none())
         {
+            return;
+        }
+        let queue_wait = started.saturating_duration_since(enqueued);
+        let coordinator = started.elapsed();
+        let transaction = self.controller.store().last_participation_timing();
+        if let Some(feed) = &self.telemetry {
+            feed.observed_ingress(queue_wait, coordinator, transaction);
+        }
+        if let (Some(sink), Some(transaction)) = (&self.timings, transaction) {
             let _ = sink.try_send(IngressTiming {
                 platform,
-                queue_wait: started.saturating_duration_since(enqueued),
-                coordinator: started.elapsed(),
+                queue_wait,
+                coordinator,
                 transaction,
                 prefix: 1,
             });
@@ -293,7 +314,7 @@ impl<E: EnginePort> PerceptionGateway<E> {
         let admission =
             self.admission_open.load(Ordering::Acquire) && canonical.is_some() && storage.is_ok();
         let lifecycle = self.controller.lifecycle_state();
-        RuntimeStatus {
+        let snapshot = RuntimeStatus {
             lifecycle: match lifecycle {
                 aelia_core::lifecycle::LifecycleState::Ready
                     if canonical.is_none()
@@ -353,7 +374,11 @@ impl<E: EnginePort> PerceptionGateway<E> {
             memory_inflight: self.memory.iter().any(|lane| lane.busy),
             memory_settled: report.memory_settled,
             memory_errors: report.memory_errors,
+        };
+        if let Some(feed) = &self.telemetry {
+            feed.observed_status(&snapshot);
         }
+        snapshot
     }
 
     pub fn run(

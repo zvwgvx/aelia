@@ -76,7 +76,7 @@ impl DecisionPort for LlmGateway {
             .get(&request.route)
             .filter(|route| route.id == RouteId::CognitiveDecision)
             .ok_or_else(|| failure(Kind::UnconfiguredRoute, "decision route unavailable"))?;
-        let mut trace = Trace::new(InferenceCaller::Cognition, route);
+        let mut trace = Trace::new(InferenceCaller::Cognition, route, self.telemetry.clone());
         let timeout = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(route.config.deadline_ms));

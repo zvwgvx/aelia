@@ -341,18 +341,26 @@ impl<E: EnginePort> PerceptionGateway<E> {
             self.pending_replies.truncate(reply_len);
             return Err(error);
         }
-        if let Some(sink) = &self.timings {
-            let _ = sink.try_send(IngressTiming {
-                platform: Platform::TelegramBot,
-                queue_wait: Duration::ZERO,
-                coordinator: started.elapsed(),
-                transaction: aelia_infra::storage::ParticipationTiming {
-                    writer_wait: began.duration_since(started),
-                    transaction: before_commit.duration_since(began),
-                    commit: before_commit.elapsed(),
-                },
-                prefix: terminal.len(),
-            });
+        if self.timings.is_some() || self.telemetry.is_some() {
+            let finished = Instant::now();
+            let coordinator = finished.duration_since(started);
+            let transaction = aelia_infra::storage::ParticipationTiming {
+                writer_wait: began.duration_since(started),
+                transaction: before_commit.duration_since(began),
+                commit: finished.duration_since(before_commit),
+            };
+            if let Some(feed) = &self.telemetry {
+                feed.observed_telegram_prefix(coordinator, transaction);
+            }
+            if let Some(sink) = &self.timings {
+                let _ = sink.try_send(IngressTiming {
+                    platform: Platform::TelegramBot,
+                    queue_wait: Duration::ZERO,
+                    coordinator,
+                    transaction,
+                    prefix: terminal.len(),
+                });
+            }
         }
         Ok(terminal)
     }

@@ -76,6 +76,15 @@ pub fn start_llm_gateway(
     agent: bool,
     memory: bool,
 ) -> Result<Option<LocalLlm>, Box<dyn std::error::Error>> {
+    start_llm_gateway_with_telemetry(settings, agent, memory, None)
+}
+
+fn start_llm_gateway_with_telemetry(
+    settings: &InitSettings,
+    agent: bool,
+    memory: bool,
+    telemetry: Option<aelia_infra::runtime_telemetry::RuntimeTelemetry>,
+) -> Result<Option<LocalLlm>, Box<dyn std::error::Error>> {
     let config = &settings.config;
     let mut profiles = Vec::new();
     for (id, enabled) in [
@@ -162,7 +171,8 @@ pub fn start_llm_gateway(
         }),
         decision,
         config.core.allow_remote_egress,
-    )?;
+    )?
+    .with_runtime_telemetry(telemetry);
     let mut ingress = Vec::new();
     let mut agent_key = None;
     if agent {
@@ -220,7 +230,10 @@ pub fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::
     let reasoning = agent_route.is_enabled();
     let hindsight = prepare_hindsight(settings)?;
     let memory = hindsight.is_some();
-    let llm = start_llm_gateway(settings, reasoning, memory)?;
+    let telemetry = aelia_infra::runtime_telemetry::RuntimeTelemetry::with_capacity(1024)
+        .map_err(|_| "Invalid native telemetry capacity")?;
+    let llm =
+        start_llm_gateway_with_telemetry(settings, reasoning, memory, Some(telemetry.clone()))?;
     let engine = if reasoning {
         let installed = owner_root();
         let installed_sdk = installed.join("dsh/apps/cli/lib/bin.js");
@@ -277,6 +290,7 @@ pub fn compose_runtime(settings: &InitSettings) -> Result<Runtime, Box<dyn std::
             .set_quiet_until(anchor.saturating_add(settings.config.participation.quiet_window_ms));
     }
     let mut gateway = PerceptionGateway::new(controller);
+    gateway.set_runtime_telemetry(telemetry);
     let affect = config.engine.route(RouteId::AffectEvaluate);
     let decision = config.engine.route(RouteId::CognitiveDecision);
     if decision.is_enabled() {

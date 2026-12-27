@@ -20,7 +20,7 @@ impl LlmGateway {
         let Some(route) = self.routes.get(&id) else {
             return error_response(failure(Kind::UnconfiguredRoute, "route unavailable"), None);
         };
-        let mut trace = Trace::new(caller, route);
+        let mut trace = Trace::new(caller, route, self.telemetry.clone());
         let result = self.exchange(route, payload, &mut trace).await;
         match result {
             Ok(Exchange::Complete {
@@ -530,7 +530,7 @@ impl InferencePort for LlmGateway {
                 "direct cognition route not configured",
             )
         })?;
-        let mut trace = Trace::new(InferenceCaller::Cognition, route);
+        let mut trace = Trace::new(InferenceCaller::Cognition, route, self.telemetry.clone());
         let result = async {
             let effort = request.reasoning_effort;
             let payload = encode_request(request);
