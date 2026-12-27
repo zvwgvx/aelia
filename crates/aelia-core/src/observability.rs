@@ -84,3 +84,5 @@ pub struct MemoryDiagnostics {
     pub last_current_retain_settlement_lag_ms: Option<u64>,
     pub projections_quarantined: bool,
 }
+
+pub mod telemetry;
